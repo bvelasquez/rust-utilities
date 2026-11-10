@@ -1,0 +1,162 @@
+//! The sync event log and the send outbox.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Chat, Message};
+
+/// State machine of a message submitted through `POST /v1/messages`.
+///
+/// `queued` -> `sending` -> `sent` -> `confirmed`, or -> `failed` at any point
+/// before `confirmed`. `sent` means the Messages app accepted the message;
+/// `confirmed` means the matching row appeared in chat.db and `message_guid`
+/// is set. A `sent` item that is never matched stays `sent` (the normal
+/// ingest path will still deliver the real message as a `message.upsert`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxState {
+    Queued,
+    Sending,
+    Sent,
+    Confirmed,
+    Failed,
+}
+
+impl OutboxState {
+    /// No further transitions will happen.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, OutboxState::Confirmed | OutboxState::Failed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItem {
+    /// Client-chosen idempotency key (UUID recommended).
+    pub client_id: String,
+    /// Target chat, if sent to an existing chat (or resolved from `to`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_guid: Option<String>,
+    /// Target handle when sending to a new 1:1 conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub text: String,
+    pub state: OutboxState,
+    /// Real message GUID once `confirmed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_guid: Option<String>,
+    /// Human-readable failure reason when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// Payload of one event. Clients MUST ignore variants they do not know
+/// (they decode as [`EventData::Unknown`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum EventData {
+    /// Create or replace a chat (idempotent, last write wins).
+    #[serde(rename = "chat.upsert")]
+    ChatUpsert { chat: Chat },
+    /// Create or replace a message (idempotent, last write wins).
+    #[serde(rename = "message.upsert")]
+    MessageUpsert { message: Message },
+    /// Remove a message from the local view.
+    #[serde(rename = "message.delete")]
+    MessageDelete { guid: String, chat_guid: String },
+    /// Outbox item changed state.
+    #[serde(rename = "outbox.update")]
+    OutboxUpdate { outbox: OutboxItem },
+    /// Any event type this client does not understand.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One entry in the append-only event log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    /// Strictly increasing sequence number, unique per server epoch.
+    pub seq: i64,
+    /// Server wall-clock time the event was recorded.
+    pub ts_ms: i64,
+    #[serde(flatten)]
+    pub data: EventData,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ChatKind, Participant};
+
+    fn chat() -> Chat {
+        Chat {
+            guid: "any;-;+1".into(),
+            kind: ChatKind::Direct,
+            name: "Alex".into(),
+            group_name: None,
+            service: "iMessage".into(),
+            participants: vec![Participant {
+                handle: "+1".into(),
+                name: Some("Alex".into()),
+            }],
+            last_message: None,
+            last_activity_ms: 0,
+            unread_count: 0,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn event_wire_format_is_flat_with_type_tag() {
+        let e = Event {
+            seq: 7,
+            ts_ms: 123,
+            data: EventData::ChatUpsert { chat: chat() },
+        };
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["type"], "chat.upsert");
+        assert_eq!(v["seq"], 7);
+        assert_eq!(v["chat"]["guid"], "any;-;+1");
+        let back: Event = serde_json::from_value(v).unwrap();
+        assert_eq!(back, e);
+    }
+
+    #[test]
+    fn unknown_event_types_decode_as_unknown() {
+        let json = r#"{"seq":9,"ts_ms":1,"type":"future.thing","foo":{"x":1}}"#;
+        let e: Event = serde_json::from_str(json).unwrap();
+        assert_eq!(e.seq, 9);
+        assert_eq!(e.data, EventData::Unknown);
+    }
+
+    #[test]
+    fn outbox_terminal_states() {
+        assert!(OutboxState::Confirmed.is_terminal());
+        assert!(OutboxState::Failed.is_terminal());
+        assert!(!OutboxState::Sent.is_terminal());
+    }
+
+    #[test]
+    fn outbox_update_roundtrip() {
+        let e = Event {
+            seq: 1,
+            ts_ms: 2,
+            data: EventData::OutboxUpdate {
+                outbox: OutboxItem {
+                    client_id: "c1".into(),
+                    chat_guid: Some("g".into()),
+                    to: None,
+                    text: "hi".into(),
+                    state: OutboxState::Confirmed,
+                    message_guid: Some("M".into()),
+                    error: None,
+                    created_ms: 1,
+                    updated_ms: 2,
+                },
+            },
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains("\"type\":\"outbox.update\""));
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
+    }
+}

@@ -1,0 +1,53 @@
+[package]
+name = "tm-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "tm_server"
+
+[[bin]]
+name = "tmd"
+path = "src/main.rs"
+
+[dependencies]
+tm-proto = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+notify = { workspace = true }
+notify-debouncer-mini = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+mdns-sd = { workspace = true }
+qrcode = { workspace = true }
+unicode-normalization = { workspace = true }
+libc = { workspace = true }
+futures-util = { workspace = true }
+tokio-util = { workspace = true }
+async-stream = { workspace = true }
+subtle = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+http-body-util = { workspace = true }
+tower = { workspace = true }
+assert_cmd = { workspace = true }
+predicates = { workspace = true }
+reqwest = { workspace = true }

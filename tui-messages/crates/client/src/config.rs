@@ -1,0 +1,206 @@
+//! Client configuration paths and persistence.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ClientError, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+impl Config {
+    pub fn load() -> Result<Option<Config>> {
+        let path = Self::path();
+        let mut cfg: Option<Config> = if path.is_file() {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| ClientError::Config(format!("read {}: {e}", path.display())))?;
+            Some(toml::from_str(&raw).map_err(|e| ClientError::Config(e.to_string()))?)
+        } else {
+            None
+        };
+
+        let env_url = std::env::var("TM_SERVER").ok();
+        let env_token = std::env::var("TM_TOKEN").ok();
+
+        if cfg.is_none() {
+            if let (Some(url), Some(token)) = (&env_url, &env_token) {
+                cfg = Some(Config {
+                    server_url: url.clone(),
+                    token: Some(token.clone()),
+                    token_cmd: None,
+                    server_id: None,
+                    server_name: None,
+                    device_name: None,
+                });
+            }
+        }
+
+        if let Some(ref mut c) = cfg {
+            if let Some(url) = env_url {
+                c.server_url = url;
+            }
+            if let Some(token) = env_token {
+                c.token = Some(token);
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path();
+        let dir = path
+            .parent()
+            .ok_or_else(|| ClientError::Config("invalid config path".into()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| ClientError::Config(format!("create config dir: {e}")))?;
+        set_dir_mode(dir, 0o700)?;
+
+        let data = toml::to_string_pretty(self).map_err(|e| ClientError::Config(e.to_string()))?;
+        write_atomic(&path, data.as_bytes(), 0o600)?;
+        Ok(())
+    }
+
+    pub fn path() -> PathBuf {
+        config_dir().join("config.toml")
+    }
+
+    pub fn resolve_token(&self) -> Result<String> {
+        if let Some(ref t) = self.token {
+            if !t.is_empty() {
+                return Ok(t.clone());
+            }
+        }
+        if let Some(ref cmd) = self.token_cmd {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .output()
+                .map_err(|e| ClientError::Config(format!("token_cmd failed to run: {e}")))?;
+            if !output.status.success() {
+                return Err(ClientError::Config(
+                    "token_cmd exited with non-zero status".into(),
+                ));
+            }
+            let token = String::from_utf8(output.stdout)
+                .map_err(|e| ClientError::Config(format!("token_cmd stdout not UTF-8: {e}")))?
+                .trim()
+                .to_string();
+            if token.is_empty() {
+                return Err(ClientError::Config(
+                    "token_cmd produced empty output".into(),
+                ));
+            }
+            return Ok(token);
+        }
+        Err(ClientError::Config(
+            "no token or token_cmd configured".into(),
+        ))
+    }
+
+    pub fn redacted(&self) -> String {
+        let mut lines = vec![format!("server_url = {}", self.server_url)];
+        if let Some(ref id) = self.server_id {
+            lines.push(format!("server_id = {id}"));
+        }
+        if let Some(ref name) = self.server_name {
+            lines.push(format!("server_name = {name}"));
+        }
+        if let Some(ref name) = self.device_name {
+            lines.push(format!("device_name = {name}"));
+        }
+        if self.token.is_some() || self.token_cmd.is_some() {
+            if let Some(t) = &self.token {
+                lines.push(format!("token = {}", redact_token(t)));
+            } else if let Some(cmd) = &self.token_cmd {
+                lines.push(format!("token_cmd = {cmd} (runs at runtime)"));
+            }
+        }
+        lines.join("\n")
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("TM_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(home) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(home).join("tm");
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("tm")
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("TM_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(home) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(home).join("tm");
+    }
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("tm")
+}
+
+fn redact_token(token: &str) -> String {
+    if token.len() <= 8 {
+        return "tm_…".to_string();
+    }
+    let suffix = &token[token.len().saturating_sub(4)..];
+    format!("tm_…{suffix}")
+}
+
+fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| ClientError::Config("invalid path".into()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ClientError::Config("invalid path".into()))?;
+    let tmp = parent.join(format!(".{file_name}.tmp"));
+    std::fs::write(&tmp, contents)
+        .map_err(|e| ClientError::Config(format!("write temp config: {e}")))?;
+    set_file_mode(&tmp, mode)?;
+    std::fs::rename(&tmp, path).map_err(|e| ClientError::Config(format!("rename config: {e}")))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let perms = std::fs::Permissions::from_mode(mode);
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| ClientError::Config(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(unix)]
+fn set_dir_mode(path: &Path, mode: u32) -> Result<()> {
+    set_file_mode(path, mode)
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}

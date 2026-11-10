@@ -1,0 +1,186 @@
+//! View models: the contract between `state`/`app` (which build them from the
+//! client cache and user input) and `ui` (which only renders them).
+//!
+//! Rules:
+//! * `ui` never touches `tm_client` or the network; it takes `&ViewModel`.
+//! * `state` never uses ratatui types; it only produces `ViewModel`s.
+//! * Everything here is plain data (`Clone + Debug + PartialEq`) so it can be
+//!   snapshot-tested with ratatui's `TestBackend`.
+//! * Relative times (`3m`, `Yesterday`) are computed by `ui` from `now_ms` so
+//!   rendering stays deterministic in tests.
+
+/// Everything the UI needs for one frame.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ViewModel {
+    pub connection: ConnectionStatus,
+    /// Chat list rows, already filtered and sorted (newest first).
+    pub chats: Vec<ChatRow>,
+    /// Index into `chats` of the highlighted row.
+    pub selected_chat: Option<usize>,
+    /// The open conversation, if any.
+    pub thread: Option<ThreadView>,
+    pub composer: ComposerView,
+    pub focus: Focus,
+    pub overlay: Option<Overlay>,
+    /// Current time (Unix ms) used for relative labels.
+    pub now_ms: i64,
+    /// One-line transient message ("Message failed to send", "Copied").
+    pub toast: Option<String>,
+    /// Terminal can show unicode box/emoji glyphs; false = ASCII fallbacks.
+    pub unicode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ConnectionStatus {
+    /// Showing cached data, first sync not finished yet.
+    #[default]
+    Connecting,
+    Online {
+        /// Unix ms of the last successful sync round-trip.
+        last_sync_ms: i64,
+    },
+    Reconnecting {
+        attempt: u32,
+        retry_in_secs: u32,
+        error: Option<String>,
+    },
+    /// Cannot reach / not authorized; user action needed (run `tm doctor`).
+    Offline { error: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    #[default]
+    ChatList,
+    Thread,
+    Composer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRow {
+    pub guid: String,
+    pub title: String,
+    /// Single-line preview text (already placeholder-substituted).
+    pub preview: String,
+    /// Last message was sent by the local user (UI may prefix "You: ").
+    pub preview_from_me: bool,
+    pub last_activity_ms: i64,
+    pub unread: u32,
+    pub is_group: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadView {
+    pub chat_guid: String,
+    pub title: String,
+    /// E.g. participant names for groups, or the handle for 1:1.
+    pub subtitle: String,
+    pub is_group: bool,
+    /// Oldest first.
+    pub items: Vec<ThreadItem>,
+    /// Lines scrolled up from the bottom (0 = pinned to newest).
+    pub scroll_from_bottom: usize,
+    pub has_older: bool,
+    pub loading_older: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThreadItem {
+    DaySeparator {
+        ms: i64,
+    },
+    Bubble(Bubble),
+    /// Centered system line ("Alex left the conversation").
+    System {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bubble {
+    /// Message guid, or `client_id` for a pending outgoing message. Stable
+    /// across the pending -> confirmed transition so scroll doesn't jump.
+    pub key: String,
+    pub is_from_me: bool,
+    /// Sender label to show above the bubble (group chats, incoming only).
+    pub sender_label: Option<String>,
+    pub text: String,
+    pub sent_ms: i64,
+    pub status: BubbleStatus,
+    pub edited: bool,
+    pub retracted: bool,
+}
+
+/// Delivery status shown under/inside an outgoing bubble.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum BubbleStatus {
+    /// Incoming messages, or nothing to show.
+    #[default]
+    None,
+    /// Queued/sending (outbox not yet `sent`).
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ComposerView {
+    pub text: String,
+    /// Cursor position as a char index into `text`.
+    pub cursor: usize,
+    /// Greyed hint when empty ("Message Alex...").
+    pub placeholder: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlay {
+    QuickSwitcher(PickerView),
+    NewMessage(NewMessageView),
+    Help,
+}
+
+/// Fuzzy picker (Ctrl-K).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PickerView {
+    pub query: String,
+    pub results: Vec<PickerItem>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PickerItem {
+    pub title: String,
+    pub subtitle: String,
+    /// Existing chat to open, or...
+    pub chat_guid: Option<String>,
+    /// ...a bare handle for a new conversation.
+    pub handle: Option<String>,
+}
+
+/// "New message" dialog (`n`): choose a recipient, then compose.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewMessageView {
+    /// Text typed into the "To:" field (name, phone or email).
+    pub to_input: String,
+    pub suggestions: Vec<PickerItem>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_view_model_is_empty_and_connecting() {
+        let vm = ViewModel::default();
+        assert!(vm.chats.is_empty() && vm.thread.is_none() && vm.overlay.is_none());
+        assert_eq!(vm.connection, ConnectionStatus::Connecting);
+        assert_eq!(vm.focus, Focus::ChatList);
+    }
+}

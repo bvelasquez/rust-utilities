@@ -1,0 +1,1205 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "tui-messages protocol",
+    "version": "1",
+    "description": "HTTP/JSON API (protocol v1) between the Mac-side server and clients. JSON bodies use `application/json; charset=utf-8`. Timestamps are Unix epoch milliseconds and field names end in `_ms`. Identifiers (`guid`, `client_id`, `device_id`, `server_id`, `epoch`) are opaque strings. Optional fields are omitted when absent. Clients MUST ignore unknown fields and unknown event types. Every endpoint requires `Authorization: Bearer <token>` except `GET /v1/info` and `POST /v1/pair`. Non-2xx responses use `ApiError`."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:7878",
+      "description": "Local server (default port 7878)"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "tags": [
+    {"name": "Discovery", "description": "Server identity before and after pairing."},
+    {"name": "Pairing", "description": "One-time codes exchanged for device tokens."},
+    {"name": "Devices", "description": "Paired devices and revocation."},
+    {"name": "Chats", "description": "Chat list and message history."},
+    {"name": "Sync", "description": "Ordered event log."},
+    {"name": "Messages", "description": "Send text and inspect the outbox."},
+    {"name": "Reserved", "description": "Declared in v1 and answered with 501 not_implemented."}
+  ],
+  "paths": {
+    "/v1/info": {
+      "get": {
+        "tags": ["Discovery"],
+        "operationId": "getInfo",
+        "summary": "Server identity and protocol version",
+        "description": "No authentication required. Without a token the server returns the minimal form (`name`, `server_id`, `version`, `protocol`, `pairing_open`) so a client can verify the server before pairing. A valid bearer token additionally fills `capabilities`, `epoch`, and `head`. Both forms are the same `Info` schema; the authenticated fields are optional and omitted when unauthenticated. Clients MUST refuse a `protocol` major other than 1.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Minimal form when unauthenticated; extended form when a valid bearer token is presented.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/Info"},
+                "examples": {
+                  "minimal": {
+                    "summary": "Unauthenticated",
+                    "value": {
+                      "name": "macbook",
+                      "server_id": "srv_01h",
+                      "version": "0.1.0",
+                      "protocol": 1,
+                      "pairing_open": true
+                    }
+                  },
+                  "authenticated": {
+                    "summary": "Valid bearer token",
+                    "value": {
+                      "name": "macbook",
+                      "server_id": "srv_01h",
+                      "version": "0.1.0",
+                      "protocol": 1,
+                      "pairing_open": false,
+                      "capabilities": ["send.text", "sync.longpoll", "pairing"],
+                      "epoch": "ep_7f3a",
+                      "head": 1200
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/pair": {
+      "post": {
+        "tags": ["Pairing"],
+        "operationId": "pair",
+        "summary": "Exchange a pairing code for a device token",
+        "description": "No authentication required. `code` is 8 Crockford base32 characters shown as `XXXX-XXXX` (alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, case-insensitive; `O`→`0`, `I`/`L`→`1`; spaces and dashes ignored). Codes are single-use and valid for 10 minutes. The token is returned only once and stored hashed on the server. Failed attempts are rate-limited.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/PairRequest"},
+              "example": {
+                "code": "K7QX-92MF",
+                "device_name": "beast-pc-linux"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Device paired. Store `token`; it is not shown again.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/PairResponse"},
+                "example": {
+                  "token": "tm_0123456789abcdef0123456789abcdef",
+                  "device_id": "dev_01h",
+                  "server_id": "srv_01h",
+                  "server_name": "macbook"
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "429": {"$ref": "#/components/responses/RateLimited"}
+        }
+      }
+    },
+    "/v1/devices": {
+      "get": {
+        "tags": ["Devices"],
+        "operationId": "listDevices",
+        "summary": "List paired devices",
+        "description": "The caller's device has `current` true. Revoked tokens receive `401 unauthorized`.",
+        "responses": {
+          "200": {
+            "description": "Paired devices.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/DevicesResponse"},
+                "example": {
+                  "devices": [
+                    {
+                      "id": "dev_01h",
+                      "name": "beast-pc-linux",
+                      "created_ms": 1700000000000,
+                      "last_seen_ms": 1700000100000,
+                      "current": true
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/v1/devices/{id}": {
+      "delete": {
+        "tags": ["Devices"],
+        "operationId": "deleteDevice",
+        "summary": "Revoke a paired device",
+        "description": "Revokes the device token. A device may revoke itself. Subsequent use of a revoked token yields `401 unauthorized`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Device id.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "204": {"description": "Device revoked. No response body."},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/chats": {
+      "get": {
+        "tags": ["Chats"],
+        "operationId": "listChats",
+        "summary": "List chats",
+        "description": "Chats ordered by `last_activity_ms` descending. `cursor` in the response is the event head when the page was produced; after a full snapshot, continue `GET /v1/sync` from the `cursor` of the first page. `next_before` is absent when there are no older chats.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Values outside 1..200 are invalid.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 100
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "`last_activity_ms` from a previous page's `next_before`. Omit for the newest page.",
+            "schema": {"type": "integer", "format": "int64"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of chats.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ChatsPage"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/chats/{guid}/messages": {
+      "get": {
+        "tags": ["Chats"],
+        "operationId": "listMessages",
+        "summary": "List messages in a chat",
+        "description": "The newest `limit` messages older than `before`, returned ascending by time. URL-encode `guid` (it may contain `;` and `+`). `next_before` is an opaque token, absent when there are no older messages.",
+        "parameters": [
+          {
+            "name": "guid",
+            "in": "path",
+            "required": true,
+            "description": "Chat GUID, verbatim from Messages. Percent-encode reserved characters.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Values outside 1..200 are invalid.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "Opaque token from a previous page's `next_before`. Omit for the newest page.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of messages, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/MessagesPage"}
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/sync": {
+      "get": {
+        "tags": ["Sync"],
+        "operationId": "sync",
+        "summary": "Cursor-based event feed",
+        "description": "Ordered events with `seq` greater than `cursor`, ascending. `next_cursor` is the `seq` of the last returned event, or `cursor` when none were returned. `has_more` true means call again immediately. `wait` long-polls up to N seconds when nothing is pending; omit or `0` to return immediately (maximum 60). The server retains at least the last 7 days or 100,000 events.\n\n`reset` true means the client's state cannot continue (fresh client, `epoch` mismatch, or `cursor` older than the retained log). `events` is empty and `next_cursor` is the current head. The client MUST discard its cache, re-fetch `GET /v1/chats` (messages on demand), store `epoch`, and continue from `next_cursor`. Events are idempotent upserts; re-applying an overlap with the snapshot is safe. Apply events strictly in `seq` order.",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Last `seq` the client has applied. Use 0 for a fresh client.",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "default": 0
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "query",
+            "required": false,
+            "description": "Epoch of the client's cache. Omit when the client has no cache.",
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "wait",
+            "in": "query",
+            "required": false,
+            "description": "Long-poll seconds when no events are pending. 0 or omitted returns immediately. Values outside 0..60 are invalid.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum events to return. Values outside 1..1000 are invalid.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 500
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of events, or a reset instructing the client to resnapshot.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/SyncResponse"},
+                "examples": {
+                  "incremental": {
+                    "summary": "Events after the client's cursor",
+                    "value": {
+                      "epoch": "ep_7f3a",
+                      "events": [
+                        {
+                          "seq": 41,
+                          "ts_ms": 1700000000000,
+                          "type": "chat.upsert",
+                          "chat": {
+                            "guid": "any;-;+15551234567",
+                            "kind": "direct",
+                            "name": "Alex Doe",
+                            "service": "iMessage",
+                            "participants": [
+                              {"handle": "+15551234567", "name": "Alex Doe"}
+                            ],
+                            "last_activity_ms": 1700000000000,
+                            "unread_count": 1
+                          }
+                        },
+                        {
+                          "seq": 42,
+                          "ts_ms": 1700000000500,
+                          "type": "message.upsert",
+                          "message": {
+                            "guid": "5F2C8A",
+                            "chat_guid": "any;-;+15551234567",
+                            "is_from_me": false,
+                            "sender": {"handle": "+15551234567", "name": "Alex Doe"},
+                            "kind": "text",
+                            "text": "hello",
+                            "sent_ms": 1700000000000,
+                            "service": "iMessage"
+                          }
+                        }
+                      ],
+                      "next_cursor": 42,
+                      "has_more": false,
+                      "reset": false
+                    }
+                  },
+                  "reset": {
+                    "summary": "Cache cannot be continued",
+                    "value": {
+                      "epoch": "ep_new",
+                      "events": [],
+                      "next_cursor": 100,
+                      "has_more": false,
+                      "reset": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "503": {"$ref": "#/components/responses/Unavailable"}
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "tags": ["Messages"],
+        "operationId": "sendMessage",
+        "summary": "Enqueue an outgoing text",
+        "description": "Exactly one of `chat_guid` or `to` is set. `text` is non-empty and at most 16 KiB of UTF-8. Idempotent on `client_id`: the same id with the same body returns the existing outbox item (`200`); the same id with a different body returns `409`. A new id returns `202` with `state` `queued`. Progress arrives as `outbox.update` events (or `GET /v1/outbox/{client_id}`). The resulting message arrives as `message.upsert` with `client_id` set.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/SendRequest"},
+              "examples": {
+                "existingChat": {
+                  "summary": "Send into an existing chat",
+                  "value": {
+                    "client_id": "3f1c0c2e-7b2a-4d1e-9c55-0a1b2c3d4e5f",
+                    "chat_guid": "any;-;+15551234567",
+                    "text": "hi"
+                  }
+                },
+                "newDirect": {
+                  "summary": "Start a 1:1 by handle",
+                  "value": {
+                    "client_id": "3f1c0c2e-7b2a-4d1e-9c55-0a1b2c3d4e5f",
+                    "to": "+15551234567",
+                    "text": "hi"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. A new outbox item was queued.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/OutboxItem"},
+                "example": {
+                  "client_id": "3f1c0c2e-7b2a-4d1e-9c55-0a1b2c3d4e5f",
+                  "chat_guid": "any;-;+15551234567",
+                  "text": "hi",
+                  "state": "queued",
+                  "created_ms": 1700000000000,
+                  "updated_ms": 1700000000000
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Idempotent replay: this `client_id` was already stored with the same body.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/OutboxItem"},
+                "example": {
+                  "client_id": "3f1c0c2e-7b2a-4d1e-9c55-0a1b2c3d4e5f",
+                  "chat_guid": "any;-;+15551234567",
+                  "text": "hi",
+                  "state": "confirmed",
+                  "message_guid": "5F2C8A",
+                  "created_ms": 1700000000000,
+                  "updated_ms": 1700000005000
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "409": {"$ref": "#/components/responses/Conflict"}
+        }
+      }
+    },
+    "/v1/outbox/{client_id}": {
+      "get": {
+        "tags": ["Messages"],
+        "operationId": "getOutbox",
+        "summary": "Fetch one outbox item",
+        "description": "Current outbox row for `client_id`, or `404` when unknown.",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "required": true,
+            "description": "Client-chosen idempotency key.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The outbox item.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/OutboxItem"}
+              }
+            }
+          },
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/v1/attachments/{id}": {
+      "get": {
+        "tags": ["Reserved"],
+        "operationId": "getAttachment",
+        "summary": "Download an attachment (reserved)",
+        "description": "Reserved. Protocol v1 returns `501` with code `not_implemented`. Attachment metadata on messages is informational only.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Attachment id from `AttachmentMeta`.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "501": {"$ref": "#/components/responses/NotImplemented"}
+        }
+      }
+    },
+    "/v1/search": {
+      "get": {
+        "tags": ["Reserved"],
+        "operationId": "search",
+        "summary": "Search messages (reserved)",
+        "description": "Reserved. Protocol v1 returns `501` with code `not_implemented`.",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Search query. Ignored in v1; the endpoint is not implemented.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "501": {"$ref": "#/components/responses/NotImplemented"}
+        }
+      }
+    },
+    "/v1/chats/{guid}/read": {
+      "post": {
+        "tags": ["Reserved"],
+        "operationId": "markChatRead",
+        "summary": "Mark a chat read (reserved)",
+        "description": "Reserved. Protocol v1 returns `501` with code `not_implemented`. `unread_count` on chats is a read-only mirror of Messages.",
+        "parameters": [
+          {
+            "name": "guid",
+            "in": "path",
+            "required": true,
+            "description": "Chat GUID. Percent-encode reserved characters.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "501": {"$ref": "#/components/responses/NotImplemented"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Per-device token from `POST /v1/pair` (prefix `tm_`). Header: `Authorization: Bearer <token>`."
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Malformed or invalid input (`bad_request`).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "bad_request",
+                "message": "set exactly one of chat_guid or to"
+              }
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "Missing, invalid, or revoked token (`unauthorized`).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "unauthorized",
+                "message": "missing or invalid token"
+              }
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Authenticated but not allowed (`forbidden`), or a wrong, expired, or already used pairing code (`pairing_code_invalid`, HTTP 403).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "examples": {
+              "forbidden": {
+                "summary": "Not allowed",
+                "value": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "not allowed"
+                  }
+                }
+              },
+              "pairing_code_invalid": {
+                "summary": "Pairing code rejected",
+                "value": {
+                  "error": {
+                    "code": "pairing_code_invalid",
+                    "message": "pairing code is invalid, expired, or already used"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown chat, message, device, or outbox item (`not_found`).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "not_found",
+                "message": "unknown resource"
+              }
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "`client_id` was reused with a different body (`conflict`).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "conflict",
+                "message": "client_id reused with a different body"
+              }
+            }
+          }
+        }
+      },
+      "RateLimited": {
+        "description": "Too many attempts (`rate_limited`). Honor `retry_after_ms`.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "rate_limited",
+                "message": "too many attempts",
+                "retry_after_ms": 5000
+              }
+            }
+          }
+        }
+      },
+      "NotImplemented": {
+        "description": "Reserved feature (`not_implemented`).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "not_implemented",
+                "message": "not implemented"
+              }
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Server cannot currently serve the request, for example chat.db is unreadable (`unavailable`).",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/ApiError"},
+            "example": {
+              "error": {
+                "code": "unavailable",
+                "message": "chat database is unreadable"
+              }
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Info": {
+        "type": "object",
+        "description": "One schema for both forms of `GET /v1/info`. Unauthenticated responses omit `capabilities`, `epoch`, and `head`.",
+        "required": ["name", "server_id", "version", "protocol", "pairing_open"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Friendly server name (default: the Mac hostname)."
+          },
+          "server_id": {
+            "type": "string",
+            "description": "Stable id of this server installation."
+          },
+          "version": {
+            "type": "string",
+            "description": "Server software version (semver)."
+          },
+          "protocol": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Protocol major version. Clients MUST refuse a value other than 1."
+          },
+          "pairing_open": {
+            "type": "boolean",
+            "description": "A pairing code is currently active."
+          },
+          "capabilities": {
+            "type": "array",
+            "description": "Present only when authenticated, omitted when empty. Known values: `send.text`, `sync.longpoll`, `pairing`. Reserved and not implemented in v1: `attachments`, `reactions`, `search`, `mark_read`.",
+            "items": {"type": "string"}
+          },
+          "epoch": {
+            "type": "string",
+            "description": "Current cache epoch. Present only when authenticated. Changes when the cache is rebuilt or chat.db is replaced."
+          },
+          "head": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Highest event `seq` right now. Present only when authenticated."
+          }
+        }
+      },
+      "PairRequest": {
+        "type": "object",
+        "required": ["code", "device_name"],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Pairing code as typed. The server normalizes case, dashes, spaces, and Crockford confusions (`O`→`0`, `I`/`L`→`1`) into canonical `XXXX-XXXX`."
+          },
+          "device_name": {
+            "type": "string",
+            "description": "Label for this device, shown in the device list."
+          }
+        }
+      },
+      "PairResponse": {
+        "type": "object",
+        "required": ["token", "device_id", "server_id", "server_name"],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "Bearer token for this device, shown only once. Prefix `tm_`."
+          },
+          "device_id": {"type": "string"},
+          "server_id": {"type": "string"},
+          "server_name": {"type": "string"}
+        }
+      },
+      "Device": {
+        "type": "object",
+        "required": ["id", "name", "created_ms", "current"],
+        "properties": {
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the device was paired."
+          },
+          "last_seen_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last time this device was seen. Omitted when unknown."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "True for the device making the request. Always serialized."
+          }
+        }
+      },
+      "DevicesResponse": {
+        "type": "object",
+        "required": ["devices"],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Device"}
+          }
+        }
+      },
+      "Chat": {
+        "type": "object",
+        "description": "`guid` is stored verbatim from Messages and is opaque to clients. On macOS 26, chat GUIDs start with `any;` (`any;-;<handle>` direct, `any;+;chat…` group).",
+        "required": ["guid", "kind", "name", "service", "participants", "last_activity_ms", "unread_count"],
+        "properties": {
+          "guid": {"type": "string"},
+          "kind": {"$ref": "#/components/schemas/ChatKind"},
+          "name": {
+            "type": "string",
+            "description": "Resolved list title: group name if set, otherwise participant names, otherwise the raw identifier."
+          },
+          "group_name": {
+            "type": "string",
+            "description": "User-set group name. Omitted when unset."
+          },
+          "service": {
+            "type": "string",
+            "description": "Chat service, such as `iMessage`, `SMS`, or `RCS`."
+          },
+          "participants": {
+            "type": "array",
+            "description": "Everyone except the local user.",
+            "items": {"$ref": "#/components/schemas/Participant"}
+          },
+          "last_message": {
+            "$ref": "#/components/schemas/MessagePreview",
+            "description": "Newest message summary. Omitted when the chat has no messages."
+          },
+          "last_activity_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sort key (newest message time, or 0 if empty)."
+          },
+          "unread_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Read-only mirror of incoming messages not yet read in Messages. Always serialized (0 when none)."
+          },
+          "archived": {
+            "type": "boolean",
+            "description": "Omitted when false."
+          }
+        }
+      },
+      "ChatKind": {
+        "type": "string",
+        "enum": ["direct", "group"]
+      },
+      "Participant": {
+        "type": "object",
+        "required": ["handle"],
+        "properties": {
+          "handle": {
+            "type": "string",
+            "description": "Phone number (E.164) or email, exactly as stored by Messages."
+          },
+          "name": {
+            "type": "string",
+            "description": "Contact name resolved on the server. Omitted when unknown."
+          }
+        }
+      },
+      "MessagePreview": {
+        "type": "object",
+        "required": ["guid", "text", "is_from_me", "sent_ms"],
+        "properties": {
+          "guid": {"type": "string"},
+          "text": {
+            "type": "string",
+            "description": "Display text, or a placeholder such as `[Attachment]`."
+          },
+          "is_from_me": {"type": "boolean"},
+          "sent_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "Message": {
+        "type": "object",
+        "description": "Attachment-only messages use `kind` `attachment` and an empty `text`; clients SHOULD show a placeholder such as `[Attachment]`. There is no attachment download in v1.",
+        "required": ["guid", "chat_guid", "is_from_me", "kind", "text", "sent_ms", "service"],
+        "properties": {
+          "guid": {"type": "string"},
+          "chat_guid": {"type": "string"},
+          "is_from_me": {"type": "boolean"},
+          "sender": {
+            "$ref": "#/components/schemas/Participant",
+            "description": "Sender of an incoming message. Omitted when `is_from_me` is true."
+          },
+          "kind": {"$ref": "#/components/schemas/MessageKind"},
+          "text": {
+            "type": "string",
+            "description": "Decoded body. May be empty for attachment or app messages."
+          },
+          "sent_ms": {"type": "integer", "format": "int64"},
+          "delivered_ms": {"type": "integer", "format": "int64"},
+          "read_ms": {"type": "integer", "format": "int64"},
+          "edited_ms": {"type": "integer", "format": "int64"},
+          "retracted": {
+            "type": "boolean",
+            "description": "Omitted when false."
+          },
+          "service": {
+            "type": "string",
+            "description": "Service that carried the message, such as `iMessage`, `SMS`, or `RCS`."
+          },
+          "state": {
+            "allOf": [{"$ref": "#/components/schemas/DeliveryState"}],
+            "description": "Delivery state. Present only for messages with `is_from_me` true."
+          },
+          "client_id": {
+            "type": "string",
+            "description": "Set when the message was sent through the outbox, so the sender can replace its pending bubble."
+          },
+          "reply_to_guid": {"type": "string"},
+          "attachments": {
+            "type": "array",
+            "description": "Informational metadata. Omitted when empty. No download endpoint in v1.",
+            "items": {"$ref": "#/components/schemas/AttachmentMeta"}
+          },
+          "reactions": {
+            "type": "array",
+            "description": "Tapbacks. Omitted when empty. v1 servers may always omit this.",
+            "items": {"$ref": "#/components/schemas/Reaction"}
+          }
+        }
+      },
+      "MessageKind": {
+        "type": "string",
+        "description": "`text` is ordinary text. `attachment` is attachment-only (empty or placeholder text). `app` is a rich-link or balloon the server cannot render. `system` is a group event whose `text` is ready to display.",
+        "enum": ["text", "attachment", "app", "system"]
+      },
+      "DeliveryState": {
+        "type": "string",
+        "enum": ["sent", "delivered", "read", "failed"]
+      },
+      "AttachmentMeta": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "mime": {"type": "string"},
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Byte size."
+          }
+        }
+      },
+      "Reaction": {
+        "type": "object",
+        "required": ["kind", "is_from_me", "ms"],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`love`, `like`, `dislike`, `laugh`, `emphasis`, `question`, or `emoji`."
+          },
+          "emoji": {
+            "type": "string",
+            "description": "Present when `kind` is `emoji`."
+          },
+          "sender": {"$ref": "#/components/schemas/Participant"},
+          "is_from_me": {"type": "boolean"},
+          "ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "Event": {
+        "description": "One log entry: `seq`, `ts_ms`, `type`, and a type-specific payload, flattened. Clients MUST ignore unknown `type` values (do not fail the sync page) and MUST ignore unknown fields. Applying an event twice is safe. Known types: `chat.upsert` (create or replace a chat, last write wins), `message.upsert` (create or replace a message), `message.delete` (remove from the local view), `outbox.update` (an outbox item changed state).",
+        "oneOf": [
+          {"$ref": "#/components/schemas/ChatUpsertEvent"},
+          {"$ref": "#/components/schemas/MessageUpsertEvent"},
+          {"$ref": "#/components/schemas/MessageDeleteEvent"},
+          {"$ref": "#/components/schemas/OutboxUpdateEvent"}
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "chat.upsert": "#/components/schemas/ChatUpsertEvent",
+            "message.upsert": "#/components/schemas/MessageUpsertEvent",
+            "message.delete": "#/components/schemas/MessageDeleteEvent",
+            "outbox.update": "#/components/schemas/OutboxUpdateEvent"
+          }
+        }
+      },
+      "ChatUpsertEvent": {
+        "type": "object",
+        "description": "Create or replace a chat (idempotent, last write wins).",
+        "required": ["seq", "ts_ms", "type", "chat"],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Strictly increasing sequence number, unique per server epoch."
+          },
+          "ts_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Server time the event was recorded."
+          },
+          "type": {"type": "string", "const": "chat.upsert"},
+          "chat": {"$ref": "#/components/schemas/Chat"}
+        }
+      },
+      "MessageUpsertEvent": {
+        "type": "object",
+        "description": "Create or replace a message (idempotent, last write wins).",
+        "required": ["seq", "ts_ms", "type", "message"],
+        "properties": {
+          "seq": {"type": "integer", "format": "int64"},
+          "ts_ms": {"type": "integer", "format": "int64"},
+          "type": {"type": "string", "const": "message.upsert"},
+          "message": {"$ref": "#/components/schemas/Message"}
+        }
+      },
+      "MessageDeleteEvent": {
+        "type": "object",
+        "description": "Remove a message from the local view.",
+        "required": ["seq", "ts_ms", "type", "guid", "chat_guid"],
+        "properties": {
+          "seq": {"type": "integer", "format": "int64"},
+          "ts_ms": {"type": "integer", "format": "int64"},
+          "type": {"type": "string", "const": "message.delete"},
+          "guid": {"type": "string", "description": "Message GUID to remove."},
+          "chat_guid": {"type": "string"}
+        }
+      },
+      "OutboxUpdateEvent": {
+        "type": "object",
+        "description": "An outbox item changed state.",
+        "required": ["seq", "ts_ms", "type", "outbox"],
+        "properties": {
+          "seq": {"type": "integer", "format": "int64"},
+          "ts_ms": {"type": "integer", "format": "int64"},
+          "type": {"type": "string", "const": "outbox.update"},
+          "outbox": {"$ref": "#/components/schemas/OutboxItem"}
+        }
+      },
+      "OutboxItem": {
+        "type": "object",
+        "description": "States move `queued` → `sending` → `sent` → `confirmed`, or `failed`. `sent` means Messages accepted it. `confirmed` means the real row was found and `message_guid` is set. A `sent` item that is never matched stays `sent`.",
+        "required": ["client_id", "text", "state", "created_ms", "updated_ms"],
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "description": "Client-chosen idempotency key (UUID recommended)."
+          },
+          "chat_guid": {
+            "type": "string",
+            "description": "Target chat, if sent to an existing chat or resolved from `to`. Omitted when unset."
+          },
+          "to": {
+            "type": "string",
+            "description": "Target handle when sending to a new 1:1 conversation. Omitted when unset."
+          },
+          "text": {"type": "string"},
+          "state": {"$ref": "#/components/schemas/OutboxState"},
+          "message_guid": {
+            "type": "string",
+            "description": "Real message GUID once `confirmed`. Omitted otherwise."
+          },
+          "error": {
+            "type": "string",
+            "description": "Human-readable failure reason when `failed`. Omitted otherwise."
+          },
+          "created_ms": {"type": "integer", "format": "int64"},
+          "updated_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "OutboxState": {
+        "type": "string",
+        "enum": ["queued", "sending", "sent", "confirmed", "failed"]
+      },
+      "ChatsPage": {
+        "type": "object",
+        "required": ["epoch", "cursor", "chats"],
+        "properties": {
+          "epoch": {"type": "string"},
+          "cursor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Event `seq` when this page was produced. After a full snapshot, continue syncing from the `cursor` of the first page."
+          },
+          "chats": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Chat"}
+          },
+          "next_before": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Pass as the `before` query to get the next older page. Omitted when exhausted."
+          }
+        }
+      },
+      "MessagesPage": {
+        "type": "object",
+        "required": ["chat_guid", "messages"],
+        "properties": {
+          "chat_guid": {"type": "string"},
+          "messages": {
+            "type": "array",
+            "description": "Ascending chronological order.",
+            "items": {"$ref": "#/components/schemas/Message"}
+          },
+          "next_before": {
+            "type": "string",
+            "description": "Opaque token. Pass as the `before` query to get the next older page. Omitted when exhausted."
+          }
+        }
+      },
+      "SyncResponse": {
+        "type": "object",
+        "required": ["epoch", "events", "next_cursor", "has_more", "reset"],
+        "properties": {
+          "epoch": {"type": "string"},
+          "events": {
+            "type": "array",
+            "items": {"$ref": "#/components/schemas/Event"}
+          },
+          "next_cursor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cursor for the next call: `seq` of the last event returned, the request cursor when no events were returned, or the current head when `reset` is true."
+          },
+          "has_more": {
+            "type": "boolean",
+            "description": "More events are immediately available beyond `limit`. Always serialized."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "When true, discard client state and resnapshot. `events` is empty and `next_cursor` is the current head. Always serialized."
+          }
+        }
+      },
+      "SendRequest": {
+        "type": "object",
+        "description": "Exactly one of `chat_guid` or `to`. `client_id` is 1..=128 characters after trim. `text` is non-empty after trim and at most 16384 UTF-8 bytes.",
+        "required": ["client_id", "text"],
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Idempotency key. Re-posting the same id never sends twice."
+          },
+          "chat_guid": {
+            "type": "string",
+            "description": "Existing chat. Set this or `to`, not both."
+          },
+          "to": {
+            "type": "string",
+            "description": "Phone number or email for a new 1:1 conversation. Set this or `chat_guid`, not both."
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384,
+            "description": "Message body. Rejected when empty or whitespace-only, or when the UTF-8 encoding exceeds 16384 bytes."
+          }
+        },
+        "oneOf": [
+          {
+            "required": ["chat_guid"],
+            "not": {"required": ["to"]}
+          },
+          {
+            "required": ["to"],
+            "not": {"required": ["chat_guid"]}
+          }
+        ]
+      },
+      "ApiError": {
+        "type": "object",
+        "description": "Body of every non-2xx response.",
+        "required": ["error"],
+        "properties": {
+          "error": {"$ref": "#/components/schemas/ErrorBody"}
+        },
+        "example": {
+          "error": {
+            "code": "rate_limited",
+            "message": "too many attempts",
+            "retry_after_ms": 5000
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": {"$ref": "#/components/schemas/ErrorCode"},
+          "message": {
+            "type": "string",
+            "description": "Human-readable, safe to show to users."
+          },
+          "retry_after_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Present on `rate_limited`. Clients should wait at least this long before retrying."
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "`bad_request` 400, `unauthorized` 401, `forbidden` 403, `pairing_code_invalid` 403, `not_found` 404, `conflict` 409, `rate_limited` 429, `internal` 500, `not_implemented` 501, `unavailable` 503.",
+        "enum": [
+          "bad_request",
+          "unauthorized",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "pairing_code_invalid",
+          "rate_limited",
+          "not_implemented",
+          "unavailable",
+          "internal"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,457 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::actions::Action;
+use super::app_state::{AppState, OverlayState};
+use super::composer_edit;
+use tm_client::SendTarget;
+
+use crate::viewmodel::Focus;
+
+#[derive(Debug, Clone, Default)]
+pub struct OverlayChoice {
+    pub chat_guid: Option<String>,
+    pub handle: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KeyContext {
+    pub chat_count: usize,
+    pub overlay_choices: Vec<OverlayChoice>,
+    pub failed_client_ids: Vec<String>,
+}
+
+pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return handle_ctrl_c(state);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+        return vec![Action::Quit];
+    }
+
+    if state.overlay.is_some() {
+        return handle_overlay_key(state, key, ctx);
+    }
+
+    match state.focus {
+        Focus::ChatList => handle_chat_list(state, key, ctx),
+        Focus::Thread => handle_thread(state, key, ctx),
+        Focus::Composer => handle_composer(state, key),
+    }
+}
+
+fn handle_ctrl_c(state: &mut AppState) -> Vec<Action> {
+    if state.focus == Focus::Composer && !state.composer_text.is_empty() {
+        if state.quit_armed {
+            return vec![Action::Quit];
+        }
+        state.quit_armed = true;
+        return vec![Action::ShowToast("Press Ctrl-C again to quit".into())];
+    }
+    vec![Action::Quit]
+}
+
+fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
+    if state.filter_active {
+        return handle_filter_keys(state, key, ctx);
+    }
+
+    let mut actions = Vec::new();
+    match (key.modifiers, key.code) {
+        (_, KeyCode::Char('/')) => {
+            state.filter_active = true;
+        }
+        (m, KeyCode::Char('n')) if !m.contains(KeyModifiers::CONTROL) => {
+            state.overlay = Some(OverlayState::NewMessage {
+                to_input: String::new(),
+                selected: 0,
+            });
+        }
+        (m, KeyCode::Char('k')) if m.contains(KeyModifiers::CONTROL) => {
+            state.overlay = Some(OverlayState::QuickSwitcher {
+                query: String::new(),
+                selected: 0,
+            });
+        }
+        (_, KeyCode::Char('?')) => {
+            state.overlay = Some(OverlayState::Help);
+        }
+        (_, KeyCode::Char('q')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::Quit);
+            }
+        }
+        (_, KeyCode::Char('j') | KeyCode::Down) => {
+            move_list(state, 1, ctx.chat_count);
+        }
+        (_, KeyCode::Char('k') | KeyCode::Up) => {
+            move_list(state, -1, ctx.chat_count);
+        }
+        (_, KeyCode::Char('g')) => {
+            state.list_cursor = 0;
+        }
+        (_, KeyCode::Char('G')) => {
+            if ctx.chat_count > 0 {
+                state.list_cursor = ctx.chat_count - 1;
+            }
+        }
+        (_, KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right) => {
+            if let Some(guid) = state.selected_chat_guid.clone() {
+                actions.push(Action::OpenChat(guid));
+                state.focus = Focus::Composer;
+            }
+        }
+        (_, KeyCode::Tab) if state.open_chat_guid.is_some() => {
+            state.focus = Focus::Thread;
+        }
+        _ => {}
+    }
+    actions
+}
+
+fn handle_filter_keys(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
+    match key.code {
+        KeyCode::Esc => {
+            state.filter_active = false;
+        }
+        KeyCode::Backspace => {
+            state.chat_filter.pop();
+            state.list_cursor = 0;
+        }
+        KeyCode::Enter => {
+            state.filter_active = false;
+        }
+        KeyCode::Down => {
+            move_list(state, 1, ctx.chat_count);
+        }
+        KeyCode::Up => {
+            move_list(state, -1, ctx.chat_count);
+        }
+        KeyCode::Char(c) => {
+            if c == 'j' {
+                move_list(state, 1, ctx.chat_count);
+            } else if c == 'k' {
+                move_list(state, -1, ctx.chat_count);
+            } else {
+                state.chat_filter.push(c);
+                state.list_cursor = 0;
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
+    let mut actions = Vec::new();
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(1);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(1);
+        }
+        KeyCode::PageDown => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
+        }
+        KeyCode::PageUp => {
+            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(10);
+        }
+        KeyCode::Home => {
+            state.scroll_from_bottom = usize::MAX / 2;
+        }
+        KeyCode::End => {
+            state.scroll_from_bottom = 0;
+        }
+        KeyCode::Tab | KeyCode::Esc => {
+            cycle_focus(state);
+        }
+        KeyCode::Char('r') => {
+            if let Some(cid) = ctx_first_failed(ctx) {
+                actions.push(Action::RetrySend(cid));
+            }
+        }
+        _ => {}
+    }
+    actions
+}
+
+fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    match key.code {
+        KeyCode::Enter if !(shift || alt || ctrl) => {
+            let text = state.composer_text.trim().to_string();
+            if !text.is_empty() {
+                let target = if let Some(ref g) = state.open_chat_guid {
+                    SendTarget::Chat(g.clone())
+                } else if let Some(ref h) = state.draft_to {
+                    SendTarget::To(h.clone())
+                } else {
+                    return actions;
+                };
+                actions.push(Action::SendMessage { target, text });
+                state.composer_text.clear();
+                state.composer_cursor = 0;
+            }
+        }
+        KeyCode::Esc => {
+            state.focus = Focus::Thread;
+        }
+        KeyCode::Tab => cycle_focus(state),
+        KeyCode::Backspace => {
+            composer_edit::backspace(&mut state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Delete => {
+            composer_edit::delete_forward(&mut state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Left if ctrl => {
+            composer_edit::move_word_left(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Right if ctrl => {
+            composer_edit::move_word_right(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Left if alt => {
+            composer_edit::move_word_left(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Right if alt => {
+            composer_edit::move_word_right(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Left => composer_edit::move_left(&mut state.composer_cursor),
+        KeyCode::Right => {
+            composer_edit::move_right(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Home if ctrl => composer_edit::move_home(&mut state.composer_cursor),
+        KeyCode::End if ctrl => {
+            composer_edit::move_end(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Home => composer_edit::move_home(&mut state.composer_cursor),
+        KeyCode::End => composer_edit::move_end(&state.composer_text, &mut state.composer_cursor),
+        KeyCode::Char('a') if ctrl => composer_edit::move_home(&mut state.composer_cursor),
+        KeyCode::Char('e') if ctrl => {
+            composer_edit::move_end(&state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Char('w') if ctrl => composer_edit::delete_word_backward(
+            &mut state.composer_text,
+            &mut state.composer_cursor,
+        ),
+        KeyCode::Char('u') if ctrl => {
+            composer_edit::clear_line(&mut state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Char('j') if shift || alt || ctrl => {
+            composer_edit::insert_newline(&mut state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Enter if shift || alt || ctrl => {
+            composer_edit::insert_newline(&mut state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Char(c) if !ctrl => {
+            composer_edit::insert_char(&mut state.composer_text, &mut state.composer_cursor, c);
+            state.quit_armed = false;
+        }
+        _ => {}
+    }
+    actions
+}
+
+fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
+    let mut actions = Vec::new();
+    match key.code {
+        KeyCode::Esc => {
+            state.overlay = None;
+        }
+        KeyCode::Up | KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            bump_overlay_selection(state, -1);
+        }
+        KeyCode::Down | KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            bump_overlay_selection(state, 1);
+        }
+        KeyCode::Up => bump_overlay_selection(state, -1),
+        KeyCode::Down => bump_overlay_selection(state, 1),
+        KeyCode::Backspace => match state.overlay.as_mut() {
+            Some(OverlayState::QuickSwitcher { query, .. }) => {
+                query.pop();
+            }
+            Some(OverlayState::NewMessage { to_input, .. }) => {
+                to_input.pop();
+            }
+            _ => {}
+        },
+        KeyCode::Enter => {
+            actions.extend(overlay_confirm(state, ctx));
+        }
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            match state.overlay.as_mut() {
+                Some(OverlayState::QuickSwitcher {
+                    query, selected, ..
+                }) => {
+                    query.push(c);
+                    *selected = 0;
+                }
+                Some(OverlayState::NewMessage {
+                    to_input, selected, ..
+                }) => {
+                    to_input.push(c);
+                    *selected = 0;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    actions
+}
+
+fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let Some(overlay) = state.overlay.as_ref() else {
+        return actions;
+    };
+    let selected = match overlay {
+        OverlayState::QuickSwitcher { selected, .. }
+        | OverlayState::NewMessage { selected, .. } => *selected,
+        OverlayState::Help => {
+            state.overlay = None;
+            return actions;
+        }
+    };
+    let Some(choice) = ctx.overlay_choices.get(selected) else {
+        return actions;
+    };
+    state.overlay = None;
+    if let Some(ref g) = choice.chat_guid {
+        actions.push(Action::OpenChat(g.clone()));
+        actions.push(Action::MarkViewed(g.clone()));
+        state.focus = Focus::Composer;
+    } else if let Some(ref h) = choice.handle {
+        state.open_chat_guid = None;
+        state.draft_to = Some(h.clone());
+        state.focus = Focus::Composer;
+    }
+    actions
+}
+
+fn move_list(state: &mut AppState, delta: i32, count: usize) -> Vec<Action> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let next = if delta < 0 {
+        state.list_cursor.saturating_sub(1)
+    } else {
+        (state.list_cursor + 1).min(count - 1)
+    };
+    state.list_cursor = next;
+    Vec::new()
+}
+
+fn cycle_focus(state: &mut AppState) {
+    state.focus = match state.focus {
+        Focus::ChatList => Focus::Thread,
+        Focus::Thread => {
+            if state.open_chat_guid.is_some() || state.draft_to.is_some() {
+                Focus::Composer
+            } else {
+                Focus::ChatList
+            }
+        }
+        Focus::Composer => Focus::ChatList,
+    };
+}
+
+fn bump_overlay_selection(state: &mut AppState, delta: i32) {
+    let Some(overlay) = state.overlay.as_mut() else {
+        return;
+    };
+    match overlay {
+        OverlayState::QuickSwitcher { selected, .. }
+        | OverlayState::NewMessage { selected, .. } => {
+            if delta < 0 {
+                *selected = selected.saturating_sub(1);
+            } else {
+                *selected = selected.saturating_add(1);
+            }
+        }
+        OverlayState::Help => {}
+    }
+}
+
+fn typing_in_filter(state: &AppState) -> bool {
+    state.filter_active && !state.chat_filter.is_empty()
+}
+
+fn ctx_first_failed(ctx: &KeyContext) -> Option<String> {
+    ctx.failed_client_ids.last().cloned()
+}
+
+pub fn apply_paste(state: &mut AppState, paste: &str) {
+    if state.focus == Focus::Composer {
+        composer_edit::insert_paste(&mut state.composer_text, &mut state.composer_cursor, paste);
+    }
+}
+
+/// Update list selection from filtered chat guids (newest-first order).
+pub fn sync_list_selection(state: &mut AppState, filtered_guids: &[String]) {
+    if filtered_guids.is_empty() {
+        state.selected_chat_guid = None;
+        return;
+    }
+    if state.list_cursor >= filtered_guids.len() {
+        state.list_cursor = filtered_guids.len() - 1;
+    }
+    state.selected_chat_guid = Some(filtered_guids[state.list_cursor].clone());
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key_char(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty())
+    }
+
+    #[test]
+    fn chat_list_navigation_and_open() {
+        let mut st = AppState::default();
+        st.selected_chat_guid = Some("g1".into());
+        let ctx = KeyContext {
+            chat_count: 3,
+            ..Default::default()
+        };
+        handle_key(&mut st, key_char('j'), &ctx);
+        assert_eq!(st.list_cursor, 1);
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+            &ctx,
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::OpenChat(_))));
+        assert_eq!(st.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn composer_send_and_quit_arm() {
+        let mut st = AppState::default();
+        st.open_chat_guid = Some("c1".into());
+        st.focus = Focus::Composer;
+        st.composer_text = "hello".into();
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+            &KeyContext::default(),
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::SendMessage { .. })));
+        assert!(st.composer_text.is_empty());
+    }
+
+    #[test]
+    fn filter_slash_mode() {
+        let mut st = AppState::default();
+        handle_key(&mut st, key_char('/'), &KeyContext::default());
+        assert!(st.filter_active);
+        handle_key(&mut st, key_char('x'), &KeyContext::default());
+        assert_eq!(st.chat_filter, "x");
+    }
+}

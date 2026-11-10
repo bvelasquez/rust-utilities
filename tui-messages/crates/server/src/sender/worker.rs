@@ -1,0 +1,154 @@
+//! Outbox send worker and crash recovery.
+
+use std::sync::Arc;
+
+use tm_proto::OutboxState;
+use tokio::sync::mpsc;
+
+use crate::store::Store;
+
+use super::{SendHandle, SendHandleInner, SendTarget, Sender};
+
+const RESTART_ERROR: &str = "interrupted by a server restart; retry";
+const WORKER_GONE_ERROR: &str = "send worker is not running";
+
+pub(crate) fn spawn_worker(store: Arc<dyn Store>, sender: Arc<dyn Sender>) -> SendHandle {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let store_worker = Arc::clone(&store);
+    let sender_worker = Arc::clone(&sender);
+    tokio::spawn(async move {
+        while let Some(client_id) = rx.recv().await {
+            process_client_id(store_worker.clone(), sender_worker.clone(), client_id).await;
+        }
+    });
+    SendHandle {
+        inner: Arc::new(SendHandleInner { tx, store }),
+    }
+}
+
+pub(crate) fn recover(store: &dyn Store) -> anyhow::Result<Vec<String>> {
+    let pending = store.outbox_pending()?;
+    let mut requeue = Vec::new();
+    for item in pending {
+        match item.state {
+            OutboxState::Sending => {
+                let _ = store.outbox_set_state(
+                    &item.client_id,
+                    OutboxState::Failed,
+                    None,
+                    Some(RESTART_ERROR),
+                );
+            }
+            OutboxState::Queued => requeue.push(item.client_id),
+            _ => {}
+        }
+    }
+    Ok(requeue)
+}
+
+pub(crate) fn enqueue_client(handle: &SendHandle, client_id: String) {
+    if handle.inner.tx.send(client_id.clone()).is_err() {
+        let store = Arc::clone(&handle.inner.store);
+        let id = client_id.clone();
+        let msg = WORKER_GONE_ERROR.to_string();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            drop(rt.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.outbox_set_state(&id, OutboxState::Failed, None, Some(&msg));
+                })
+                .await;
+            }));
+        }
+    }
+}
+
+async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, client_id: String) {
+    let store_load = Arc::clone(&store);
+    let id = client_id.clone();
+    let item = match tokio::task::spawn_blocking(move || store_load.outbox_get(&id)).await {
+        Ok(Ok(Some(item))) => item,
+        Ok(Ok(None)) => {
+            tracing::warn!(client_id = %client_id, "outbox item missing for send");
+            return;
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(client_id = %client_id, error = %e, "outbox load failed");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(client_id = %client_id, error = %e, "outbox load task failed");
+            return;
+        }
+    };
+
+    if item.state != OutboxState::Queued {
+        tracing::debug!(client_id = %client_id, state = ?item.state, "skip send; not queued");
+        return;
+    }
+
+    let client_id = item.client_id.clone();
+    let store_mark = Arc::clone(&store);
+    let send_id = client_id.clone();
+    let marked = tokio::task::spawn_blocking(move || {
+        store_mark.outbox_set_state(&send_id, OutboxState::Sending, None, None)
+    })
+    .await;
+    match marked {
+        Ok(Ok(Some(_))) => {}
+        _ => {
+            tracing::warn!(client_id = %client_id, "failed to mark outbox sending");
+            return;
+        }
+    }
+
+    let target = resolve_target(&store, &item).await;
+    let Some(target) = target else {
+        fail_item(&store, &client_id, "missing send target").await;
+        return;
+    };
+
+    let text = item.text.clone();
+    let send_result = sender.send(&target, &text).await;
+    match send_result {
+        Ok(()) => {
+            let store_ok = Arc::clone(&store);
+            let id = client_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_ok.outbox_set_state(&id, OutboxState::Sent, None, None)
+            })
+            .await;
+        }
+        Err(err) => {
+            let msg = err.user_message();
+            fail_item(&store, &client_id, &msg).await;
+        }
+    }
+}
+
+async fn resolve_target(store: &Arc<dyn Store>, item: &tm_proto::OutboxItem) -> Option<SendTarget> {
+    if let Some(guid) = item.chat_guid.as_deref() {
+        return Some(SendTarget::Chat(guid.to_string()));
+    }
+    let to = item.to.as_deref()?;
+    let store_find = Arc::clone(store);
+    let handle = to.to_string();
+    let guid = tokio::task::spawn_blocking(move || store_find.find_direct_chat(&handle))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+    Some(match guid {
+        Some(g) => SendTarget::Chat(g),
+        None => SendTarget::Handle(to.to_string()),
+    })
+}
+
+async fn fail_item(store: &Arc<dyn Store>, client_id: &str, message: &str) {
+    let store_fail = Arc::clone(store);
+    let id = client_id.to_string();
+    let msg = message.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        store_fail.outbox_set_state(&id, OutboxState::Failed, None, Some(&msg))
+    })
+    .await;
+}

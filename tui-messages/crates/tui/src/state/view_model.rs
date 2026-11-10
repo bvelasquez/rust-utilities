@@ -1,0 +1,491 @@
+use tm_client::SyncStatus;
+use tm_proto::model::{DeliveryState, MessageKind};
+use tm_proto::{Chat, Message};
+
+use super::app_state::{AppState, OverlayState};
+use super::overlay::{new_message_suggestions, quick_switcher_results};
+use super::snapshot::DataSnapshot;
+use crate::viewmodel::{
+    Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, NewMessageView, Overlay,
+    ThreadItem, ThreadView, ViewModel,
+};
+
+pub fn build_view_model(
+    state: &AppState,
+    data: &DataSnapshot,
+    now_ms: i64,
+    utc_offset_secs: i32,
+    unicode: bool,
+) -> ViewModel {
+    let filter = state.chat_filter.trim().to_lowercase();
+    let mut chats: Vec<ChatRow> = data
+        .chats
+        .iter()
+        .filter(|c| {
+            filter.is_empty()
+                || c.name.to_lowercase().contains(&filter)
+                || c.guid.to_lowercase().contains(&filter)
+        })
+        .map(chat_row)
+        .collect();
+    chats.sort_by_key(|c| std::cmp::Reverse(c.last_activity_ms));
+
+    let selected_chat = state
+        .selected_chat_guid
+        .as_ref()
+        .and_then(|g| chats.iter().position(|r| r.guid == *g))
+        .or(if chats.is_empty() {
+            None
+        } else {
+            Some(state.list_cursor.min(chats.len().saturating_sub(1)))
+        });
+
+    let thread = state.open_chat_guid.as_ref().and_then(|guid| {
+        let chat = data.chats.iter().find(|c| &c.guid == guid)?;
+        Some(build_thread(
+            chat,
+            &data.open_messages,
+            &data.pending,
+            state.scroll_from_bottom,
+            data.has_older,
+            data.loading_older,
+            utc_offset_secs,
+        ))
+    });
+
+    let composer = ComposerView {
+        text: state.composer_text.clone(),
+        cursor: state.composer_cursor,
+        placeholder: composer_placeholder(data, state),
+        enabled: state.open_chat_guid.is_some() || state.draft_to.is_some(),
+    };
+
+    let overlay = build_overlay(state, data, now_ms);
+
+    let toast = state.toast.as_ref().and_then(
+        |(m, exp)| {
+            if now_ms < *exp {
+                Some(m.clone())
+            } else {
+                None
+            }
+        },
+    );
+
+    ViewModel {
+        connection: map_connection(&data.status),
+        chats,
+        selected_chat,
+        thread,
+        composer,
+        focus: state.focus,
+        overlay,
+        now_ms,
+        toast,
+        unicode,
+    }
+}
+
+fn map_connection(st: &SyncStatus) -> ConnectionStatus {
+    match st {
+        SyncStatus::Connecting => ConnectionStatus::Connecting,
+        SyncStatus::Online { last_sync_ms } => ConnectionStatus::Online {
+            last_sync_ms: *last_sync_ms,
+        },
+        SyncStatus::Reconnecting {
+            attempt,
+            retry_in_secs,
+            error,
+        } => ConnectionStatus::Reconnecting {
+            attempt: *attempt,
+            retry_in_secs: *retry_in_secs,
+            error: error.clone(),
+        },
+        SyncStatus::Offline { error } => ConnectionStatus::Offline {
+            error: error.clone(),
+        },
+    }
+}
+
+fn chat_row(c: &Chat) -> ChatRow {
+    let preview_from_me = c.last_message.as_ref().is_some_and(|p| p.is_from_me);
+    let preview = c
+        .last_message
+        .as_ref()
+        .map(|p| p.text.clone())
+        .unwrap_or_default();
+    ChatRow {
+        guid: c.guid.clone(),
+        title: c.name.clone(),
+        preview,
+        preview_from_me,
+        last_activity_ms: c.last_activity_ms,
+        unread: c.unread_count,
+        is_group: matches!(c.kind, tm_proto::model::ChatKind::Group),
+    }
+}
+
+fn build_thread(
+    chat: &Chat,
+    messages: &[Message],
+    pending: &[tm_client::PendingMessage],
+    scroll: usize,
+    has_older: bool,
+    loading_older: bool,
+    utc_offset_secs: i32,
+) -> ThreadView {
+    let confirmed_client_ids: std::collections::HashSet<_> = messages
+        .iter()
+        .filter_map(|m| m.client_id.as_ref())
+        .collect();
+
+    let mut items = Vec::new();
+    let mut last_day: Option<i64> = None;
+    let mut last_incoming_sender: Option<String> = None;
+
+    for msg in messages {
+        append_day_separator(&mut items, msg.sent_ms, utc_offset_secs, &mut last_day);
+        if msg.kind == MessageKind::System {
+            items.push(ThreadItem::System {
+                text: msg.display_text(),
+            });
+            last_incoming_sender = None;
+            continue;
+        }
+        let sender_label = if !msg.is_from_me && chat.is_group() {
+            let label = msg
+                .sender
+                .as_ref()
+                .map(|p| p.label().to_string())
+                .unwrap_or_else(|| "Unknown".into());
+            let show = last_incoming_sender.as_deref() != Some(label.as_str());
+            last_incoming_sender = Some(label.clone());
+            if show {
+                Some(label)
+            } else {
+                None
+            }
+        } else {
+            last_incoming_sender = None;
+            None
+        };
+
+        let key = msg.client_id.clone().unwrap_or_else(|| msg.guid.clone());
+        items.push(ThreadItem::Bubble(bubble_from_message(
+            msg,
+            sender_label,
+            key,
+        )));
+    }
+
+    for p in pending {
+        if confirmed_client_ids.contains(&p.client_id) {
+            continue;
+        }
+        append_day_separator(&mut items, p.created_ms, utc_offset_secs, &mut last_day);
+        items.push(ThreadItem::Bubble(Bubble {
+            key: p.client_id.clone(),
+            is_from_me: true,
+            sender_label: None,
+            text: p.text.clone(),
+            sent_ms: p.created_ms,
+            status: pending_status(p),
+            edited: false,
+            retracted: false,
+        }));
+    }
+
+    ThreadView {
+        chat_guid: chat.guid.clone(),
+        title: chat.name.clone(),
+        subtitle: chat_subtitle(chat),
+        is_group: matches!(chat.kind, tm_proto::model::ChatKind::Group),
+        items,
+        scroll_from_bottom: scroll,
+        has_older,
+        loading_older,
+    }
+}
+
+fn chat_subtitle(chat: &Chat) -> String {
+    if matches!(chat.kind, tm_proto::model::ChatKind::Group) {
+        chat.participants
+            .iter()
+            .map(|p| p.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        chat.participants
+            .first()
+            .map(|p| p.label().to_string())
+            .unwrap_or_default()
+    }
+}
+
+trait ChatExt {
+    fn is_group(&self) -> bool;
+}
+
+impl ChatExt for Chat {
+    fn is_group(&self) -> bool {
+        matches!(self.kind, tm_proto::model::ChatKind::Group)
+    }
+}
+
+fn append_day_separator(
+    items: &mut Vec<ThreadItem>,
+    sent_ms: i64,
+    offset_secs: i32,
+    last_day: &mut Option<i64>,
+) {
+    let day = local_day_bucket(sent_ms, offset_secs);
+    if last_day.is_none_or(|d| d != day) {
+        *last_day = Some(day);
+        items.push(ThreadItem::DaySeparator { ms: sent_ms });
+    }
+}
+
+fn local_day_bucket(sent_ms: i64, offset_secs: i32) -> i64 {
+    let secs = sent_ms / 1000 + i64::from(offset_secs);
+    secs / 86_400
+}
+
+fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String) -> Bubble {
+    let text = if msg.retracted {
+        "[message unsent]".into()
+    } else {
+        msg.display_text()
+    };
+    let status = if msg.is_from_me {
+        delivery_status(msg.state)
+    } else {
+        BubbleStatus::None
+    };
+    Bubble {
+        key,
+        is_from_me: msg.is_from_me,
+        sender_label,
+        text,
+        sent_ms: msg.sent_ms,
+        status,
+        edited: msg.edited_ms.is_some(),
+        retracted: msg.retracted,
+    }
+}
+
+fn delivery_status(state: Option<DeliveryState>) -> BubbleStatus {
+    match state {
+        Some(DeliveryState::Sent) => BubbleStatus::Sent,
+        Some(DeliveryState::Delivered) => BubbleStatus::Delivered,
+        Some(DeliveryState::Read) => BubbleStatus::Read,
+        Some(DeliveryState::Failed) => BubbleStatus::Failed {
+            reason: "Send failed".into(),
+        },
+        None => BubbleStatus::None,
+    }
+}
+
+fn pending_status(p: &tm_client::PendingMessage) -> BubbleStatus {
+    match p.state.as_str() {
+        "failed" => BubbleStatus::Failed {
+            reason: p.error.clone().unwrap_or_else(|| "Send failed".into()),
+        },
+        "sending" | "pending" => BubbleStatus::Pending,
+        _ => BubbleStatus::Pending,
+    }
+}
+
+fn composer_placeholder(data: &DataSnapshot, state: &AppState) -> String {
+    if let Some(ref h) = state.draft_to {
+        return format!("Message {h}...");
+    }
+    if let Some(ref g) = state.open_chat_guid {
+        if let Some(c) = data.chats.iter().find(|c| &c.guid == g) {
+            return format!("Message {}...", c.name);
+        }
+    }
+    "Message...".into()
+}
+
+fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<Overlay> {
+    let _ = now_ms;
+    match &state.overlay {
+        Some(OverlayState::QuickSwitcher { query, selected }) => {
+            let mut view = quick_switcher_results(&data.chats, query, 20);
+            view.selected = (*selected).min(view.results.len().saturating_sub(1));
+            Some(Overlay::QuickSwitcher(view))
+        }
+        Some(OverlayState::NewMessage { to_input, selected }) => {
+            let suggestions = new_message_suggestions(&data.chats, to_input);
+            let sel = (*selected).min(suggestions.len().saturating_sub(1));
+            Some(Overlay::NewMessage(NewMessageView {
+                to_input: to_input.clone(),
+                suggestions,
+                selected: sel,
+                error: None,
+            }))
+        }
+        Some(OverlayState::Help) => Some(Overlay::Help),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use tm_proto::model::{ChatKind, MessageKind, Participant};
+    use tm_proto::Message;
+
+    fn chat_direct() -> Chat {
+        Chat {
+            guid: "c1".into(),
+            kind: ChatKind::Direct,
+            name: "Alex".into(),
+            group_name: None,
+            service: "iMessage".into(),
+            participants: vec![Participant {
+                handle: "+1".into(),
+                name: Some("Alex".into()),
+            }],
+            last_message: None,
+            last_activity_ms: 100,
+            unread_count: 1,
+            archived: false,
+        }
+    }
+
+    fn msg(guid: &str, from_me: bool, ms: i64, text: &str) -> Message {
+        Message {
+            guid: guid.into(),
+            chat_guid: "c1".into(),
+            is_from_me: from_me,
+            sender: if from_me {
+                None
+            } else {
+                Some(Participant {
+                    handle: "+1".into(),
+                    name: Some("Alex".into()),
+                })
+            },
+            kind: MessageKind::Text,
+            text: text.into(),
+            sent_ms: ms,
+            delivered_ms: None,
+            read_ms: None,
+            edited_ms: None,
+            retracted: false,
+            service: "iMessage".into(),
+            state: if from_me {
+                Some(DeliveryState::Delivered)
+            } else {
+                None
+            },
+            client_id: None,
+            reply_to_guid: None,
+            attachments: vec![],
+            reactions: vec![],
+        }
+    }
+
+    #[test]
+    fn pending_replaced_by_confirmed_same_key() {
+        let chat = chat_direct();
+        let mut m = msg("real", true, 2000, "hi");
+        m.client_id = Some("cid".into());
+        let pending = vec![tm_client::PendingMessage {
+            client_id: "cid".into(),
+            text: "hi".into(),
+            created_ms: 1000,
+            state: "sending".into(),
+            error: None,
+        }];
+        let thread = build_thread(&chat, &[m], &pending, 0, false, false, 0);
+        let keys: Vec<_> = thread
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ThreadItem::Bubble(b) => Some(b.key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, vec!["cid"]);
+    }
+
+    #[test]
+    fn day_separators_use_offset() {
+        let chat = chat_direct();
+        let msgs = vec![
+            msg("a", false, 86_400_000, "d1"),
+            msg("b", false, 86_400_000 + 1000, "d1b"),
+            msg("c", false, 2 * 86_400_000, "d2"),
+        ];
+        let thread = build_thread(&chat, &msgs, &[], 0, false, false, 0);
+        let sep_count = thread
+            .items
+            .iter()
+            .filter(|i| matches!(i, ThreadItem::DaySeparator { .. }))
+            .count();
+        assert_eq!(sep_count, 2);
+    }
+
+    #[test]
+    fn failed_pending_status() {
+        let chat = chat_direct();
+        let pending = vec![tm_client::PendingMessage {
+            client_id: "x".into(),
+            text: "nope".into(),
+            created_ms: 1,
+            state: "failed".into(),
+            error: Some("offline".into()),
+        }];
+        let thread = build_thread(&chat, &[], &pending, 0, false, false, 0);
+        let b = thread
+            .items
+            .iter()
+            .find_map(|i| match i {
+                ThreadItem::Bubble(b) => Some(b),
+                _ => None,
+            })
+            .expect("expected bubble");
+        assert!(matches!(b.status, BubbleStatus::Failed { .. }));
+    }
+
+    #[test]
+    fn filter_and_sort_chats() {
+        let mut state = AppState::default();
+        state.chat_filter = "bob".into();
+        let data = DataSnapshot {
+            chats: vec![
+                Chat {
+                    guid: "1".into(),
+                    kind: ChatKind::Direct,
+                    name: "Bob".into(),
+                    group_name: None,
+                    service: "iMessage".into(),
+                    participants: vec![],
+                    last_message: None,
+                    last_activity_ms: 50,
+                    unread_count: 0,
+                    archived: false,
+                },
+                Chat {
+                    guid: "2".into(),
+                    kind: ChatKind::Direct,
+                    name: "Alex".into(),
+                    group_name: None,
+                    service: "iMessage".into(),
+                    participants: vec![],
+                    last_message: None,
+                    last_activity_ms: 200,
+                    unread_count: 0,
+                    archived: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let vm = build_view_model(&state, &data, 0, 0, true);
+        assert_eq!(vm.chats.len(), 1);
+        assert_eq!(vm.chats[0].title, "Bob");
+    }
+}

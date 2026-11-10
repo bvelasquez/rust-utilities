@@ -1,0 +1,14 @@
+[package]
+name = "tmd-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone: NOT a member of any workspace.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+notify = "6"
+notify-debouncer-mini = "0.4"

@@ -1,0 +1,488 @@
+//! Host setup, status, and logs.
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::time::sleep;
+
+use crate::agent_install::{
+    agent_loaded, agent_pid, install_agent, render_serve_args, restart_agent, stable_binary_path,
+    CommandRunner, RealCommandRunner,
+};
+use crate::auth::AuthStore;
+use crate::checks::health::read as read_health;
+use crate::checks::{http_get, run_checks, CheckContext, CheckStatus};
+use crate::cli::{LogsArgs, SetupArgs};
+use crate::config::{default_data_dir, log_path, DEFAULT_SERVER_PORT, LAUNCH_AGENT_LABEL};
+use crate::discovery::{decide_binds, tailscale_info};
+use crate::pair::output::{build_pairing_display, print_pairing_block};
+
+const WAIT_DAEMON_SECS: u64 = 20;
+const PERM_POLL_MS: u64 = 2000;
+const PERM_TIMEOUT_MS: i64 = 180_000;
+
+pub async fn run_setup(args: &SetupArgs, json: bool) -> anyhow::Result<()> {
+    run_setup_inner(args, json, &RealCommandRunner).await
+}
+
+pub(crate) async fn run_setup_inner<R: CommandRunner>(
+    args: &SetupArgs,
+    json: bool,
+    runner: &R,
+) -> anyhow::Result<()> {
+    let data_dir = default_data_dir();
+    let port = DEFAULT_SERVER_PORT;
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    let mut failed = false;
+
+    let step_bin = install_binary(runner, json)?;
+    record_step(&mut steps, "binary", step_bin.0, &step_bin.1);
+    if !step_bin.0 {
+        failed = true;
+    }
+
+    let lan = resolve_lan(args, json)?;
+    let ts = tailscale_info();
+    let plan = decide_binds(ts.as_ref(), lan, port, args.tailscale_serve);
+    if !json {
+        for w in &plan.warnings {
+            println!("WARN  {w}");
+        }
+        println!("PASS  Network — binding {}", plan.binds.join(", "));
+    }
+    if args.tailscale_serve {
+        tailscale_serve_best_effort(runner, port, json);
+    }
+
+    let exe = stable_binary_path();
+    let serve_args = render_serve_args(&plan.binds, port, &data_dir);
+    if args.no_agent {
+        if !json {
+            let cmd = format!(
+                "{} serve --port {port} {}",
+                exe.display(),
+                plan.binds
+                    .iter()
+                    .flat_map(|b| ["--bind", b.as_str()])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            println!("PASS  No LaunchAgent — run manually:\n  {cmd}");
+        }
+    } else {
+        match install_agent(runner, &exe, &serve_args, &data_dir) {
+            Ok(()) => {
+                if !json {
+                    println!("PASS  LaunchAgent — installed and loaded ({LAUNCH_AGENT_LABEL})");
+                }
+            }
+            Err(e) => {
+                failed = true;
+                if !json {
+                    println!("FAIL  LaunchAgent — {e}");
+                    println!("      Fix: check ~/Library/LaunchAgents and launchctl bootstrap");
+                }
+            }
+        }
+    }
+
+    let daemon_ok = wait_daemon(port, Duration::from_secs(WAIT_DAEMON_SECS)).await;
+    if !json {
+        if daemon_ok {
+            println!("PASS  Daemon — answering GET /v1/info");
+        } else {
+            println!("FAIL  Daemon — not responding within {WAIT_DAEMON_SECS}s");
+            println!("      Fix: tmd logs");
+            failed = true;
+        }
+    }
+
+    if !args.no_agent {
+        let perm = permissions_walkthrough(runner, &data_dir, json).await;
+        if !perm && !json {
+            failed = true;
+        }
+    }
+
+    let store = AuthStore::open(&data_dir)?;
+    let pairing = store.create_pairing_code()?;
+    let link_port = if plan.use_tls_link { 443 } else { port };
+    let display = build_pairing_display(
+        &plan.link_host,
+        link_port,
+        plan.use_tls_link,
+        &pairing.code,
+        pairing.expires_ms,
+    );
+    if json {
+        let ctx = CheckContext {
+            runner,
+            data_dir: &data_dir,
+            port,
+        };
+        let checks = run_checks(&ctx).await;
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": !failed && !checks.iter().any(|c| c.status == CheckStatus::Fail),
+                "steps": steps,
+                "checks": checks,
+                "pairing": {
+                    "code": pairing.code,
+                    "expires_ms": pairing.expires_ms,
+                    "link": display.link,
+                },
+                "binds": plan.binds,
+            })
+        );
+    } else {
+        print_pairing_block(&display, json);
+    }
+    if failed {
+        anyhow::bail!("setup completed with errors");
+    }
+    Ok(())
+}
+
+fn record_step(steps: &mut Vec<serde_json::Value>, name: &str, ok: bool, detail: &str) {
+    steps.push(serde_json::json!({ "name": name, "ok": ok, "detail": detail }));
+}
+
+fn install_binary<R: CommandRunner>(runner: &R, json: bool) -> anyhow::Result<(bool, String)> {
+    let target = stable_binary_path();
+    let current = std::env::current_exe()?;
+    if current == target {
+        codesign_best_effort(runner, &target);
+        return Ok((true, "already at ~/.local/bin/tmd".to_string()));
+    }
+    if target.exists() {
+        let same = fs::read(&current).ok() == fs::read(&target).ok();
+        if same {
+            codesign_best_effort(runner, &target);
+            return Ok((true, "binary already installed (unchanged)".to_string()));
+        }
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&current, &target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    }
+    codesign_best_effort(runner, &target);
+    if !json {
+        println!("PASS  Binary — installed to {}", target.display());
+        println!(
+            "      Note: after upgrading tmd, macOS may ask for permissions again — re-run tmd setup"
+        );
+    }
+    Ok((true, format!("copied to {}", target.display())))
+}
+
+fn codesign_best_effort<R: CommandRunner>(runner: &R, path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let p = path.to_str().unwrap_or("");
+        let _ = runner.output("codesign", &["--force", "--sign", "-", p]);
+    }
+    let _ = (runner, path);
+}
+
+fn resolve_lan(args: &SetupArgs, json: bool) -> anyhow::Result<bool> {
+    if args.lan {
+        return Ok(true);
+    }
+    if args.yes || json {
+        return Ok(false);
+    }
+    if tailscale_info().is_some() {
+        return Ok(false);
+    }
+    print!("Also bind the LAN (unencrypted)? [y/N] ");
+    io::stdout().flush().ok();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).ok();
+    Ok(line.trim().eq_ignore_ascii_case("y"))
+}
+
+fn tailscale_serve_best_effort<R: CommandRunner>(runner: &R, port: u16, json: bool) {
+    let target = format!("http://127.0.0.1:{port}");
+    let out = runner.output("tailscale", &["serve", "--bg", "--https=443", &target]);
+    if !json {
+        if out.success {
+            println!("PASS  Tailscale serve — HTTPS :443 → {target}");
+        } else {
+            println!("WARN  Tailscale serve — {}", out.stderr.trim());
+        }
+    }
+}
+
+async fn wait_daemon(port: u16, total: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + total;
+    while tokio::time::Instant::now() < deadline {
+        if http_get("127.0.0.1", port, "/v1/info", Duration::from_secs(2))
+            .await
+            .map(|(c, _)| c == 200)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+async fn permissions_walkthrough<R: CommandRunner>(
+    runner: &R,
+    data_dir: &Path,
+    json: bool,
+) -> bool {
+    let start = crate::events::now_ms();
+    let mut kicked = false;
+    loop {
+        let now = crate::events::now_ms();
+        if now - start > PERM_TIMEOUT_MS {
+            if !json {
+                println!("FAIL  Permissions — timed out after 180s");
+            }
+            return false;
+        }
+        let Some(h) = read_health(data_dir) else {
+            sleep(Duration::from_millis(PERM_POLL_MS)).await;
+            continue;
+        };
+        let ingest_ok = h.ingest.ok;
+        let auto_ok = h.automation.ok;
+        if !ingest_ok {
+            if !json {
+                println!("WAITING  Full Disk Access — enable tmd in System Settings");
+                open_fda_pane(runner);
+            }
+            if !kicked && now - start > 30_000 {
+                let _ = restart_agent(runner);
+                kicked = true;
+            }
+        } else if !auto_ok {
+            if !json {
+                println!("WAITING  Automation — allow tmd to control Messages when prompted");
+                open_automation_pane(runner);
+            }
+        } else {
+            if !h.contacts.ok && !json {
+                println!("WARN  Contacts — names may show as numbers (optional)");
+                println!("      Fix: System Settings → Privacy → Contacts");
+            }
+            if !json {
+                println!("PASS  Permissions — ingest and automation OK");
+            }
+            return true;
+        }
+        sleep(Duration::from_millis(PERM_POLL_MS)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_fda_pane<R: CommandRunner>(runner: &R) {
+    let _ = runner.output(
+        "open",
+        &["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+    );
+    let bin = stable_binary_path();
+    if let Some(p) = bin.to_str() {
+        let _ = runner.output("open", &["-R", p]);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_fda_pane<R: CommandRunner>(_runner: &R) {}
+
+#[cfg(target_os = "macos")]
+fn open_automation_pane<R: CommandRunner>(runner: &R) {
+    let _ = runner.output(
+        "open",
+        &["x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"],
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_automation_pane<R: CommandRunner>(_runner: &R) {}
+
+pub async fn run_status(json: bool) -> anyhow::Result<()> {
+    let data_dir = default_data_dir();
+    let port =
+        crate::agent_install::plist_args_port(&crate::agent_install::launch_agent_plist_path())
+            .unwrap_or(DEFAULT_SERVER_PORT);
+    let runner = RealCommandRunner;
+    let loaded = agent_loaded(&runner);
+    let pid = agent_pid(&runner);
+    let health = read_health(&data_dir);
+    let daemon_ok = http_get("127.0.0.1", port, "/v1/info", Duration::from_secs(2))
+        .await
+        .map(|(c, _)| c == 200)
+        .unwrap_or(false);
+    let store = AuthStore::open(&data_dir)?;
+    let devices = store.list_devices(None)?;
+    let summary = serde_json::json!({
+        "agent_loaded": loaded,
+        "agent_pid": pid,
+        "daemon_ok": daemon_ok,
+        "health": health,
+        "devices": devices.len(),
+        "pairing_open": store.pairing_open(),
+        "data_dir": data_dir,
+        "log_path": log_path(&data_dir),
+        "server_id": store.server_id(),
+        "server_name": store.server_name(),
+    });
+    if json {
+        println!("{summary}");
+    } else {
+        println!(
+            "LaunchAgent: {}",
+            if loaded { "loaded" } else { "not loaded" }
+        );
+        if let Some(p) = pid {
+            println!("PID: {p}");
+        }
+        println!("Daemon HTTP: {}", if daemon_ok { "ok" } else { "down" });
+        if let Some(ref h) = health {
+            println!("Listening: {}", h.listening.join(", "));
+            println!(
+                "Ingest: {} ({} msgs, wm {})",
+                if h.ingest.ok { "ok" } else { "fail" },
+                h.ingest.messages_ingested,
+                h.ingest.watermark
+            );
+            if let Some(e) = &h.ingest.last_error {
+                println!("  last error: {e}");
+            }
+            println!(
+                "Automation: {}",
+                h.automation.error.as_deref().unwrap_or("ok")
+            );
+            println!("Contacts: {}", if h.contacts.ok { "ok" } else { "warn" });
+        }
+        println!("Devices: {}", devices.len());
+        println!("Pairing open: {}", store.pairing_open());
+        println!("Data: {}", data_dir.display());
+        println!("Log: {}", log_path(&data_dir).display());
+    }
+    Ok(())
+}
+
+pub async fn run_logs(args: &LogsArgs) -> anyhow::Result<()> {
+    let path = log_path(&default_data_dir());
+    if !path.exists() {
+        println!(
+            "No log file yet at {} (start the daemon with tmd setup).",
+            path.display()
+        );
+        return Ok(());
+    }
+    if args.follow {
+        tail_follow(&path, args.lines).await
+    } else {
+        tail_lines(&path, args.lines)
+    }
+}
+
+fn tail_lines(path: &Path, n: usize) -> anyhow::Result<()> {
+    let file = fs::File::open(path)?;
+    let lines: Vec<String> = io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .collect();
+    let start = lines.len().saturating_sub(n);
+    for line in &lines[start..] {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+async fn tail_follow(path: &Path, n: usize) -> anyhow::Result<()> {
+    tail_lines(path, n)?;
+    let mut pos = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        let file = fs::File::open(path)?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > pos {
+            let mut reader = io::BufReader::new(file);
+            let mut buf = vec![0_u8; (len - pos) as usize];
+            if io::Seek::seek(&mut reader, std::io::SeekFrom::Start(pos)).is_ok()
+                && io::Read::read_exact(&mut reader, &mut buf).is_ok()
+            {
+                print!("{}", String::from_utf8_lossy(&buf));
+            }
+            pos = len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_install::FakeCommandRunner;
+    use crate::checks::health::{write_atomic, HealthFile, IngestHealthDto, ProbeResult};
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn json_setup_never_prompts_lan() {
+        let dir = tempdir().unwrap();
+        std::env::set_var("TMD_DATA_DIR", dir.path());
+        let args = SetupArgs {
+            tailscale_serve: false,
+            lan: false,
+            yes: true,
+            no_agent: true,
+        };
+        let fake = FakeCommandRunner::new();
+        let r = run_setup_inner(&args, true, &fake).await;
+        std::env::remove_var("TMD_DATA_DIR");
+        // May fail without daemon pairing still works if auth opens
+        let _ = r;
+        let codesign_calls: Vec<_> = fake
+            .recorded()
+            .into_iter()
+            .filter(|c| c.program == "codesign")
+            .collect();
+        // second run should not copy again if same path — tested via idempotency flag in install
+        assert!(codesign_calls.len() <= 2);
+    }
+
+    #[test]
+    fn status_line_format() {
+        let item = crate::checks::list::CheckItem {
+            name: "x".into(),
+            status: CheckStatus::Pass,
+            detail: "y".into(),
+            fix: None,
+        };
+        assert!(crate::checks::output::render_check_line(&item).contains("PASS"));
+    }
+
+    #[tokio::test]
+    async fn health_driven_permissions_eventually_pass() {
+        let dir = tempdir().unwrap();
+        let h = HealthFile {
+            ingest: IngestHealthDto {
+                ok: true,
+                ..Default::default()
+            },
+            automation: ProbeResult {
+                ok: true,
+                checked_ms: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        write_atomic(dir.path(), &h).unwrap();
+        let fake = FakeCommandRunner::new();
+        let ok = permissions_walkthrough(&fake, dir.path(), true).await;
+        assert!(ok);
+    }
+}

@@ -1,0 +1,632 @@
+//! Local SQLite cache for chats, messages, and pending outbox rows.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use tm_proto::events::{Event, EventData, OutboxState};
+use tm_proto::{Chat, Message};
+
+use crate::error::{ClientError, Result};
+
+const META_EPOCH: &str = "epoch";
+const META_CURSOR: &str = "cursor";
+
+pub struct Cache {
+    conn: Connection,
+}
+
+impl Cache {
+    pub fn open(path: &std::path::Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ClientError::Cache(e.to_string()))?;
+        }
+        let conn = Connection::open(path).map_err(|e| ClientError::Cache(e.to_string()))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let cache = Self { conn };
+        cache.init_schema()?;
+        Ok(cache)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(|e| ClientError::Cache(e.to_string()))?;
+        let cache = Self { conn };
+        cache.init_schema()?;
+        Ok(cache)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                r"
+            CREATE TABLE IF NOT EXISTS chats (
+                guid TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                last_activity_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                guid TEXT PRIMARY KEY,
+                chat_guid TEXT NOT NULL,
+                sent_ms INTEGER NOT NULL,
+                json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_guid, sent_ms, guid);
+            CREATE TABLE IF NOT EXISTS pending (
+                client_id TEXT PRIMARY KEY,
+                chat_guid TEXT,
+                to_handle TEXT,
+                text TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                error TEXT,
+                next_attempt_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS meta (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+            ",
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn epoch(&self) -> Option<String> {
+        self.meta_get(META_EPOCH)
+    }
+
+    pub fn cursor(&self) -> i64 {
+        self.meta_get(META_CURSOR)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn apply_events(&mut self, epoch: &str, events: &[Event], next_cursor: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        for event in events {
+            Self::apply_one(&tx, event)?;
+        }
+        tx.execute(
+            "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![META_EPOCH, epoch],
+        )
+        .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![META_CURSOR, next_cursor.to_string()],
+        )
+        .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.commit().map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    fn apply_one(tx: &rusqlite::Transaction<'_>, event: &Event) -> Result<()> {
+        match &event.data {
+            EventData::ChatUpsert { chat } => {
+                let json =
+                    serde_json::to_string(chat).map_err(|e| ClientError::Cache(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO chats(guid,json,last_activity_ms) VALUES(?1,?2,?3)
+                     ON CONFLICT(guid) DO UPDATE SET json=excluded.json, last_activity_ms=excluded.last_activity_ms",
+                    params![chat.guid, json, chat.last_activity_ms],
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+            }
+            EventData::MessageUpsert { message } => {
+                let json = serde_json::to_string(message)
+                    .map_err(|e| ClientError::Cache(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO messages(guid,chat_guid,sent_ms,json) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(guid) DO UPDATE SET chat_guid=excluded.chat_guid, sent_ms=excluded.sent_ms, json=excluded.json",
+                    params![message.guid, message.chat_guid, message.sent_ms, json],
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+                if let Some(ref cid) = message.client_id {
+                    tx.execute("DELETE FROM pending WHERE client_id=?1", params![cid])
+                        .map_err(|e| ClientError::Cache(e.to_string()))?;
+                }
+            }
+            EventData::MessageDelete { guid, chat_guid: _ } => {
+                tx.execute("DELETE FROM messages WHERE guid=?1", params![guid])
+                    .map_err(|e| ClientError::Cache(e.to_string()))?;
+            }
+            EventData::OutboxUpdate { outbox } => {
+                Self::apply_outbox_update(tx, outbox)?;
+            }
+            EventData::Unknown => {}
+        }
+        Ok(())
+    }
+
+    fn apply_outbox_update(
+        tx: &rusqlite::Transaction<'_>,
+        outbox: &tm_proto::OutboxItem,
+    ) -> Result<()> {
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM pending WHERE client_id=?1",
+                params![outbox.client_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| ClientError::Cache(e.to_string()))?
+            .is_some();
+        if !exists {
+            return Ok(());
+        }
+        match outbox.state {
+            OutboxState::Failed => {
+                let err = outbox.error.as_deref().unwrap_or("send failed");
+                tx.execute(
+                    "UPDATE pending SET state='failed', error=?1 WHERE client_id=?2",
+                    params![err, outbox.client_id],
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+            }
+            OutboxState::Confirmed => {
+                tx.execute(
+                    "DELETE FROM pending WHERE client_id=?1",
+                    params![outbox.client_id],
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+            }
+            OutboxState::Queued | OutboxState::Sending | OutboxState::Sent => {
+                tx.execute(
+                    "UPDATE pending SET state='sending' WHERE client_id=?1",
+                    params![outbox.client_id],
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self, epoch: &str, cursor: i64) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute("DELETE FROM chats", [])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute("DELETE FROM messages", [])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![META_EPOCH, epoch],
+        )
+        .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![META_CURSOR, cursor.to_string()],
+        )
+        .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.commit().map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn store_chats(&mut self, chats: &[Chat]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        for chat in chats {
+            let json =
+                serde_json::to_string(chat).map_err(|e| ClientError::Cache(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO chats(guid,json,last_activity_ms) VALUES(?1,?2,?3)
+                 ON CONFLICT(guid) DO UPDATE SET json=excluded.json, last_activity_ms=excluded.last_activity_ms",
+                params![chat.guid, json, chat.last_activity_ms],
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn store_messages(&mut self, chat_guid: &str, messages: &[Message]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        for message in messages {
+            if message.chat_guid != chat_guid {
+                return Err(ClientError::Cache(format!(
+                    "message {} chat_guid mismatch",
+                    message.guid
+                )));
+            }
+            let json =
+                serde_json::to_string(message).map_err(|e| ClientError::Cache(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO messages(guid,chat_guid,sent_ms,json) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(guid) DO UPDATE SET chat_guid=excluded.chat_guid, sent_ms=excluded.sent_ms, json=excluded.json",
+                params![message.guid, message.chat_guid, message.sent_ms, json],
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        }
+        tx.commit().map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn chats(&self) -> Result<Vec<Chat>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM chats ORDER BY last_activity_ms DESC")
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json: String = row.map_err(|e| ClientError::Cache(e.to_string()))?;
+            let chat: Chat =
+                serde_json::from_str(&json).map_err(|e| ClientError::Cache(e.to_string()))?;
+            out.push(chat);
+        }
+        Ok(out)
+    }
+
+    pub fn chat(&self, guid: &str) -> Result<Option<Chat>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM chats WHERE guid=?1",
+                params![guid],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        match json {
+            Some(j) => {
+                let chat: Chat =
+                    serde_json::from_str(&j).map_err(|e| ClientError::Cache(e.to_string()))?;
+                Ok(Some(chat))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn messages(
+        &self,
+        chat_guid: &str,
+        limit: usize,
+        before: Option<(i64, String)>,
+    ) -> Result<Vec<Message>> {
+        let limit_i =
+            i64::try_from(limit).map_err(|_| ClientError::Cache("limit too large".into()))?;
+        let mut stmt = match &before {
+            Some((_sent_ms, _guid)) => self
+                .conn
+                .prepare(
+                    "SELECT json FROM messages WHERE chat_guid=?1
+                     AND (sent_ms < ?2 OR (sent_ms = ?2 AND guid < ?3))
+                     ORDER BY sent_ms DESC, guid DESC LIMIT ?4",
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?,
+            None => self
+                .conn
+                .prepare(
+                    "SELECT json FROM messages WHERE chat_guid=?1
+                     ORDER BY sent_ms DESC, guid DESC LIMIT ?2",
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?,
+        };
+
+        let mut out = Vec::new();
+        match before {
+            Some((sent_ms, guid)) => {
+                let mut rows = stmt
+                    .query(params![chat_guid, sent_ms, guid, limit_i])
+                    .map_err(|e| ClientError::Cache(e.to_string()))?;
+                while let Some(row) = rows.next().map_err(|e| ClientError::Cache(e.to_string()))? {
+                    let json: String = row.get(0).map_err(|e| ClientError::Cache(e.to_string()))?;
+                    let msg: Message = serde_json::from_str(&json)
+                        .map_err(|e| ClientError::Cache(e.to_string()))?;
+                    out.push(msg);
+                }
+            }
+            None => {
+                let mut rows = stmt
+                    .query(params![chat_guid, limit_i])
+                    .map_err(|e| ClientError::Cache(e.to_string()))?;
+                while let Some(row) = rows.next().map_err(|e| ClientError::Cache(e.to_string()))? {
+                    let json: String = row.get(0).map_err(|e| ClientError::Cache(e.to_string()))?;
+                    let msg: Message = serde_json::from_str(&json)
+                        .map_err(|e| ClientError::Cache(e.to_string()))?;
+                    out.push(msg);
+                }
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn oldest_message_key(&self, chat_guid: &str) -> Result<Option<(i64, String)>> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT sent_ms, guid FROM messages WHERE chat_guid=?1 ORDER BY sent_ms ASC, guid ASC LIMIT 1",
+                params![chat_guid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(row)
+    }
+
+    pub fn add_pending(
+        &mut self,
+        client_id: &str,
+        chat_guid: Option<&str>,
+        to_handle: Option<&str>,
+        text: &str,
+        created_ms: i64,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO pending(client_id,chat_guid,to_handle,text,created_ms,state,error,next_attempt_ms)
+                 VALUES(?1,?2,?3,?4,?5,'pending',NULL,0)",
+                params![client_id, chat_guid, to_handle, text, created_ms],
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn pending(&self) -> Result<Vec<PendingRow>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT client_id, chat_guid, to_handle, text, created_ms, state, error, next_attempt_ms
+                 FROM pending ORDER BY created_ms ASC",
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PendingRow {
+                    client_id: row.get(0)?,
+                    chat_guid: row.get(1)?,
+                    to_handle: row.get(2)?,
+                    text: row.get(3)?,
+                    created_ms: row.get(4)?,
+                    state: row.get(5)?,
+                    error: row.get(6)?,
+                    next_attempt_ms: row.get(7)?,
+                })
+            })
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| ClientError::Cache(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn pending_for_chat(&self, chat_guid: &str) -> Result<Vec<PendingRow>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT client_id, chat_guid, to_handle, text, created_ms, state, error, next_attempt_ms
+                 FROM pending WHERE chat_guid=?1 ORDER BY created_ms ASC",
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![chat_guid], |row| {
+                Ok(PendingRow {
+                    client_id: row.get(0)?,
+                    chat_guid: row.get(1)?,
+                    to_handle: row.get(2)?,
+                    text: row.get(3)?,
+                    created_ms: row.get(4)?,
+                    state: row.get(5)?,
+                    error: row.get(6)?,
+                    next_attempt_ms: row.get(7)?,
+                })
+            })
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| ClientError::Cache(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_pending(
+        &mut self,
+        client_id: &str,
+        state: &str,
+        error: Option<&str>,
+        next_attempt_ms: i64,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE pending SET state=?1, error=?2, next_attempt_ms=?3 WHERE client_id=?4",
+                params![state, error, next_attempt_ms, client_id],
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn remove_pending(&mut self, client_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM pending WHERE client_id=?1", params![client_id])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    fn meta_get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k=?1", params![key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRow {
+    pub client_id: String,
+    pub chat_guid: Option<String>,
+    pub to_handle: Option<String>,
+    pub text: String,
+    pub created_ms: i64,
+    pub state: String,
+    pub error: Option<String>,
+    pub next_attempt_ms: i64,
+}
+
+impl PendingRow {
+    pub fn is_terminal(&self) -> bool {
+        self.state == "failed" || self.state == "confirmed"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_proto::model::{ChatKind, MessageKind, Participant};
+    use tm_proto::{EventData, OutboxItem, OutboxState};
+
+    fn sample_chat(guid: &str, activity: i64) -> Chat {
+        Chat {
+            guid: guid.into(),
+            kind: ChatKind::Direct,
+            name: "Alex".into(),
+            group_name: None,
+            service: "iMessage".into(),
+            participants: vec![Participant {
+                handle: "+1".into(),
+                name: None,
+            }],
+            last_message: None,
+            last_activity_ms: activity,
+            unread_count: 0,
+            archived: false,
+        }
+    }
+
+    fn sample_message(guid: &str, chat: &str, sent_ms: i64) -> Message {
+        Message {
+            guid: guid.into(),
+            chat_guid: chat.into(),
+            is_from_me: false,
+            sender: None,
+            kind: MessageKind::Text,
+            text: format!("msg-{guid}"),
+            sent_ms,
+            delivered_ms: None,
+            read_ms: None,
+            edited_ms: None,
+            retracted: false,
+            service: "iMessage".into(),
+            state: None,
+            client_id: None,
+            reply_to_guid: None,
+            attachments: vec![],
+            reactions: vec![],
+        }
+    }
+
+    #[test]
+    fn apply_events_atomic_and_idempotent() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let chat = sample_chat("c1", 100);
+        let e1 = Event {
+            seq: 1,
+            ts_ms: 1,
+            data: EventData::ChatUpsert { chat: chat.clone() },
+        };
+        cache
+            .apply_events("ep1", std::slice::from_ref(&e1), 1)
+            .unwrap();
+        assert_eq!(cache.epoch(), Some("ep1".into()));
+        assert_eq!(cache.cursor(), 1);
+        assert_eq!(cache.chats().unwrap().len(), 1);
+
+        let chat2 = sample_chat("c1", 200);
+        let e1b = Event {
+            seq: 1,
+            ts_ms: 2,
+            data: EventData::ChatUpsert { chat: chat2 },
+        };
+        cache.apply_events("ep1", &[e1b], 1).unwrap();
+        assert_eq!(cache.chats().unwrap()[0].last_activity_ms, 200);
+    }
+
+    #[test]
+    fn message_upsert_removes_pending() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        cache.add_pending("cid", Some("c1"), None, "hi", 1).unwrap();
+        let mut msg = sample_message("m1", "c1", 10);
+        msg.client_id = Some("cid".into());
+        let ev = Event {
+            seq: 2,
+            ts_ms: 1,
+            data: EventData::MessageUpsert { message: msg },
+        };
+        cache.apply_events("ep", &[ev], 2).unwrap();
+        assert!(cache.pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reset_keeps_pending() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        cache.store_chats(&[sample_chat("c1", 1)]).unwrap();
+        cache.add_pending("cid", Some("c1"), None, "x", 1).unwrap();
+        cache.reset("ep2", 99).unwrap();
+        assert!(cache.chats().unwrap().is_empty());
+        assert_eq!(cache.pending().unwrap().len(), 1);
+        assert_eq!(cache.epoch(), Some("ep2".into()));
+        assert_eq!(cache.cursor(), 99);
+    }
+
+    #[test]
+    fn message_ordering_and_paging() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let chat = "any;-;+1";
+        let msgs: Vec<Message> = (0..5)
+            .map(|i| sample_message(&format!("m{i}"), chat, i as i64 * 10))
+            .collect();
+        cache.store_messages(chat, &msgs).unwrap();
+        let page = cache.messages(chat, 3, None).unwrap();
+        assert_eq!(page.len(), 3);
+        assert_eq!(page[0].guid, "m2");
+        assert_eq!(page[2].guid, "m4");
+        let key = cache.oldest_message_key(chat).unwrap();
+        assert_eq!(key, Some((0, "m0".into())));
+        let older = cache.messages(chat, 10, key).unwrap();
+        assert!(older.is_empty());
+        let older = cache.messages(chat, 2, Some((30, "m3".into()))).unwrap();
+        assert_eq!(older.len(), 2);
+        assert_eq!(older[0].guid, "m1");
+    }
+
+    #[test]
+    fn outbox_update_marks_failed() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        cache.add_pending("cid", Some("c"), None, "t", 1).unwrap();
+        let ev = Event {
+            seq: 1,
+            ts_ms: 1,
+            data: EventData::OutboxUpdate {
+                outbox: OutboxItem {
+                    client_id: "cid".into(),
+                    chat_guid: Some("c".into()),
+                    to: None,
+                    text: "t".into(),
+                    state: OutboxState::Failed,
+                    message_guid: None,
+                    error: Some("nope".into()),
+                    created_ms: 1,
+                    updated_ms: 2,
+                },
+            },
+        };
+        cache.apply_events("e", &[ev], 1).unwrap();
+        let p = &cache.pending().unwrap()[0];
+        assert_eq!(p.state, "failed");
+        assert_eq!(p.error.as_deref(), Some("nope"));
+    }
+}

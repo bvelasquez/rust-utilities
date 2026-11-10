@@ -1,0 +1,74 @@
+//! Pairing and device registry CLI.
+
+mod devices;
+pub mod output;
+
+use devices::{format_devices_table, resolve_device_id};
+use output::{build_pairing_display, print_pairing_block};
+
+use crate::auth::AuthStore;
+use crate::cli::{DevicesArgs, DevicesCommand, PairArgs};
+use crate::config::default_data_dir;
+use crate::discovery::{link_host, link_port};
+
+pub async fn run_pair(args: &PairArgs, json: bool) -> anyhow::Result<()> {
+    let data_dir = default_data_dir();
+    let store = AuthStore::open(&data_dir)?;
+    let _name = args.name.as_deref();
+    let code = store.create_pairing_code()?;
+    let host = link_host();
+    let port = link_port();
+    let display = build_pairing_display(&host, port, false, &code.code, code.expires_ms);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "code": code.code,
+                "expires_ms": code.expires_ms,
+                "link": display.link,
+                "host": host,
+                "port": port,
+            })
+        );
+    } else {
+        if let Some(label) = &args.name {
+            println!("Pairing session label: {label}");
+        }
+        print_pairing_block(&display, json);
+    }
+    Ok(())
+}
+
+pub async fn run_devices(args: &DevicesArgs, json: bool) -> anyhow::Result<()> {
+    let data_dir = default_data_dir();
+    let store = AuthStore::open(&data_dir)?;
+    match &args.cmd {
+        Some(DevicesCommand::Revoke { id }) => {
+            let devices = store.list_devices(None)?;
+            let full = if devices.iter().any(|d| d.id == *id) {
+                id.clone()
+            } else if let Some(resolved) = resolve_device_id(&devices, id) {
+                resolved.to_string()
+            } else {
+                anyhow::bail!("device id not found or ambiguous: {id}");
+            };
+            let removed = store.revoke(&full)?;
+            if json {
+                println!("{}", serde_json::json!({ "revoked": removed, "id": full }));
+            } else if removed {
+                println!("Revoked device {full}");
+            } else {
+                println!("No device with id {full}");
+            }
+        }
+        Some(DevicesCommand::List) | None => {
+            let devices = store.list_devices(None)?;
+            if json {
+                println!("{}", serde_json::to_string(&devices)?);
+            } else {
+                print!("{}", format_devices_table(&devices));
+            }
+        }
+    }
+    Ok(())
+}

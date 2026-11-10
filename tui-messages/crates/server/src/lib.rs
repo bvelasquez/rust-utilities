@@ -1,0 +1,19 @@
+pub mod agent_install;
+pub mod api;
+pub mod auth;
+pub mod cache;
+pub mod chatdb;
+pub mod checks;
+pub mod cli;
+pub mod config;
+pub mod contacts;
+pub mod discovery;
+pub mod events;
+pub mod ingest;
+pub mod pair;
+pub mod reconcile;
+pub mod sender;
+pub mod setup;
+pub mod store;
+#[doc(hidden)]
+pub mod testutil;
