@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local/bin
 TMD_BIN := target/release/tmd
 TM_BIN := target/release/tm
 
-.PHONY: build release test check fmt install uninstall clean
+.PHONY: build release test check fmt install uninstall clean dist e2e
 
 build:
 	cargo build
@@ -33,3 +33,9 @@ uninstall:
 
 clean:
 	cargo clean
+
+dist:
+	./scripts/dist.sh
+
+e2e:
+	cargo test -p tm-server --test e2e_sync --test e2e_binaries

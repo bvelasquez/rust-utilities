@@ -1,7 +1,9 @@
 //! Client configuration paths and persistence.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -174,11 +176,29 @@ fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| ClientError::Config("invalid path".into()))?;
-    let tmp = parent.join(format!(".{file_name}.tmp"));
-    std::fs::write(&tmp, contents)
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp)
         .map_err(|e| ClientError::Config(format!("write temp config: {e}")))?;
+    file.write_all(contents)
+        .map_err(|e| ClientError::Config(format!("write temp config: {e}")))?;
+    file.sync_all()
+        .map_err(|e| ClientError::Config(format!("write temp config: {e}")))?;
+    drop(file);
     set_file_mode(&tmp, mode)?;
-    std::fs::rename(&tmp, path).map_err(|e| ClientError::Config(format!("rename config: {e}")))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        ClientError::Config(format!("rename config: {e}"))
+    })?;
     Ok(())
 }
 

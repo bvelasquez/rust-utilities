@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Context};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use tm_proto::{Chat, ChatKind, Event, EventData, Message, OutboxItem, OutboxState};
 use tokio::sync::watch;
 
@@ -24,11 +24,17 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(data_dir: &Path) -> StoreResult<Self> {
         std::fs::create_dir_all(data_dir)?;
+        // 0700 on the directory covers `tmd.db-wal` / `tmd.db-shm`, which SQLite
+        // creates beside the database. The database file itself is 0600.
+        set_dir_mode(data_dir)?;
         let path = data_dir.join("tmd.db");
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         Self::init_schema(&conn)?;
+        set_owner_file_mode(&path)?;
+        set_owner_file_mode(&data_dir.join("tmd.db-wal"))?;
+        set_owner_file_mode(&data_dir.join("tmd.db-shm"))?;
         let epoch = Self::load_or_create_epoch(&conn)?;
         let (watch_tx, watch_rx) = watch::channel(0);
         drop(watch_rx);
@@ -133,12 +139,12 @@ impl SqliteStore {
         .context("load epoch")
     }
 
-    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
-        let guard = self
+    fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> StoreResult<T>) -> StoreResult<T> {
+        let mut guard = self
             .conn
             .lock()
             .map_err(|_| anyhow!("store lock poisoned"))?;
-        f(&guard)
+        f(&mut guard)
     }
 
     fn chat_kind_str(kind: ChatKind) -> &'static str {
@@ -249,20 +255,55 @@ impl SqliteStore {
         )?;
         Ok(())
     }
-}
 
-impl Store for SqliteStore {
-    fn epoch(&self) -> String {
+    fn cached_epoch(&self) -> String {
         self.epoch
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|p| p.into_inner().clone())
     }
 
+    fn set_cached_epoch(&self, epoch: String) {
+        let mut guard = self.epoch.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = epoch;
+    }
+}
+
+impl Store for SqliteStore {
+    fn epoch(&self) -> String {
+        // Same lock as writers, so a reader cannot observe a new epoch against
+        // rows that have not been committed (or the previous epoch against the
+        // rebuilt database).
+        let _conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        self.cached_epoch()
+    }
+
     fn head_seq(&self) -> StoreResult<i64> {
         self.with_conn(|conn| {
             conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
                 .context("head_seq")
+        })
+    }
+
+    fn sync_bounds(&self) -> StoreResult<crate::store::SyncBounds> {
+        self.with_conn(|conn| {
+            let head: i64 = conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+                .context("head for sync_bounds")?;
+            let oldest = if head == 0 {
+                1
+            } else {
+                let min: Option<i64> = conn
+                    .query_row("SELECT MIN(seq) FROM events", [], |r| r.get(0))
+                    .optional()
+                    .context("oldest for sync_bounds")?;
+                min.unwrap_or(head + 1)
+            };
+            Ok(crate::store::SyncBounds {
+                epoch: self.cached_epoch(),
+                head,
+                oldest,
+            })
         })
     }
 
@@ -305,32 +346,52 @@ impl Store for SqliteStore {
 
     fn list_chats(
         &self,
-        before_ms: Option<i64>,
+        before: Option<(i64, String)>,
         limit: usize,
-    ) -> StoreResult<(Vec<Chat>, Option<i64>)> {
+    ) -> StoreResult<(Vec<Chat>, Option<(i64, String)>)> {
         self.with_conn(|conn| {
-            let (sql, pms): (&str, Vec<i64>) = match before_ms {
-                Some(b) => (
-                    "SELECT json FROM chats WHERE last_activity_ms < ?1
-                     ORDER BY last_activity_ms DESC, guid ASC LIMIT ?2",
-                    vec![b, limit as i64 + 1],
-                ),
-                None => (
-                    "SELECT json FROM chats ORDER BY last_activity_ms DESC, guid ASC LIMIT ?1",
-                    vec![limit as i64 + 1],
-                ),
+            let fetch = limit as i64 + 1;
+            let rows: Vec<String> = match before {
+                None => {
+                    let mut stmt = conn.prepare(
+                        "SELECT json FROM chats
+                         ORDER BY last_activity_ms DESC, guid ASC LIMIT ?1",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![fetch], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?;
+                    rows
+                }
+                Some((ms, guid)) if guid.is_empty() => {
+                    let mut stmt = conn.prepare(
+                        "SELECT json FROM chats WHERE last_activity_ms < ?1
+                         ORDER BY last_activity_ms DESC, guid ASC LIMIT ?2",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![ms, fetch], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?;
+                    rows
+                }
+                Some((ms, guid)) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT json FROM chats
+                         WHERE last_activity_ms < ?1
+                            OR (last_activity_ms = ?1 AND guid > ?2)
+                         ORDER BY last_activity_ms DESC, guid ASC LIMIT ?3",
+                    )?;
+                    let rows = stmt
+                        .query_map(params![ms, guid, fetch], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?;
+                    rows
+                }
             };
-            let mut stmt = conn.prepare(sql)?;
-            let rows: Vec<String> = stmt
-                .query_map(rusqlite::params_from_iter(pms), |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
             let chats: Vec<Chat> = rows
                 .iter()
                 .take(limit)
                 .map(|j| serde_json::from_str(j))
                 .collect::<Result<_, _>>()?;
             let next = if rows.len() > limit {
-                chats.last().map(|c| c.last_activity_ms)
+                chats.last().map(|c| (c.last_activity_ms, c.guid.clone()))
             } else {
                 None
             };
@@ -438,14 +499,15 @@ impl Store for SqliteStore {
         }
         let ts = now_ms();
         self.with_conn(|conn| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
+            // Drop rolls the transaction back, including when `?` returns early.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let head: i64 =
-                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             let mut new_head = head;
             let mut logged = 0_i64;
             for data in &changes {
                 if let EventData::MessageDelete { guid, .. } = data {
-                    let exists: bool = conn
+                    let exists: bool = tx
                         .query_row(
                             "SELECT 1 FROM messages WHERE guid = ?1",
                             params![guid],
@@ -460,19 +522,18 @@ impl Store for SqliteStore {
                 new_head += 1;
                 let event = wire_event(new_head, ts, data.clone());
                 let json = event_to_json(&event)?;
-                Self::apply_one(conn, data)?;
-                conn.execute(
+                Self::apply_one(&tx, data)?;
+                tx.execute(
                     "INSERT INTO events (seq, ts_ms, json) VALUES (?1, ?2, ?3)",
                     params![new_head, ts, json],
                 )?;
                 logged += 1;
             }
             if logged == 0 {
-                conn.execute_batch("ROLLBACK")?;
                 return Ok(head);
             }
-            Self::prune_events(conn, new_head)?;
-            conn.execute_batch("COMMIT")?;
+            Self::prune_events(&tx, new_head)?;
+            tx.commit()?;
             let _ = self.watch_tx.send_replace(new_head);
             Ok(new_head)
         })
@@ -480,31 +541,47 @@ impl Store for SqliteStore {
 
     fn rebuild(&self) -> StoreResult<()> {
         self.with_conn(|conn| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            conn.execute_batch("DELETE FROM chats; DELETE FROM messages; DELETE FROM events;")?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch("DELETE FROM chats; DELETE FROM messages; DELETE FROM events;")?;
             let epoch = uuid::Uuid::new_v4().to_string();
-            conn.execute(
+            tx.execute(
                 "UPDATE meta SET v = ?1 WHERE k = ?2",
                 params![epoch, META_EPOCH],
             )?;
-            conn.execute_batch("COMMIT")?;
-            if let Ok(mut g) = self.epoch.lock() {
-                *g = epoch;
-            }
+            tx.commit()?;
+            // Still holding the connection lock, so no reader can observe the
+            // committed rows under the previous cached epoch.
+            self.set_cached_epoch(epoch);
             let _ = self.watch_tx.send_replace(0);
             Ok(())
         })
     }
 
-    fn bulk_load(&self, changes: Vec<EventData>) -> StoreResult<()> {
-        let head = self.head_seq()?;
-        debug_assert_eq!(head, 0, "bulk_load only allowed when head is 0");
+    fn bump_epoch(&self) -> StoreResult<()> {
         self.with_conn(|conn| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let epoch = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "UPDATE meta SET v = ?1 WHERE k = ?2",
+                params![epoch, META_EPOCH],
+            )?;
+            tx.commit()?;
+            self.set_cached_epoch(epoch);
+            self.watch_tx.send_modify(|_| {});
+            Ok(())
+        })
+    }
+
+    fn bulk_load(&self, changes: Vec<EventData>) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let head: i64 =
+                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            debug_assert_eq!(head, 0, "bulk_load only allowed when head is 0");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for data in &changes {
-                Self::apply_one(conn, data)?;
+                Self::apply_one(&tx, data)?;
             }
-            conn.execute_batch("COMMIT")?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -527,7 +604,8 @@ impl Store for SqliteStore {
 
     fn outbox_create(&self, item: OutboxItem) -> StoreResult<OutboxCreate> {
         self.with_conn(|conn| {
-            if let Some(existing) = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if let Some(existing) = tx
                 .query_row(
                     "SELECT json FROM outbox WHERE client_id = ?1",
                     params![item.client_id],
@@ -539,15 +617,14 @@ impl Store for SqliteStore {
             {
                 return Ok(OutboxCreate::Existing(existing));
             }
-            conn.execute_batch("BEGIN IMMEDIATE")?;
             let json = serde_json::to_string(&item)?;
             let state = Self::outbox_state_str(item.state);
-            conn.execute(
+            tx.execute(
                 "INSERT INTO outbox (client_id, json, state, created_ms) VALUES (?1, ?2, ?3, ?4)",
                 params![item.client_id, json, state, item.created_ms],
             )?;
             let mut head: i64 =
-                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             head += 1;
             let ts = now_ms();
             let data = EventData::OutboxUpdate {
@@ -555,13 +632,13 @@ impl Store for SqliteStore {
             };
             let event = wire_event(head, ts, data.clone());
             let ej = event_to_json(&event)?;
-            Self::apply_one(conn, &data)?;
-            conn.execute(
+            Self::apply_one(&tx, &data)?;
+            tx.execute(
                 "INSERT INTO events (seq, ts_ms, json) VALUES (?1, ?2, ?3)",
                 params![head, ts, ej],
             )?;
-            Self::prune_events(conn, head)?;
-            conn.execute_batch("COMMIT")?;
+            Self::prune_events(&tx, head)?;
+            tx.commit()?;
             let _ = self.watch_tx.send_replace(head);
             Ok(OutboxCreate::Created(item))
         })
@@ -575,7 +652,8 @@ impl Store for SqliteStore {
         error: Option<&str>,
     ) -> StoreResult<Option<OutboxItem>> {
         self.with_conn(|conn| {
-            let json: Option<String> = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let json: Option<String> = tx
                 .query_row(
                     "SELECT json FROM outbox WHERE client_id = ?1",
                     params![client_id],
@@ -588,26 +666,29 @@ impl Store for SqliteStore {
             else {
                 return Ok(None);
             };
-            if item.state.is_terminal() || state == item.state {
-                return Ok(Some(item));
-            }
-            if Self::outbox_rank(state) < Self::outbox_rank(item.state) {
-                return Ok(Some(item));
+            let revive =
+                state == OutboxState::Confirmed && crate::store::is_retryable_failure(&item);
+            if !revive {
+                if item.state.is_terminal() || state == item.state {
+                    return Ok(Some(item));
+                }
+                if Self::outbox_rank(state) < Self::outbox_rank(item.state) {
+                    return Ok(Some(item));
+                }
             }
             item.state = state;
             item.updated_ms = now_ms();
             item.message_guid = message_guid.map(str::to_owned);
             item.error = error.map(str::to_owned);
 
-            conn.execute_batch("BEGIN IMMEDIATE")?;
             let json = serde_json::to_string(&item)?;
             let st = Self::outbox_state_str(item.state);
-            conn.execute(
+            tx.execute(
                 "UPDATE outbox SET json = ?1, state = ?2 WHERE client_id = ?3",
                 params![json, st, client_id],
             )?;
             let mut head: i64 =
-                conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             head += 1;
             let ts = now_ms();
             let data = EventData::OutboxUpdate {
@@ -615,13 +696,13 @@ impl Store for SqliteStore {
             };
             let event = wire_event(head, ts, data.clone());
             let ej = event_to_json(&event)?;
-            Self::apply_one(conn, &data)?;
-            conn.execute(
+            Self::apply_one(&tx, &data)?;
+            tx.execute(
                 "INSERT INTO events (seq, ts_ms, json) VALUES (?1, ?2, ?3)",
                 params![head, ts, ej],
             )?;
-            Self::prune_events(conn, head)?;
-            conn.execute_batch("COMMIT")?;
+            Self::prune_events(&tx, head)?;
+            tx.commit()?;
             let _ = self.watch_tx.send_replace(head);
             Ok(Some(item))
         })
@@ -667,11 +748,41 @@ impl Store for SqliteStore {
 }
 
 fn parse_before_token(token: &str) -> StoreResult<(i64, String)> {
-    let (sent, guid) = token
-        .split_once(':')
-        .ok_or_else(|| anyhow!("invalid before token"))?;
-    let sent_ms: i64 = sent.parse().context("before sent_ms")?;
+    let invalid = || anyhow::Error::new(crate::store::InvalidArgument::new("invalid before token"));
+    let (sent, guid) = token.split_once(':').ok_or_else(invalid)?;
+    if guid.is_empty() {
+        return Err(invalid());
+    }
+    let sent_ms: i64 = sent.parse().map_err(|_| invalid())?;
     Ok((sent_ms, guid.to_owned()))
+}
+
+fn set_dir_mode(path: &Path) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn set_owner_file_mode(path: &Path) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        if path.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -826,5 +937,104 @@ mod tests {
             }])
             .unwrap();
         assert_eq!(h, 0);
+    }
+
+    #[test]
+    fn append_error_rolls_back_and_next_append_works() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_second_message BEFORE INSERT ON messages
+                     WHEN (SELECT COUNT(*) FROM messages) >= 1
+                     BEGIN
+                       SELECT RAISE(ABORT, 'forced constraint');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store.append(vec![
+            EventData::MessageUpsert {
+                message: msg("m1", "c", 1),
+            },
+            EventData::MessageUpsert {
+                message: msg("m2", "c", 2),
+            },
+        ]);
+        assert!(err.is_err(), "mid-append constraint must fail the batch");
+        let head = store
+            .append(vec![EventData::ChatUpsert {
+                chat: chat("c1", 5),
+            }])
+            .expect("connection must accept the next append");
+        assert_eq!(head, 1);
+        assert!(store.get_message("m1").unwrap().is_none());
+        assert!(store.get_message("m2").unwrap().is_none());
+        assert_eq!(store.get_chat("c1").unwrap().unwrap().guid, "c1");
+    }
+
+    #[test]
+    fn rebuild_cached_epoch_matches_committed_row() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        store
+            .append(vec![EventData::ChatUpsert {
+                chat: chat("c1", 1),
+            }])
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader_store = Arc::clone(&store);
+        let reader_stop = Arc::clone(&stop);
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(Ordering::Relaxed) {
+                reader_store
+                    .with_conn(|conn| {
+                        let db_epoch: String =
+                            conn.query_row("SELECT v FROM meta WHERE k = 'epoch'", [], |r| {
+                                r.get(0)
+                            })?;
+                        assert_eq!(
+                            reader_store.cached_epoch(),
+                            db_epoch,
+                            "cached epoch diverged from the committed row"
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        });
+        for _ in 0..20 {
+            store.rebuild().unwrap();
+            store
+                .append(vec![EventData::ChatUpsert {
+                    chat: chat("c1", 1),
+                }])
+                .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        let bounds = store.sync_bounds().unwrap();
+        assert_eq!(bounds.epoch, store.epoch());
+        assert_eq!(bounds.head, store.head_seq().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_file_mode_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _store = SqliteStore::open(dir.path()).unwrap();
+        let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::metadata(dir.path().join("tmd.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
     }
 }

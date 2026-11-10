@@ -1,9 +1,22 @@
 //! mDNS advertisement for the sync server.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tm_proto::MDNS_SERVICE_TYPE;
+
+use super::bind::is_tailnet_ip;
+
+/// Advertise only when a bind is reachable off-box and is not a Tailscale
+/// address. Loopback-only and tailnet-only servers stay quiet; `0.0.0.0` and
+/// LAN addresses advertise. `serve.rs` should call this before [`advertise`].
+pub fn should_advertise(binds: &[SocketAddr]) -> bool {
+    binds.iter().any(|addr| {
+        let ip = addr.ip();
+        !ip.is_loopback() && !is_tailnet_ip(ip)
+    })
+}
 
 /// Keeps the mDNS daemon alive; shuts down on drop.
 pub struct AdvertiseHandle {
@@ -38,6 +51,30 @@ pub fn advertise(name: &str, server_id: &str, port: u16) -> anyhow::Result<Adver
 
     daemon.register(service)?;
     Ok(AdvertiseHandle { daemon })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn advertise_only_for_lan_binds() {
+        assert!(!should_advertise(&[addr("127.0.0.1:7878")]));
+        assert!(!should_advertise(&[
+            addr("127.0.0.1:7878"),
+            addr("100.64.1.1:7878"),
+        ]));
+        assert!(should_advertise(&[
+            addr("127.0.0.1:7878"),
+            addr("0.0.0.0:7878"),
+        ]));
+        assert!(should_advertise(&[addr("192.168.1.20:7878")]));
+    }
 }
 
 fn hostname_short() -> String {

@@ -323,3 +323,80 @@ async fn outbox_update_visible_in_sync() {
         .collect();
     assert!(types.contains(&"outbox.update"));
 }
+
+#[tokio::test]
+async fn chats_tied_activity_pages_with_before_guid() {
+    let mut test = setup();
+    let token = pair_device(&mut test, "c", None).await;
+    for guid in ["a", "b", "c", "d", "e"] {
+        seed_chat(&test.store, sample_chat(guid, 100));
+    }
+    let auth = auth_header(&token);
+    let req = Request::builder()
+        .uri("/v1/chats?limit=2")
+        .header(auth.0, auth.1.clone())
+        .body(Body::empty())
+        .unwrap();
+    let v = json_value(api_common::call(&mut test.app, req).await).await;
+    let guids: Vec<_> = v["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["guid"].as_str().unwrap())
+        .collect();
+    assert_eq!(guids, vec!["a", "b"]);
+    assert_eq!(v["next_before"].as_i64(), Some(100));
+    assert_eq!(v["next_before_guid"].as_str(), Some("b"));
+
+    let req = Request::builder()
+        .uri("/v1/chats?limit=2&before=100&before_guid=b")
+        .header(auth.0, auth.1.clone())
+        .body(Body::empty())
+        .unwrap();
+    let v = json_value(api_common::call(&mut test.app, req).await).await;
+    let guids: Vec<_> = v["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["guid"].as_str().unwrap())
+        .collect();
+    assert_eq!(guids, vec!["c", "d"]);
+    assert_eq!(v["next_before_guid"].as_str(), Some("d"));
+
+    let req = Request::builder()
+        .uri("/v1/chats?limit=2&before=100")
+        .header(auth.0, auth.1)
+        .body(Body::empty())
+        .unwrap();
+    let v = json_value(api_common::call(&mut test.app, req).await).await;
+    assert!(v["chats"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn send_to_retry_after_chat_appears_is_idempotent() {
+    let mut test = setup();
+    let token = pair_device(&mut test, "c", None).await;
+    let handle = "+15557654321";
+    let body = serde_json::json!({
+        "client_id": "retry-to",
+        "to": handle,
+        "text": "hey",
+    });
+    let auth = auth_header(&token);
+    let send = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(auth.0, auth.1.clone())
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let first = api_common::call(&mut test.app, send()).await;
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    seed_chat(&test.store, direct_chat("any;-;+15557654321", handle, 50));
+    let second = api_common::call(&mut test.app, send()).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(test.mock.sent().len(), 1);
+}

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header::RETRY_AFTER, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use tm_proto::events::{Event, EventData, OutboxItem, OutboxState};
@@ -29,6 +30,13 @@ struct Inner {
     outbox: HashMap<String, OutboxItem>,
     send_attempts: HashMap<String, u32>,
     fail_next_sends: u32,
+    /// New sends are stored and returned as terminal `failed` (HTTP 200).
+    terminal_fail: bool,
+    /// New sends are stored as `sent` so the client may mark them sent.
+    accept_as_sent: bool,
+    sync_unavailable_left: u32,
+    info_ready: bool,
+    chat_queries: Vec<(Option<i64>, Option<String>)>,
     unauthorized: bool,
     protocol: u32,
     long_poll_pending: bool,
@@ -63,6 +71,11 @@ impl MockState {
                 outbox: HashMap::new(),
                 send_attempts: HashMap::new(),
                 fail_next_sends: 0,
+                terminal_fail: false,
+                accept_as_sent: false,
+                sync_unavailable_left: 0,
+                info_ready: true,
+                chat_queries: Vec::new(),
                 unauthorized: false,
                 protocol: PROTOCOL_VERSION,
                 long_poll_pending: false,
@@ -100,6 +113,30 @@ impl MockState {
 
     pub fn set_fail_next_sends(&self, n: u32) {
         self.inner.lock().unwrap().fail_next_sends = n;
+    }
+
+    pub fn set_terminal_fail(&self, v: bool) {
+        self.inner.lock().unwrap().terminal_fail = v;
+    }
+
+    pub fn set_accept_as_sent(&self, v: bool) {
+        self.inner.lock().unwrap().accept_as_sent = v;
+    }
+
+    pub fn set_sync_unavailable(&self, n: u32) {
+        self.inner.lock().unwrap().sync_unavailable_left = n;
+    }
+
+    pub fn set_info_ready(&self, ready: bool) {
+        self.inner.lock().unwrap().info_ready = ready;
+    }
+
+    pub fn chat_queries(&self) -> Vec<(Option<i64>, Option<String>)> {
+        self.inner.lock().unwrap().chat_queries.clone()
+    }
+
+    pub fn set_chats(&self, chats: Vec<Chat>) {
+        self.inner.lock().unwrap().chats = chats;
     }
 
     pub fn send_attempts(&self, client_id: &str) -> u32 {
@@ -163,9 +200,9 @@ impl MockState {
     }
 }
 
-async fn info(State(st): State<MockState>) -> Result<Json<Info>, (StatusCode, Json<ApiError>)> {
+async fn info(State(st): State<MockState>) -> Json<serde_json::Value> {
     let g = st.inner.lock().unwrap();
-    Ok(Json(Info {
+    let mut value = serde_json::to_value(Info {
         name: "mock".into(),
         server_id: "srv".into(),
         version: "0.1.0".into(),
@@ -174,7 +211,13 @@ async fn info(State(st): State<MockState>) -> Result<Json<Info>, (StatusCode, Js
         capabilities: vec!["sync.longpoll".into()],
         epoch: Some(g.epoch.clone()),
         head: Some(g.cursor),
-    }))
+        ready: true,
+    })
+    .unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.insert("ready".into(), serde_json::Value::Bool(g.info_ready));
+    }
+    Json(value)
 }
 
 async fn chats(
@@ -182,30 +225,62 @@ async fn chats(
     Query(q): Query<ChatsQuery>,
 ) -> Result<Json<ChatsPage>, (StatusCode, Json<ApiError>)> {
     check_auth(&st)?;
-    let g = st.inner.lock().unwrap();
+    let mut g = st.inner.lock().unwrap();
+    g.chat_queries.push((q.before, q.before_guid.clone()));
     let limit = q.limit.unwrap_or(100).clamp(1, 200) as usize;
     let mut page: Vec<Chat> = g
         .chats
         .iter()
-        .filter(|c| q.before.map(|b| c.last_activity_ms < b).unwrap_or(true))
+        .filter(|c| chat_on_page(c, q.before, q.before_guid.as_deref()))
         .cloned()
         .collect();
-    page.sort_by_key(|a| std::cmp::Reverse(a.last_activity_ms));
+    page.sort_by(|a, b| {
+        b.last_activity_ms
+            .cmp(&a.last_activity_ms)
+            .then_with(|| a.guid.cmp(&b.guid))
+    });
     page.truncate(limit);
-    let next_before = page.last().map(|c| c.last_activity_ms);
-    let page_len = page.len();
+    let full = page.len() == limit;
+    let next_before = if full {
+        page.last().map(|c| c.last_activity_ms)
+    } else {
+        None
+    };
+    let next_before_guid = if full {
+        page.last().map(|c| c.guid.clone())
+    } else {
+        None
+    };
     Ok(Json(ChatsPage {
         epoch: g.epoch.clone(),
         cursor: g.cursor,
         chats: page,
-        next_before: if page_len == limit { next_before } else { None },
+        next_before,
+        next_before_guid,
     }))
+}
+
+fn chat_on_page(chat: &Chat, before: Option<i64>, before_guid: Option<&str>) -> bool {
+    let Some(ms) = before else {
+        return true;
+    };
+    if chat.last_activity_ms < ms {
+        return true;
+    }
+    if chat.last_activity_ms > ms {
+        return false;
+    }
+    match before_guid {
+        Some(guid) => chat.guid.as_str() > guid,
+        None => false,
+    }
 }
 
 #[derive(serde::Deserialize)]
 struct ChatsQuery {
     limit: Option<u32>,
     before: Option<i64>,
+    before_guid: Option<String>,
 }
 
 async fn messages(
@@ -246,11 +321,27 @@ fn parse_before_token(s: &str) -> Option<(i64, String)> {
     Some((ms.parse().ok()?, guid.to_string()))
 }
 
+#[allow(clippy::result_large_err)]
 async fn sync(
     State(st): State<MockState>,
     Query(q): Query<SyncQuery>,
-) -> Result<Json<SyncResponse>, (StatusCode, Json<ApiError>)> {
-    check_auth(&st)?;
+) -> Result<Json<SyncResponse>, Response> {
+    if let Err(err) = check_auth(&st) {
+        return Err(err.into_response());
+    }
+    {
+        let mut g = st.inner.lock().unwrap();
+        if g.sync_unavailable_left > 0 {
+            g.sync_unavailable_left -= 1;
+            let api = ApiError::new(ErrorCode::Unavailable, "initial scan");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(RETRY_AFTER, "1")],
+                Json(api),
+            )
+                .into_response());
+        }
+    }
     let wait = q.wait.unwrap_or(0);
     loop {
         let (resp, should_wait) = {
@@ -342,14 +433,21 @@ async fn send_message(
         }
         return Ok((StatusCode::OK, Json(existing.clone())));
     }
+    let (state, error) = if g.terminal_fail {
+        (OutboxState::Failed, Some("send failed".into()))
+    } else if g.accept_as_sent {
+        (OutboxState::Sent, None)
+    } else {
+        (OutboxState::Queued, None)
+    };
     let item = OutboxItem {
         client_id: body.client_id.clone(),
         chat_guid: body.chat_guid.clone(),
         to: body.to.clone(),
         text: body.text.clone(),
-        state: OutboxState::Queued,
+        state,
         message_guid: None,
-        error: None,
+        error,
         created_ms: 1,
         updated_ms: 2,
     };
@@ -377,6 +475,25 @@ fn check_auth(st: &MockState) -> Result<(), (StatusCode, Json<ApiError>)> {
         ))
     } else {
         Ok(())
+    }
+}
+
+#[allow(dead_code)]
+pub fn sample_chat(guid: &str, activity: i64) -> Chat {
+    Chat {
+        guid: guid.into(),
+        kind: ChatKind::Direct,
+        name: guid.into(),
+        group_name: None,
+        service: "iMessage".into(),
+        participants: vec![Participant {
+            handle: "+1".into(),
+            name: None,
+        }],
+        last_message: None,
+        last_activity_ms: activity,
+        unread_count: 0,
+        archived: false,
     }
 }
 

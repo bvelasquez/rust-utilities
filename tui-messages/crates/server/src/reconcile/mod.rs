@@ -23,18 +23,37 @@
 //!
 //! [`claim`] is read-only; [`confirm`] performs the state transition.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use tm_proto::{ChatKind, DeliveryState, Message, MessageKind, OutboxItem, OutboxState};
+use tm_proto::{ChatKind, DeliveryState, EventData, Message, MessageKind, OutboxItem, OutboxState};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::events::now_ms;
 use crate::store::Store;
 
 /// Clock skew tolerated when the row is stamped before the item was created.
 const SKEW_BEFORE_MS: i64 = 2_000;
 /// Window after the item's last update within which a row may still appear.
 const LATE_AFTER_MS: i64 = 60_000;
+/// `sent` items with no matching row move to `failed` after this.
+const UNCONFIRMED_SENT_MS: i64 = 600_000;
+
+const RETRYABLE_FAILED_PREFIXES: &[&str] = &["timeout:", "interrupted:"];
+
+pub const UNCONFIRMED_FAIL_MSG: &str = "unconfirmed: no matching message appeared";
+
+fn is_retryable_failed(item: &OutboxItem) -> bool {
+    item.state == OutboxState::Failed
+        && item
+            .error
+            .as_deref()
+            .is_some_and(|e| RETRYABLE_FAILED_PREFIXES.iter().any(|p| e.starts_with(p)))
+}
+
+fn reconcile_state_ok(item: &OutboxItem) -> bool {
+    matches!(item.state, OutboxState::Sending | OutboxState::Sent) || is_retryable_failed(item)
+}
 
 /// Text normalization used for matching: NFC, CRLF/CR -> LF, trimmed, with
 /// U+FFFC and U+FFFD removed.
@@ -63,7 +82,7 @@ fn normalize_handle(h: &str) -> String {
 }
 
 fn item_matches(item: &OutboxItem, msg: &Message, chat_handles: &[String], text: &str) -> bool {
-    if !matches!(item.state, OutboxState::Sending | OutboxState::Sent) {
+    if !reconcile_state_ok(item) {
         return false;
     }
     let chat_ok = item.chat_guid.as_deref() == Some(msg.chat_guid.as_str())
@@ -101,6 +120,66 @@ pub fn find_match(
         .map(|i| i.client_id.clone())
 }
 
+/// Pending outbox items plus retryable `failed` rows (timeout/interrupted sends).
+fn reconcile_candidates(store: &dyn Store) -> Result<Vec<OutboxItem>> {
+    let mut items = store.outbox_pending()?;
+    for item in retryable_failed_from_log(store)? {
+        if items.iter().any(|i| i.client_id == item.client_id) {
+            continue;
+        }
+        items.push(item);
+    }
+    items.sort_by(|a, b| {
+        a.created_ms
+            .cmp(&b.created_ms)
+            .then_with(|| a.client_id.cmp(&b.client_id))
+    });
+    Ok(items)
+}
+
+fn retryable_failed_from_log(store: &dyn Store) -> Result<Vec<OutboxItem>> {
+    let oldest = store.oldest_seq()?.max(1);
+    let cursor = (oldest - 1).max(0);
+    let events = store.events_after(cursor, 100_000)?;
+    let mut latest: HashMap<String, OutboxItem> = HashMap::new();
+    for event in events {
+        if let EventData::OutboxUpdate { outbox } = event.data {
+            latest.insert(outbox.client_id.clone(), outbox);
+        }
+    }
+    Ok(latest.into_values().filter(is_retryable_failed).collect())
+}
+
+/// Mark stale `sent` items as `failed` when no chat.db row ever matched.
+pub fn expire_unconfirmed_sent(store: &dyn Store) -> Result<u32> {
+    expire_unconfirmed_sent_at(store, now_ms())
+}
+
+fn expire_unconfirmed_sent_at(store: &dyn Store, now: i64) -> Result<u32> {
+    let mut n = 0u32;
+    for item in store.outbox_pending()? {
+        if item.state != OutboxState::Sent {
+            continue;
+        }
+        if now.saturating_sub(item.updated_ms) <= UNCONFIRMED_SENT_MS {
+            continue;
+        }
+        if let Some(updated) = store.outbox_set_state(
+            &item.client_id,
+            OutboxState::Failed,
+            None,
+            Some(UNCONFIRMED_FAIL_MSG),
+        )? {
+            if updated.state == OutboxState::Failed
+                && updated.error.as_deref() == Some(UNCONFIRMED_FAIL_MSG)
+            {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// Read-only: loads pending items and the chat's handles, then [`find_match`].
 pub fn claim(
     store: &dyn Store,
@@ -110,7 +189,7 @@ pub fn claim(
     if !msg.is_from_me || msg.kind != MessageKind::Text {
         return Ok(None);
     }
-    let pending = store.outbox_pending()?;
+    let pending = reconcile_candidates(store)?;
     if pending.is_empty() {
         return Ok(None);
     }
@@ -404,6 +483,43 @@ mod tests {
         let mut other = smsg("M2", "hi", 1500);
         other.chat_guid = "any;-;+19998887777".into();
         assert_eq!(claim(&store, &other, &HashSet::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn retryable_failed_matches_and_is_confirmed() {
+        let store = MemStore::new();
+        let mut chat = sample_chat(CHAT, 1);
+        chat.participants = vec![Participant {
+            handle: "+15551234567".into(),
+            name: None,
+        }];
+        store.append(vec![EventData::ChatUpsert { chat }]).unwrap();
+        let it = sample_outbox("c1", CHAT, "hi");
+        put(&store, it, OutboxState::Sent, 1000);
+        store
+            .outbox_set_state("c1", OutboxState::Failed, None, Some("timeout: worker"))
+            .unwrap();
+        let got = claim(&store, &smsg("M1", "hi", 1500), &HashSet::new()).unwrap();
+        assert_eq!(got.as_deref(), Some("c1"));
+        let confirmed = confirm(&store, "c1", &smsg("M1", "hi", 1500))
+            .unwrap()
+            .unwrap();
+        // A timed-out/interrupted send that actually went through is promoted.
+        assert_eq!(confirmed.state, OutboxState::Confirmed);
+        assert_eq!(confirmed.error, None);
+    }
+
+    #[test]
+    fn expire_unconfirmed_sent_moves_to_failed() {
+        let store = MemStore::new();
+        let it = sample_outbox("c1", CHAT, "hi");
+        put(&store, it, OutboxState::Sent, 1_000_000);
+        let sent = store.outbox_get("c1").unwrap().unwrap();
+        let now = sent.updated_ms + UNCONFIRMED_SENT_MS + 1;
+        assert_eq!(expire_unconfirmed_sent_at(&store, now).unwrap(), 1);
+        let ob = store.outbox_get("c1").unwrap().unwrap();
+        assert_eq!(ob.state, OutboxState::Failed);
+        assert_eq!(ob.error.as_deref(), Some(UNCONFIRMED_FAIL_MSG));
     }
 
     #[test]

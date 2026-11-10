@@ -31,7 +31,7 @@
         "tags": ["Discovery"],
         "operationId": "getInfo",
         "summary": "Server identity and protocol version",
-        "description": "No authentication required. Without a token the server returns the minimal form (`name`, `server_id`, `version`, `protocol`, `pairing_open`) so a client can verify the server before pairing. A valid bearer token additionally fills `capabilities`, `epoch`, and `head`. Both forms are the same `Info` schema; the authenticated fields are optional and omitted when unauthenticated. Clients MUST refuse a `protocol` major other than 1.",
+        "description": "No authentication required. Without a token the server returns the minimal form (`name`, `server_id`, `version`, `protocol`, `pairing_open`, `ready`) so a client can verify the server before pairing. A valid bearer token additionally fills `capabilities`, `epoch`, and `head`. Both forms are the same `Info` schema; the authenticated fields are optional and omitted when unauthenticated. `ready` is false while the initial chat.db scan is filling the cache; `GET /v1/chats`, `GET /v1/chats/{guid}/messages`, and `GET /v1/sync` then return `503 unavailable` with `Retry-After` (2 seconds). This endpoint stays available. Clients MUST refuse a `protocol` major other than 1.",
         "security": [],
         "responses": {
           "200": {
@@ -47,7 +47,8 @@
                       "server_id": "srv_01h",
                       "version": "0.1.0",
                       "protocol": 1,
-                      "pairing_open": true
+                      "pairing_open": true,
+                      "ready": false
                     }
                   },
                   "authenticated": {
@@ -58,6 +59,7 @@
                       "version": "0.1.0",
                       "protocol": 1,
                       "pairing_open": false,
+                      "ready": true,
                       "capabilities": ["send.text", "sync.longpoll", "pairing"],
                       "epoch": "ep_7f3a",
                       "head": 1200
@@ -169,7 +171,7 @@
         "tags": ["Chats"],
         "operationId": "listChats",
         "summary": "List chats",
-        "description": "Chats ordered by `last_activity_ms` descending. `cursor` in the response is the event head when the page was produced; after a full snapshot, continue `GET /v1/sync` from the `cursor` of the first page. `next_before` is absent when there are no older chats.",
+        "description": "Chats ordered by `last_activity_ms` descending, then `guid` ascending. `cursor` in the response is the event head when the page was produced; after a full snapshot, continue `GET /v1/sync` from the `cursor` of the first page. `next_before` and `next_before_guid` are absent when there are no older chats. Pass both to continue through chats that share `last_activity_ms`. `before` without `before_guid` keeps the older strict timestamp cut. Returns `503 unavailable` with `Retry-After: 2` until `GET /v1/info` reports `ready: true`.",
         "parameters": [
           {
             "name": "limit",
@@ -187,8 +189,15 @@
             "name": "before",
             "in": "query",
             "required": false,
-            "description": "`last_activity_ms` from a previous page's `next_before`. Omit for the newest page.",
+            "description": "`last_activity_ms` from a previous page's `next_before`. Omit for the newest page. Without `before_guid` this is a strict less-than cut.",
             "schema": {"type": "integer", "format": "int64"}
+          },
+          {
+            "name": "before_guid",
+            "in": "query",
+            "required": false,
+            "description": "Chat `guid` from `next_before_guid`, sent together with `before`. The next page is chats with a smaller `last_activity_ms`, or the same `last_activity_ms` and a greater `guid`. Requires `before`.",
+            "schema": {"type": "string"}
           }
         ],
         "responses": {
@@ -383,7 +392,7 @@
         "tags": ["Messages"],
         "operationId": "sendMessage",
         "summary": "Enqueue an outgoing text",
-        "description": "Exactly one of `chat_guid` or `to` is set. `text` is non-empty and at most 16 KiB of UTF-8. Idempotent on `client_id`: the same id with the same body returns the existing outbox item (`200`); the same id with a different body returns `409`. A new id returns `202` with `state` `queued`. Progress arrives as `outbox.update` events (or `GET /v1/outbox/{client_id}`). The resulting message arrives as `message.upsert` with `client_id` set.",
+        "description": "Exactly one of `chat_guid` or `to` is set. `text` is non-empty and at most 16 KiB of UTF-8. NUL bytes in `client_id`, `chat_guid`, `to`, or `text` are `400`. Idempotent on `client_id`: the same id with the same requested body (`text` plus the requested `chat_guid` or `to`, not a guid resolved from `to`) returns the existing outbox item (`200`); a different body returns `409`. A retry after the send created the chat is still the same body. A new id returns `202` with `state` `queued`. Progress arrives as `outbox.update` events (or `GET /v1/outbox/{client_id}`). The resulting message arrives as `message.upsert` with `client_id` set.",
         "requestBody": {
           "required": true,
           "content": {
@@ -668,14 +677,21 @@
         }
       },
       "Unavailable": {
-        "description": "Server cannot currently serve the request, for example chat.db is unreadable (`unavailable`).",
+        "description": "Server cannot currently serve the request (`unavailable`): the initial cache scan has not finished, or chat.db is unreadable. Retryable. The response includes `Retry-After` (seconds) when `retry_after_ms` is set. During the initial scan that delay is 2 seconds.",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds to wait before retrying. Present when `retry_after_ms` is set.",
+            "schema": {"type": "string"}
+          }
+        },
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/ApiError"},
             "example": {
               "error": {
                 "code": "unavailable",
-                "message": "chat database is unreadable"
+                "message": "initial sync has not finished",
+                "retry_after_ms": 2000
               }
             }
           }
@@ -685,8 +701,8 @@
     "schemas": {
       "Info": {
         "type": "object",
-        "description": "One schema for both forms of `GET /v1/info`. Unauthenticated responses omit `capabilities`, `epoch`, and `head`.",
-        "required": ["name", "server_id", "version", "protocol", "pairing_open"],
+        "description": "One schema for both forms of `GET /v1/info`. Unauthenticated responses omit `capabilities`, `epoch`, and `head`. `ready` is always present.",
+        "required": ["name", "server_id", "version", "protocol", "pairing_open", "ready"],
         "properties": {
           "name": {
             "type": "string",
@@ -708,6 +724,11 @@
           "pairing_open": {
             "type": "boolean",
             "description": "A pairing code is currently active."
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "False while the initial chat.db scan is still filling the cache. Always present. Clients retry chats, messages, and sync while this is false (`503 unavailable`, `Retry-After`).",
+            "default": false
           },
           "capabilities": {
             "type": "array",
@@ -1073,6 +1094,10 @@
             "type": "integer",
             "format": "int64",
             "description": "Pass as the `before` query to get the next older page. Omitted when exhausted."
+          },
+          "next_before_guid": {
+            "type": "string",
+            "description": "Pass as `before_guid` together with `before`. Omitted when exhausted. Chats sharing `last_activity_ms` are ordered by `guid` ascending."
           }
         }
       },

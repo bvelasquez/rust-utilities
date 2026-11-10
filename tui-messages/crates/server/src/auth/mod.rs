@@ -160,7 +160,7 @@ impl AuthStore {
     ) -> Result<PairResponse, ApiError> {
         let device_name = validate_device_name(device_name)?;
         let now = now_ms();
-        if let Some(err) = self.inner.rate.pre_check(client_key, now) {
+        if let Some(err) = self.inner.rate.reserve(client_key, now) {
             return Err(err);
         }
 
@@ -172,7 +172,6 @@ impl AuthStore {
         };
 
         let Some(canonical) = pairing_row else {
-            self.inner.rate.record_failure(client_key, now);
             return Err(pairing_invalid());
         };
 
@@ -192,13 +191,11 @@ impl AuthStore {
                 match updated {
                     Ok(0) => {
                         let _ = transaction.rollback();
-                        self.inner.rate.record_failure(client_key, now);
                         return Err(pairing_invalid());
                     }
                     Ok(_) => {}
                     Err(_) => {
                         let _ = transaction.rollback();
-                        self.inner.rate.record_failure(client_key, now);
                         return Err(pairing_invalid());
                     }
                 }
@@ -210,20 +207,18 @@ impl AuthStore {
                     .is_err()
                 {
                     let _ = transaction.rollback();
-                    self.inner.rate.record_failure(client_key, now);
                     return Err(pairing_invalid());
                 }
                 if transaction.commit().is_err() {
-                    self.inner.rate.record_failure(client_key, now);
                     return Err(pairing_invalid());
                 }
             }
             Err(_) => {
-                self.inner.rate.record_failure(client_key, now);
                 return Err(pairing_invalid());
             }
         }
 
+        self.inner.rate.refund(client_key, now);
         tracing::info!(device_id = %device_id, "device paired");
         Ok(PairResponse {
             token,

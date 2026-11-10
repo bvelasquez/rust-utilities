@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, MatchedPath},
     http::StatusCode,
     middleware,
     routing::{delete, get, post},
@@ -79,11 +79,11 @@ pub fn router(state: ApiState) -> Router {
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|req: &axum::http::Request<_>| {
-                    let path = if req.uri().path() == "/v1/pair" {
-                        "/v1/pair"
-                    } else {
-                        req.uri().path()
-                    };
+                    let path = req
+                        .extensions()
+                        .get::<MatchedPath>()
+                        .map(MatchedPath::as_str)
+                        .unwrap_or_else(|| req.uri().path());
                     tracing::span!(Level::INFO, "http", method = %req.method(), path = %path)
                 })
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),

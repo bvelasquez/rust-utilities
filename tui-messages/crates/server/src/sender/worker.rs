@@ -9,7 +9,8 @@ use crate::store::Store;
 
 use super::{SendHandle, SendHandleInner, SendTarget, Sender};
 
-const RESTART_ERROR: &str = "interrupted by a server restart; retry";
+const RESTART_ERROR: &str =
+    "interrupted: server restarted while sending; the message may have been sent";
 const WORKER_GONE_ERROR: &str = "send worker is not running";
 
 pub(crate) fn spawn_worker(store: Arc<dyn Store>, sender: Arc<dyn Sender>) -> SendHandle {
@@ -18,7 +19,19 @@ pub(crate) fn spawn_worker(store: Arc<dyn Store>, sender: Arc<dyn Sender>) -> Se
     let sender_worker = Arc::clone(&sender);
     tokio::spawn(async move {
         while let Some(client_id) = rx.recv().await {
-            process_client_id(store_worker.clone(), sender_worker.clone(), client_id).await;
+            let store_item = store_worker.clone();
+            let sender_item = sender_worker.clone();
+            let id = client_id.clone();
+            match tokio::spawn(async move {
+                process_client_id(store_item, sender_item, id).await;
+            })
+            .await
+            {
+                Ok(()) => {}
+                Err(_join_err) => {
+                    fail_item(&store_worker, &client_id, "internal: send panicked").await;
+                }
+            }
         }
     });
     SendHandle {

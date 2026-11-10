@@ -7,10 +7,12 @@
 //!   previous cursor, then flipped back to ascending). The next call asks for
 //!   rows strictly older than that message. A cursor that is not
 //!   `"{sent_ms}:{guid}"` (split on the first `:`) is an error.
-//! * **Chat page ties.** `before_ms` is a strict `<` on `last_activity_ms`
-//!   alone. A page that ends in the middle of a timestamp tie does not return
-//!   the rest of that tie on the next page. `limit == 0` yields an empty page
-//!   and `next_before == None`.
+//! * **Chat page ties.** Ordering is `last_activity_ms` DESC, `guid` ASC.
+//!   `before == Some((ms, guid))` with a non-empty guid keeps rows where
+//!   `last_activity_ms < ms` OR (`last_activity_ms == ms` AND `guid > cursor`).
+//!   An empty guid is the legacy strict `<` cut on `last_activity_ms` alone
+//!   (a page that ends in a tie does not return the rest of that tie).
+//!   `limit == 0` yields an empty page and `next == None`.
 //! * **`MessageDelete`.** The row is removed when `guid` exists. `chat_guid`
 //!   is logged as given and is not checked against the stored message.
 //! * **`EventData::Unknown`.** Logged with the next `seq` and applied to no
@@ -46,13 +48,12 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
-use anyhow::anyhow;
 use chrono::Utc;
 use tm_proto::{Chat, ChatKind, Event, EventData, Message, OutboxItem, OutboxState};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::store::{OutboxCreate, Store, StoreResult};
+use crate::store::{InvalidArgument, OutboxCreate, Store, StoreResult, SyncBounds};
 
 const DEFAULT_MAX_EVENTS: usize = 100_000;
 const SEVEN_DAYS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -203,6 +204,15 @@ impl Store for MemStore {
         Ok(self.lock().oldest_seq())
     }
 
+    fn sync_bounds(&self) -> StoreResult<SyncBounds> {
+        let guard = self.lock();
+        Ok(SyncBounds {
+            epoch: guard.epoch.clone(),
+            head: guard.head,
+            oldest: guard.oldest_seq(),
+        })
+    }
+
     fn subscribe(&self) -> watch::Receiver<i64> {
         self.notify.subscribe()
     }
@@ -220,16 +230,20 @@ impl Store for MemStore {
 
     fn list_chats(
         &self,
-        before_ms: Option<i64>,
+        before: Option<(i64, String)>,
         limit: usize,
-    ) -> StoreResult<(Vec<Chat>, Option<i64>)> {
+    ) -> StoreResult<(Vec<Chat>, Option<(i64, String)>)> {
         let guard = self.lock();
         let mut chats: Vec<Chat> = guard
             .chats
             .values()
-            .filter(|chat| match before_ms {
-                Some(before) => chat.last_activity_ms < before,
+            .filter(|chat| match &before {
                 None => true,
+                Some((ms, guid)) if guid.is_empty() => chat.last_activity_ms < *ms,
+                Some((ms, guid)) => {
+                    chat.last_activity_ms < *ms
+                        || (chat.last_activity_ms == *ms && chat.guid.as_str() > guid.as_str())
+                }
             })
             .cloned()
             .collect();
@@ -241,12 +255,14 @@ impl Store for MemStore {
         });
         let more = chats.len() > limit;
         chats.truncate(limit);
-        let next_before = if more {
-            chats.last().map(|chat| chat.last_activity_ms)
+        let next = if more {
+            chats
+                .last()
+                .map(|chat| (chat.last_activity_ms, chat.guid.clone()))
         } else {
             None
         };
-        Ok((chats, next_before))
+        Ok((chats, next))
     }
 
     fn get_chat(&self, guid: &str) -> StoreResult<Option<Chat>> {
@@ -348,6 +364,14 @@ impl Store for MemStore {
         Ok(())
     }
 
+    fn bump_epoch(&self) -> StoreResult<()> {
+        let notify = &self.notify;
+        let mut guard = self.lock();
+        guard.epoch = new_epoch();
+        notify.send_modify(|_| {});
+        Ok(())
+    }
+
     fn outbox_get(&self, client_id: &str) -> StoreResult<Option<OutboxItem>> {
         Ok(self.lock().outbox.get(client_id).cloned())
     }
@@ -390,7 +414,8 @@ impl Store for MemStore {
         let Some(mut item) = guard.outbox.get(client_id).cloned() else {
             return Ok(None);
         };
-        if outbox_rank(state) <= outbox_rank(item.state) {
+        let revive = state == OutboxState::Confirmed && crate::store::is_retryable_failure(&item);
+        if !revive && outbox_rank(state) <= outbox_rank(item.state) {
             return Ok(Some(item));
         }
         item.state = state;
@@ -399,6 +424,8 @@ impl Store for MemStore {
         }
         if let Some(error) = error {
             item.error = Some(error.to_string());
+        } else if revive {
+            item.error = None;
         }
         let ts_ms = now_ms();
         item.updated_ms = ts_ms;
@@ -476,12 +503,16 @@ fn is_strictly_older(message: &Message, sent_ms: i64, guid: &str) -> bool {
 }
 
 fn parse_message_cursor(token: &str) -> StoreResult<(i64, String)> {
-    let (raw_ms, guid) = token.split_once(':').ok_or_else(|| {
-        anyhow!("invalid message cursor {token:?}: expected \"{{sent_ms}}:{{guid}}\"")
-    })?;
-    let sent_ms = raw_ms
-        .parse::<i64>()
-        .map_err(|err| anyhow!("invalid message cursor {token:?}: {err}"))?;
+    let invalid = || {
+        anyhow::Error::new(InvalidArgument::new(
+            "invalid before token: expected \"{sent_ms}:{guid}\"",
+        ))
+    };
+    let (raw_ms, guid) = token.split_once(':').ok_or_else(invalid)?;
+    if guid.is_empty() {
+        return Err(invalid());
+    }
+    let sent_ms = raw_ms.parse::<i64>().map_err(|_| invalid())?;
     Ok((sent_ms, guid.to_string()))
 }
 

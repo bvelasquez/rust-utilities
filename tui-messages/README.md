@@ -1,0 +1,173 @@
+# tui-messages
+
+Read and send your Mac’s iMessage/SMS history from any machine over HTTP.
+`tmd` runs on the Mac (reads `chat.db`, sends via Messages); `tm` is the TUI and agent CLI.
+
+**Mac:** `make install` then `tmd setup`. **Client:** `tm connect '<link>'` then `tm`.
+
+## Quick start
+
+### Mac (server)
+
+```bash
+make install          # release build → ~/.local/bin/tmd and ~/.local/bin/tm
+tmd setup             # copy binary, LaunchAgent, permissions, pairing link
+```
+
+`make install` runs `cargo build --release` and installs `tmd` and `tm` to `~/.local/bin`.
+
+`tmd setup` (default, with LaunchAgent):
+
+1. Copies the running `tmd` binary to `~/.local/bin/tmd` (ad-hoc codesign on macOS).
+2. Plans bind addresses: always `127.0.0.1`; plus Tailscale IPv4 when Tailscale is up; optionally `0.0.0.0` with `--lan` (prompts unless `--yes` or no Tailscale).
+3. With `--tailscale-serve`, runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>` (pairing links use `tms://` on port 443).
+4. Writes `~/Library/LaunchAgents/com.tui-messages.tmd.plist` and `launchctl bootstrap` (unless `--no-agent`).
+5. Waits up to 20s for `GET /v1/info` on localhost.
+6. Polls `~/Library/Application Support/tmd/health.json` for ingest (Full Disk Access) and automation (Messages) for up to 180s; opens System Settings panes and Finder-reveals `~/.local/bin/tmd` when needed.
+7. Prints a `tm connect '…'` link and QR (single-use pairing code, 10 minutes).
+
+**You must allow (per binary path):**
+
+| Permission | Where | Why |
+|---|---|---|
+| Full Disk Access | System Settings → Privacy → **Full Disk Access** → `~/.local/bin/tmd` | Read `~/Library/Messages/chat.db` |
+| Automation | Privacy → **Automation** → `tmd` → **Messages** | Send via AppleScript |
+| Contacts (optional) | Privacy → **Contacts** | Resolve phone numbers to names |
+
+Re-run `tmd setup` after upgrading `tmd` if macOS asks for permissions again.
+
+### Client
+
+```bash
+tm connect 'tm://host:7878?code=XXXX-XXXX'   # paste link from setup
+tm                                           # full-screen TUI
+```
+
+`tm connect` accepts a `tm://` or `tms://` link (code in query), or host[:port] with `--code`. Saves `~/.config/tm/config.toml` (mode `0600`, dir `0700`).
+
+### Network
+
+Tailscale is the recommended path: setup binds loopback plus your Tailscale IP and prints a tailnet hostname when available. Plain HTTP on port **7878** (encrypted by WireGuard on Tailscale).
+
+| Option | Effect |
+|---|---|
+| `--tailscale-serve` | HTTPS on tailnet via `tailscale serve` (`tms://` links, port 443) |
+| `--lan` | Also bind `0.0.0.0` (unencrypted; use only on a trusted LAN) |
+| `--no-agent` | Skip LaunchAgent; print `tmd serve …` for manual run |
+| `tmd serve` | Foreground server: `--bind` (repeatable), `--port` (default 7878), `--data-dir` (`TMD_DATA_DIR`) |
+
+## TUI key bindings
+
+Focus cycle (Tab): Chat list → Thread → Composer → Chat list. `Ctrl-D` quits.
+
+| Keys | Chat list | Thread | Composer |
+|---|---|---|---|
+| `j` / `↓`, `k` / `↑` | move selection | scroll newer / older | — |
+| `g` / `G` | top / bottom | — | — |
+| `Enter`, `l`, `→` | open chat → composer | — | send (if non-empty) |
+| `/` | filter chats | — | — |
+| `n` | new message overlay | — | — |
+| `Ctrl-k` | quick switcher | — | — |
+| `?` | help overlay | — | — |
+| `q` | quit | — | — |
+| `Tab` | → thread (if chat open) | → composer or list | → list |
+| `Esc` | exit filter | cycle focus | → thread |
+| `PgUp`/`PgDn`, `Home`/`End` | — | scroll | — |
+| `r` | — | retry last failed send | — |
+| `Enter` + Shift/Alt/Ctrl | — | — | newline |
+| `Ctrl-C` | quit (confirm if typing in composer) | quit | quit |
+
+Overlays: `↑`/`↓`, `Ctrl-p`/`Ctrl-n`, type to filter, `Enter` to confirm, `Esc` to close.
+
+## Agent CLI (`tm`)
+
+| Command | Flags | JSON stdout |
+|---|---|---|
+| `connect` | `[target]`, `--code`, `--name`, `--json` | `connected`, `server` |
+| `doctor` | `--json` | check array |
+| `chats` | `--limit` (default 50), `--json` | `{ "chats": [Chat] }` |
+| `history` | `<chat>`, `--limit` (50), `--json` | `{ "chat", "messages" }` |
+| `send` | `--chat` \| `--to`, `[text]`, `--no-wait`, `--json` | `OutboxItem` |
+| `capabilities` | `--json` | CLI + exit codes + env |
+| `config` | `--json` | path, redacted secrets |
+| *(no subcommand)* | `--json` | TUI |
+
+**Exit codes:** `0` ok · `1` error · `2` not configured / unauthorized · `3` ambiguous chat · `4` not found · `5` send failed · `6` timeout. With `--json`, errors go to stderr as `{"error":{"code","message"}}`.
+
+Config: `~/.config/tm/config.toml`. Overrides: `TM_SERVER`, `TM_TOKEN`, `TM_CONFIG_DIR`, `TM_DATA_DIR`; optional `token_cmd` in file.
+
+## Mac admin CLI (`tmd`)
+
+| Command | Purpose |
+|---|---|
+| `setup` | Install binary, agent, network, permissions, pairing link (`--tailscale-serve`, `--lan`, `--yes`, `--no-agent`) |
+| `pair` | New pairing code/link (`--name`, `--json`) |
+| `devices` | List paired devices; `devices revoke <id>` (prefix match) |
+| `status` | LaunchAgent, HTTP, `health.json`, device count (`--json`) |
+| `logs` | Tail `~/Library/Application Support/tmd/tmd.log` (`-n` 100, `-f`) |
+| `doctor` | Health checks; exits 1 on any FAIL |
+| `uninstall` | Remove LaunchAgent; `--purge` deletes data dir (confirm; `TMD_ASSUME_YES=1` with `--json`) |
+| `serve` | Run API in foreground |
+
+Global `tmd --json` where supported.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `tm` can’t connect | Tailscale up on both sides? `tmd status` / `tmd doctor`. Try link host from setup. LAN: `tmd setup --lan --yes`. |
+| 401 after reinstall | Old token revoked; `tmd pair` on Mac, `tm connect` again. Or `tmd devices revoke <id>`. |
+| Messages permission never appeared | Run `tmd setup` in Terminal (not only upgrade copy); check Automation for `~/.local/bin/tmd` → Messages. |
+| No contact names | Grant Contacts or Full Disk Access for AddressBook; optional. |
+| Messages not sending | `tmd doctor`: Automation must pass; Messages.app running. |
+| Binary updated, macOS prompts again | Re-run `tmd setup` (stable path `~/.local/bin/tmd`). |
+
+## Security
+
+- Per-device bearer tokens; revoke with `tmd devices revoke`.
+- Pairing codes: single-use, **10 minutes** (`PAIRING_CODE_TTL_SECS=600`); links carry code only, never a token.
+- Transport: Tailscale/WireGuard or `tailscale serve` TLS; avoid `--lan` on untrusted networks.
+- Default binds: `127.0.0.1` + Tailscale IP; not exposed to the whole internet unless you choose LAN.
+- Server data: `~/Library/Application Support/tmd` (`tmd.db`, `auth.db`, `health.json`, `tmd.log`). Client: `~/.config/tm/config.toml`. Message bodies stay on your Mac; API clients receive synced JSON only.
+
+## v1 limitations
+
+- Text-focused: `kind: attachment` → `[Attachment]`; `kind: app` → `[App message]`; metadata only, no download.
+- No tapback UI, read receipts sync, typing, or mark-as-read over the API.
+- Tested on **macOS 26**; chat GUIDs are `any;…` form.
+- Mac must stay awake and logged in; daemon reads live `chat.db` (WAL).
+
+## Developers
+
+Workspace (`Cargo.toml`): `crates/proto` (**tm-proto**), `crates/server` (**tm-server**, bin `tmd`), `crates/client` (**tm-client**), `crates/tui` (**tm-tui**, bin `tm`).
+
+```bash
+make check    # fmt + clippy + test
+make e2e      # tm-server e2e_sync + e2e_binaries
+make dist     # release tarball under dist/
+```
+
+**Server test env:** `TMD_DATA_DIR`, `TMD_CHAT_DB`, `TMD_SENDER=dry-run`, `TMD_SERVER_NAME`.
+
+**Protocol:** [docs/PROTOCOL.md](docs/PROTOCOL.md) · [docs/openapi.json](docs/openapi.json)
+
+**Minimal third-party client (curl):**
+
+```bash
+# 1) Pair (code from tmd setup / tmd pair)
+curl -sS -X POST "http://mac:7878/v1/pair" \
+  -H 'Content-Type: application/json' \
+  -d '{"code":"ABCD-EFGH","device_name":"script"}'
+# → save token
+
+# 2) Long-poll sync
+curl -sS "http://mac:7878/v1/sync?cursor=0&wait=25" \
+  -H "Authorization: Bearer tm_…"
+
+# 3) Send
+curl -sS -X POST "http://mac:7878/v1/messages" \
+  -H "Authorization: Bearer tm_…" -H 'Content-Type: application/json' \
+  -d '{"client_id":"'$(uuidgen)'","chat_guid":"any;-;+15551234567","text":"hi"}'
+```
+
+More: [docs/SETUP.md](docs/SETUP.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).

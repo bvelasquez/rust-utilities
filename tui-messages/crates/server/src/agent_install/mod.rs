@@ -162,30 +162,50 @@ pub async fn run_uninstall(args: &UninstallArgs, json: bool) -> anyhow::Result<(
     let runner = RealCommandRunner;
     let data_dir = default_data_dir();
     let plist = launch_agent_plist_path();
+    run_uninstall_with(&runner, args, json, &data_dir, &plist, None).await
+}
+
+/// `confirm`: `Some(true/false)` skips the prompt (tests). `None` asks.
+pub(crate) async fn run_uninstall_with<R: CommandRunner>(
+    runner: &R,
+    args: &UninstallArgs,
+    json: bool,
+    data_dir: &Path,
+    plist: &Path,
+    confirm: Option<bool>,
+) -> anyhow::Result<()> {
     let mut removed = Vec::new();
 
-    let _boot = bootout_agent(&runner);
+    if args.purge {
+        if let Some(reason) = purge_block_reason(data_dir) {
+            anyhow::bail!("{reason}");
+        }
+        let ok = match confirm {
+            Some(value) => value,
+            None => confirm_purge(json, data_dir)?,
+        };
+        if !ok {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "purged": false, "reason": "not confirmed" })
+                );
+            } else {
+                println!("Purge not confirmed; nothing was changed.");
+            }
+            return Ok(());
+        }
+    }
+
+    let _boot = bootout_plist(runner, plist);
     if plist.exists() {
-        fs::remove_file(&plist).ok();
+        fs::remove_file(plist).ok();
         removed.push(format!("LaunchAgent {}", plist.display()));
     }
 
     if args.purge {
-        let ok = confirm_purge(json)?;
-        if ok {
-            if data_dir.exists() {
-                fs::remove_dir_all(&data_dir).ok();
-                removed.push(format!("data dir {}", data_dir.display()));
-            }
-        } else if json {
-            println!(
-                "{}",
-                serde_json::json!({ "purged": false, "reason": "not confirmed" })
-            );
-            return Ok(());
-        } else {
-            anyhow::bail!("refusing to purge without confirmation");
-        }
+        let deleted = purge_known_files(data_dir);
+        removed.extend(deleted);
     }
 
     if json {
@@ -215,7 +235,100 @@ pub async fn run_uninstall(args: &UninstallArgs, json: bool) -> anyhow::Result<(
     Ok(())
 }
 
-fn confirm_purge(json: bool) -> anyhow::Result<bool> {
+fn bootout_plist<R: CommandRunner>(runner: &R, plist: &Path) -> CommandOutput {
+    let uid = unix_uid();
+    let domain = format!("gui/{uid}");
+    runner.output(
+        "launchctl",
+        &["bootout", &domain, plist.to_str().unwrap_or("")],
+    )
+}
+
+/// Known data files removed by `--purge`. The directory is removed only when
+/// nothing else remains.
+const PURGE_FILES: &[&str] = &[
+    "auth.db",
+    "auth.db-wal",
+    "auth.db-shm",
+    "tmd.db",
+    "tmd.db-wal",
+    "tmd.db-shm",
+    "health.json",
+    "health.json.tmp",
+    "tmd.log",
+];
+
+fn purge_prompt(data_dir: &Path) -> String {
+    format!("Delete all local data under {}? [y/N] ", data_dir.display())
+}
+
+/// Refuse `$HOME`, `/`, and any ancestor of the home directory. Also refuse a
+/// directory that does not look like a tmd data dir.
+pub(crate) fn purge_block_reason(data_dir: &Path) -> Option<String> {
+    let dir = normalize_path(data_dir);
+    if dir == Path::new("/") {
+        return Some("refusing to purge /".into());
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home = normalize_path(&home);
+        if dir == home || home.starts_with(&dir) {
+            return Some(format!(
+                "refusing to purge {}: path is the home directory or an ancestor of it",
+                dir.display()
+            ));
+        }
+    }
+    let marked = ["auth.db", "tmd.db", "health.json"]
+        .iter()
+        .any(|name| data_dir.join(name).is_file());
+    if !marked {
+        return Some(format!(
+            "refusing to purge {}: no auth.db, tmd.db, or health.json",
+            data_dir.display()
+        ));
+    }
+    None
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn purge_known_files(data_dir: &Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    for name in PURGE_FILES {
+        let path = data_dir.join(name);
+        if path.is_file() && fs::remove_file(&path).is_ok() {
+            removed.push(path.display().to_string());
+        }
+    }
+    let logs = data_dir.join("logs");
+    if logs.is_dir() {
+        if let Ok(entries) = fs::read_dir(&logs) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        if fs::remove_dir(&logs).is_ok() {
+            removed.push(logs.display().to_string());
+        }
+    }
+    if dir_is_empty(data_dir) && fs::remove_dir(data_dir).is_ok() {
+        removed.push(format!("data dir {}", data_dir.display()));
+    }
+    removed
+}
+
+fn dir_is_empty(path: &Path) -> bool {
+    fs::read_dir(path)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false)
+}
+
+fn confirm_purge(json: bool, data_dir: &Path) -> anyhow::Result<bool> {
     if json {
         if std::env::var("TMD_ASSUME_YES").as_deref() == Ok("1") {
             return Ok(true);
@@ -223,7 +336,7 @@ fn confirm_purge(json: bool) -> anyhow::Result<bool> {
         anyhow::bail!("purge requires TMD_ASSUME_YES=1 when using --json");
     }
     if atty::is(atty::Stream::Stdin) {
-        print!("Delete all local data under the data dir? [y/N] ");
+        print!("{}", purge_prompt(data_dir));
         io::stdout().flush().ok();
         let mut line = String::new();
         io::stdin().read_line(&mut line).ok();
@@ -266,13 +379,109 @@ mod tests {
 
     #[test]
     fn uninstall_purge_refuses_without_tty() {
-        let err = confirm_purge(false);
+        let err = confirm_purge(false, Path::new("/tmp/tmd-data"));
         assert!(err.is_err());
     }
 
     #[test]
     fn uninstall_json_purge_needs_env() {
-        let err = confirm_purge(true);
+        let err = confirm_purge(true, Path::new("/tmp/tmd-data"));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn purge_prompt_names_the_directory() {
+        let prompt = purge_prompt(Path::new("/tmp/tmd-data-exact"));
+        assert!(prompt.contains("/tmp/tmd-data-exact"));
+    }
+
+    #[test]
+    fn purge_refuses_home_root_and_ancestors() {
+        assert!(purge_block_reason(Path::new("/")).is_some());
+        if let Some(home) = dirs::home_dir() {
+            assert!(purge_block_reason(&home).is_some());
+            if let Some(parent) = home.parent() {
+                assert!(purge_block_reason(parent).is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_purge_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("auth.db"), b"db").unwrap();
+        fs::write(dir.path().join("notes.txt"), b"keep").unwrap();
+        let plist = dir.path().join("agent.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let fake = FakeCommandRunner::new();
+        let args = UninstallArgs { purge: true };
+        run_uninstall_with(&fake, &args, false, dir.path(), &plist, Some(false))
+            .await
+            .unwrap();
+        assert!(fake.recorded().is_empty());
+        assert!(dir.path().join("auth.db").is_file());
+        assert!(plist.is_file());
+    }
+
+    #[tokio::test]
+    async fn confirmed_purge_deletes_known_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("auth.db"), b"db").unwrap();
+        fs::write(dir.path().join("tmd.db-wal"), b"wal").unwrap();
+        fs::write(dir.path().join("health.json"), b"{}").unwrap();
+        fs::write(dir.path().join("tmd.log"), b"log").unwrap();
+        fs::write(dir.path().join("notes.txt"), b"keep").unwrap();
+        let plist = dir.path().join("agent.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let fake = FakeCommandRunner::new();
+        let args = UninstallArgs { purge: true };
+        run_uninstall_with(&fake, &args, true, dir.path(), &plist, Some(true))
+            .await
+            .unwrap();
+        assert!(fake
+            .recorded()
+            .iter()
+            .any(|call| call.program == "launchctl"));
+        assert!(!dir.path().join("auth.db").exists());
+        assert!(!dir.path().join("tmd.db-wal").exists());
+        assert!(!dir.path().join("health.json").exists());
+        assert!(!dir.path().join("tmd.log").exists());
+        assert!(dir.path().join("notes.txt").is_file());
+        assert!(dir.path().exists(), "directory still holds notes.txt");
+        assert!(!plist.exists());
+    }
+
+    #[tokio::test]
+    async fn purge_removes_directory_when_only_known_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("tmd.db"), b"db").unwrap();
+        let plist = dir.path().join("agent.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let fake = FakeCommandRunner::new();
+        let args = UninstallArgs { purge: true };
+        run_uninstall_with(&fake, &args, false, &data, &plist, Some(true))
+            .await
+            .unwrap();
+        assert!(!data.exists());
+    }
+
+    #[tokio::test]
+    async fn unsafe_purge_does_not_bootout() {
+        let fake = FakeCommandRunner::new();
+        let args = UninstallArgs { purge: true };
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let err = run_uninstall_with(
+            &fake,
+            &args,
+            false,
+            &home,
+            Path::new("/tmp/not-a-real-plist"),
+            Some(true),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(fake.recorded().is_empty());
     }
 }

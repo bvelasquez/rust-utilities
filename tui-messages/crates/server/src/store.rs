@@ -22,6 +22,8 @@
 //! * **Chat `last_message`/`last_activity_ms`** are whatever the writer put in
 //!   the `Chat` it upserted; the store does not recompute them.
 //! * **Ordering.** `list_chats`: `last_activity_ms` DESC, then `guid` ASC.
+//!   A cursor is `(last_activity_ms, guid)` of the last row returned. An empty
+//!   guid means the legacy `before` cut (`last_activity_ms` strictly less).
 //!   `list_messages`: see below.
 //! * **Retention.** `oldest_seq()` is the smallest `seq` still available (head+1
 //!   when the log is empty). A cursor `c` can continue iff `c >= oldest_seq()-1`.
@@ -43,6 +45,42 @@ use tokio::sync::watch;
 
 pub type StoreResult<T> = anyhow::Result<T>;
 
+/// Caller passed a cursor or token the store cannot parse. HTTP handlers map
+/// this to `400 bad_request` and do not forward the underlying message.
+#[derive(Debug, Clone)]
+pub struct InvalidArgument {
+    pub message: String,
+}
+
+impl std::fmt::Display for InvalidArgument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InvalidArgument {}
+
+impl InvalidArgument {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// Epoch, head, and oldest sequence read under one lock (or one transaction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncBounds {
+    pub epoch: String,
+    pub head: i64,
+    pub oldest: i64,
+}
+
+/// Meta key ingest writes after each successful sync tick, including the
+/// initial `chat.db` scan (`ingest::WATERMARK_KEY`). Absent until that scan
+/// has committed.
+pub const INGEST_WATERMARK_META: &str = "ingest.watermark";
+
 /// Result of [`Store::outbox_create`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboxCreate {
@@ -60,6 +98,17 @@ pub trait Store: Send + Sync + 'static {
     fn head_seq(&self) -> StoreResult<i64>;
     /// Smallest retained `seq` (head+1 when the log is empty).
     fn oldest_seq(&self) -> StoreResult<i64>;
+    /// [`epoch`](Store::epoch), [`head_seq`](Store::head_seq), and
+    /// [`oldest_seq`](Store::oldest_seq) from one critical section so a
+    /// rebuild cannot publish a new epoch against the previous log (or the
+    /// reverse).
+    fn sync_bounds(&self) -> StoreResult<SyncBounds> {
+        Ok(SyncBounds {
+            epoch: self.epoch(),
+            head: self.head_seq()?,
+            oldest: self.oldest_seq()?,
+        })
+    }
     /// Receiver that yields the new head after each successful `append`
     /// (and after `rebuild`). Used for long-poll wakeups.
     fn subscribe(&self) -> watch::Receiver<i64>;
@@ -67,15 +116,22 @@ pub trait Store: Send + Sync + 'static {
     // ---- reads (API) --------------------------------------------------
     /// Events with `seq > cursor`, ascending, at most `limit`.
     fn events_after(&self, cursor: i64, limit: usize) -> StoreResult<Vec<Event>>;
-    /// Chats ordered by `last_activity_ms` DESC then `guid` ASC. If
-    /// `before_ms` is set, only chats with `last_activity_ms < before_ms`.
-    /// Returns `(chats, next_before)`; `next_before` is
-    /// `Some(last returned chat's last_activity_ms)` iff more chats remain.
+    /// Chats ordered by `last_activity_ms` DESC then `guid` ASC.
+    ///
+    /// `before` is the cursor of the last row the client already has:
+    /// `(last_activity_ms, guid)`. A non-empty guid selects
+    /// `(last_activity_ms < ms) OR (last_activity_ms = ms AND guid > cursor_guid)`.
+    /// An empty guid keeps the legacy cut: `last_activity_ms < ms` only
+    /// (`before` without `before_guid`). `None` is the first page.
+    ///
+    /// `next` is `Some((last_activity_ms, guid))` of the last returned chat
+    /// iff more chats remain.
+    #[allow(clippy::type_complexity)]
     fn list_chats(
         &self,
-        before_ms: Option<i64>,
+        before: Option<(i64, String)>,
         limit: usize,
-    ) -> StoreResult<(Vec<Chat>, Option<i64>)>;
+    ) -> StoreResult<(Vec<Chat>, Option<(i64, String)>)>;
     fn get_chat(&self, guid: &str) -> StoreResult<Option<Chat>>;
     fn get_message(&self, guid: &str) -> StoreResult<Option<Message>>;
     /// The newest `limit` messages of `chat_guid` strictly older than the
@@ -108,6 +164,11 @@ pub trait Store: Send + Sync + 'static {
         self.append(changes).map(|_| ())
     }
 
+    /// Start a new epoch WITHOUT dropping data or events. Used after a rebuild +
+    /// `bulk_load` so a client that snapshotted the half-empty store in between
+    /// sees an epoch mismatch and resnapshots the complete store.
+    fn bump_epoch(&self) -> StoreResult<()>;
+
     // ---- outbox -------------------------------------------------------
     fn outbox_get(&self, client_id: &str) -> StoreResult<Option<OutboxItem>>;
     fn outbox_create(&self, item: OutboxItem) -> StoreResult<OutboxCreate>;
@@ -126,4 +187,15 @@ pub trait Store: Send + Sync + 'static {
     // ---- small key/value metadata (ingest watermark, etc.) ---------------------
     fn meta_get(&self, key: &str) -> StoreResult<Option<String>>;
     fn meta_set(&self, key: &str, value: &str) -> StoreResult<()>;
+}
+
+/// A `failed` item whose error says the send may still have gone through
+/// (`timeout:` / `interrupted:`). Reconcile may promote it to `confirmed` when
+/// the real message shows up in chat.db; this is the only terminal exception.
+pub fn is_retryable_failure(item: &tm_proto::OutboxItem) -> bool {
+    item.state == tm_proto::OutboxState::Failed
+        && item.error.as_deref().is_some_and(|e| {
+            e.starts_with(crate::sender::SEND_ERR_TIMEOUT_PREFIX)
+                || e.starts_with(crate::sender::SEND_ERR_INTERRUPTED_PREFIX)
+        })
 }

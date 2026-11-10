@@ -51,3 +51,4 @@ tower = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
 reqwest = { workspace = true }
+tm-client = { workspace = true }

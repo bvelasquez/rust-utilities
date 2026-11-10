@@ -17,9 +17,11 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
 /// `GET /v1/info`.
 ///
-/// Without a token the server returns only the first five fields (so clients
-/// can discover and verify a server before pairing). With a valid token it also
-/// fills `capabilities`, `epoch` and `head`.
+/// Without a token the server returns `name`, `server_id`, `version`,
+/// `protocol`, `pairing_open`, and `ready` (so clients can discover and verify
+/// a server before pairing). With a valid token it also fills `capabilities`,
+/// `epoch` and `head`. `ready` is false while the initial chat.db scan is still
+/// filling the cache; chats, messages, and sync then answer `503 unavailable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Info {
     /// Friendly server name (default: the Mac's hostname).
@@ -32,6 +34,10 @@ pub struct Info {
     pub protocol: u32,
     /// A pairing code is currently active.
     pub pairing_open: bool,
+    /// False until the initial cache scan has finished. Always serialized.
+    /// Clients retry chats, messages, and sync while this is false.
+    #[serde(default)]
+    pub ready: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     /// Current cache epoch; changes when the server rebuilds its cache.
@@ -53,6 +59,12 @@ pub struct ChatsPage {
     /// Pass as `before` to get the next (older) page; absent when exhausted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before: Option<i64>,
+    /// Tie-break companion of `next_before`: pass as `before_guid` together with
+    /// `before`. Chats sharing the same `last_activity_ms` are ordered by `guid`
+    /// ascending, so the next page is `(last_activity_ms, guid) < (before,
+    /// before_guid)` in that ordering. Absent when exhausted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before_guid: Option<String>,
 }
 
 /// `GET /v1/chats/{guid}/messages?limit=&before=`.
@@ -135,6 +147,13 @@ impl SendRequest {
     /// Shared validation used by the server (and by clients before sending).
     pub fn validate(&self) -> Result<(), ApiError> {
         let bad = |m: &str| Err(ApiError::new(ErrorCode::BadRequest, m));
+        if self.client_id.contains('\0')
+            || self.text.contains('\0')
+            || self.chat_guid.as_ref().is_some_and(|s| s.contains('\0'))
+            || self.to.as_ref().is_some_and(|s| s.contains('\0'))
+        {
+            return bad("NUL bytes are not allowed");
+        }
         if self.client_id.trim().is_empty() || self.client_id.len() > 128 {
             return bad("client_id must be 1..=128 characters");
         }
@@ -186,6 +205,11 @@ mod tests {
         let mut r = req();
         r.client_id = String::new();
         assert!(r.validate().is_err());
+        let mut r = req();
+        r.text = "hi\0there".into();
+        let err = r.validate().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BadRequest);
+        assert!(err.error.message.contains("NUL"));
     }
 
     #[test]
@@ -216,11 +240,18 @@ mod tests {
             version: "0.1.0".into(),
             protocol: 1,
             pairing_open: true,
+            ready: false,
             capabilities: vec![],
             epoch: None,
             head: None,
         };
         let v = serde_json::to_value(&i).unwrap();
         assert!(v.get("epoch").is_none() && v.get("capabilities").is_none());
+        assert_eq!(v["ready"], false);
+        let parsed: Info = serde_json::from_str(
+            r#"{"name":"mac","server_id":"s","version":"0.1.0","protocol":1,"pairing_open":true}"#,
+        )
+        .unwrap();
+        assert!(!parsed.ready);
     }
 }

@@ -104,6 +104,13 @@ fn map_connection(st: &SyncStatus) -> ConnectionStatus {
         SyncStatus::Offline { error } => ConnectionStatus::Offline {
             error: error.clone(),
         },
+        // Local apply failed; the engine retries after backoff, so show it as a
+        // reconnect with the (body-free) error text.
+        SyncStatus::Degraded { error } => ConnectionStatus::Reconnecting {
+            attempt: 1,
+            retry_in_secs: 0,
+            error: Some(error.clone()),
+        },
     }
 }
 

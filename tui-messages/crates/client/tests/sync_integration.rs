@@ -150,6 +150,7 @@ async fn check_protocol_helper() {
         capabilities: vec![],
         epoch: None,
         head: None,
+        ready: true,
     };
     let err = Client::check_protocol(&info).unwrap_err();
     assert!(matches!(err, ClientError::ProtocolMismatch { .. }));

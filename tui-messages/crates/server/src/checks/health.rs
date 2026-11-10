@@ -1,5 +1,7 @@
 //! Daemon health snapshot written to `health.json`.
 
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -7,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::{sleep, Instant};
 
+use crate::agent_install::CommandRunner;
 use crate::contacts::ContactsMap;
 use crate::events::now_ms;
 use crate::ingest::{IngestHealth, SharedHealth};
@@ -41,6 +44,12 @@ pub struct HealthFile {
     pub started_ms: i64,
     pub updated_ms: i64,
     pub listening: Vec<String>,
+    /// Fronted by TLS, e.g. `tailscale serve` on port 443.
+    #[serde(default)]
+    pub tls: bool,
+    /// Preferred pairing hostname when the daemon knows one (Tailscale DNS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_host: Option<String>,
     pub ingest: IngestHealthDto,
     pub automation: ProbeResult,
     pub contacts: ProbeResult,
@@ -54,6 +63,8 @@ impl Default for HealthFile {
             started_ms: now_ms(),
             updated_ms: now_ms(),
             listening: Vec::new(),
+            tls: false,
+            link_host: None,
             ingest: IngestHealthDto::default(),
             automation: ProbeResult::default(),
             contacts: ProbeResult::default(),
@@ -83,13 +94,117 @@ pub fn write_atomic(data_dir: &Path, health: &HealthFile) -> std::io::Result<()>
     let tmp = data_dir.join(format!("{HEALTH_FILE}.tmp"));
     let json = serde_json::to_string_pretty(health)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, json)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::rename(tmp, path)
+}
+
+/// Live pairing target from `health.json`.
+///
+/// Prefers `link_host` when set, otherwise the best listen address (tailnet,
+/// then LAN, then loopback). `tls` means `tms://` on port 443 (`tailscale serve`).
+/// Returns `None` when the file has no listen addresses and no link host, so
+/// callers can fall back to the LaunchAgent plist.
+pub fn pairing_endpoint(health: &HealthFile) -> Option<PairingEndpoint> {
+    if health.listening.is_empty() && health.link_host.as_deref().unwrap_or("").is_empty() {
+        return None;
+    }
+    let listen = best_listen(&health.listening);
+    let host = health
+        .link_host
+        .as_deref()
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .or_else(|| listen.map(display_ip))?;
+    let port = if health.tls {
+        443
+    } else {
+        listen
+            .map(|addr| addr.port())
+            .unwrap_or(crate::config::DEFAULT_SERVER_PORT)
+    };
+    Some(PairingEndpoint {
+        host,
+        port,
+        tls: health.tls,
+    })
+}
+
+/// Host, port, and TLS for a `tm://` or `tms://` link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+fn display_ip(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    }
+}
+
+fn best_listen(listening: &[String]) -> Option<SocketAddr> {
+    let addrs: Vec<SocketAddr> = listening.iter().filter_map(|s| s.parse().ok()).collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|addr| crate::discovery::is_tailnet_ip(addr.ip()))
+        .or_else(|| {
+            addrs
+                .iter()
+                .copied()
+                .find(|addr| !addr.ip().is_loopback() && !addr.ip().is_unspecified())
+        })
+        .or_else(|| addrs.first().copied())
+}
+
+/// One-shot Tailscale hint for the health file. Failures stay quiet.
+/// Bounded so a stuck `tailscale` binary cannot stall the writer.
+fn detect_pair_hint() -> (bool, Option<String>) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let tls = tailscale_serve_enabled();
+        let host = crate::discovery::tailscale_info()
+            .and_then(|info| info.dns_name.or_else(|| info.ip4.map(|ip| ip.to_string())));
+        let _ = tx.send((tls, host));
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .unwrap_or((false, None))
+}
+
+fn tailscale_serve_enabled() -> bool {
+    let runner = crate::agent_install::RealCommandRunner;
+    for bin in [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        let out = runner.output(bin, &["serve", "status"]);
+        if !out.success {
+            continue;
+        }
+        let text = out.stdout.to_ascii_lowercase();
+        if text.contains("https://") || text.contains(":443") {
+            return true;
+        }
+    }
+    false
 }
 
 fn ingest_to_dto(h: &IngestHealth) -> IngestHealthDto {
@@ -119,6 +234,7 @@ pub fn spawn_writer(
 ) -> tokio::task::JoinHandle<()> {
     let started = now_ms();
     let pid = std::process::id();
+    let (tls, link_host) = detect_pair_hint();
     let auto_fail_interval = Duration::from_secs(10);
     let auto_ok_interval = Duration::from_secs(300);
 
@@ -150,6 +266,8 @@ pub fn spawn_writer(
                 started_ms: started,
                 updated_ms: now_ms(),
                 listening: listening.clone(),
+                tls,
+                link_host: link_host.clone(),
                 ingest: snapshot_ingest(&health),
                 automation: automation.clone(),
                 contacts: contacts.clone(),
@@ -310,6 +428,51 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn pairing_endpoint_prefers_tls_link_host() {
+        let health = HealthFile {
+            listening: vec!["127.0.0.1:7878".into(), "100.64.1.5:7878".into()],
+            tls: true,
+            link_host: Some("mac.tailnet.ts.net".into()),
+            ..HealthFile::default()
+        };
+        let ep = pairing_endpoint(&health).unwrap();
+        assert_eq!(ep.host, "mac.tailnet.ts.net");
+        assert_eq!(ep.port, 443);
+        assert!(ep.tls);
+        let display =
+            crate::pair::output::build_pairing_display(&ep.host, ep.port, ep.tls, "ABCD-EFGH", 0);
+        assert!(display.link.starts_with("tms://mac.tailnet.ts.net:443"));
+    }
+
+    #[test]
+    fn pairing_endpoint_uses_listen_address_without_tls() {
+        let health = HealthFile {
+            listening: vec!["127.0.0.1:7878".into(), "192.168.1.9:9090".into()],
+            ..HealthFile::default()
+        };
+        let ep = pairing_endpoint(&health).unwrap();
+        assert_eq!(ep.host, "192.168.1.9");
+        assert_eq!(ep.port, 9090);
+        assert!(!ep.tls);
+    }
+
+    #[test]
+    fn pairing_endpoint_prefers_tailnet_ip() {
+        let health = HealthFile {
+            listening: vec!["192.168.1.9:7878".into(), "100.80.1.2:7878".into()],
+            ..HealthFile::default()
+        };
+        let ep = pairing_endpoint(&health).unwrap();
+        assert_eq!(ep.host, "100.80.1.2");
+        assert_eq!(ep.port, 7878);
+    }
+
+    #[test]
+    fn empty_health_has_no_pairing_endpoint() {
+        assert!(pairing_endpoint(&HealthFile::default()).is_none());
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub(crate) async fn run_setup_inner<R: CommandRunner>(
     let mut steps: Vec<serde_json::Value> = Vec::new();
     let mut failed = false;
 
-    let step_bin = install_binary(runner, json)?;
+    let step_bin = install_binary(runner, json, &binary_install_target())?;
     record_step(&mut steps, "binary", step_bin.0, &step_bin.1);
     if !step_bin.0 {
         failed = true;
@@ -150,37 +150,64 @@ fn record_step(steps: &mut Vec<serde_json::Value>, name: &str, ok: bool, detail:
     steps.push(serde_json::json!({ "name": name, "ok": ok, "detail": detail }));
 }
 
-fn install_binary<R: CommandRunner>(runner: &R, json: bool) -> anyhow::Result<(bool, String)> {
-    let target = stable_binary_path();
+fn binary_install_target() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("TMD_INSTALL_BIN") {
+        if !path.is_empty() {
+            return std::path::PathBuf::from(path);
+        }
+    }
+    stable_binary_path()
+}
+
+fn install_binary<R: CommandRunner>(
+    runner: &R,
+    json: bool,
+    target: &Path,
+) -> anyhow::Result<(bool, String)> {
     let current = std::env::current_exe()?;
+    install_binary_at(runner, json, &current, target)
+}
+
+/// Install `current` over `target` by writing `tmd.new` beside it, signing that
+/// file, then renaming it into place. Copying onto a running `tmd` truncates
+/// the live inode; rename swaps the directory entry instead.
+pub(crate) fn install_binary_at<R: CommandRunner>(
+    runner: &R,
+    json: bool,
+    current: &Path,
+    target: &Path,
+) -> anyhow::Result<(bool, String)> {
     if current == target {
-        codesign_best_effort(runner, &target);
+        codesign_best_effort(runner, target);
         return Ok((true, "already at ~/.local/bin/tmd".to_string()));
     }
     if target.exists() {
-        let same = fs::read(&current).ok() == fs::read(&target).ok();
+        let same = fs::read(current).ok() == fs::read(target).ok();
         if same {
-            codesign_best_effort(runner, &target);
+            codesign_best_effort(runner, target);
             return Ok((true, "binary already installed (unchanged)".to_string()));
         }
     }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(&current, &target)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("install target has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let staged = parent.join("tmd.new");
+    fs::copy(current, &staged)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
     }
-    codesign_best_effort(runner, &target);
+    codesign_best_effort(runner, &staged);
+    fs::rename(&staged, target)?;
     if !json {
         println!("PASS  Binary — installed to {}", target.display());
         println!(
             "      Note: after upgrading tmd, macOS may ask for permissions again — re-run tmd setup"
         );
     }
-    Ok((true, format!("copied to {}", target.display())))
+    Ok((true, format!("installed {}", target.display())))
 }
 
 fn codesign_best_effort<R: CommandRunner>(runner: &R, path: &Path) {
@@ -430,10 +457,39 @@ mod tests {
     use crate::checks::health::{write_atomic, HealthFile, IngestHealthDto, ProbeResult};
     use tempfile::tempdir;
 
+    #[test]
+    fn install_binary_renames_staged_file() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src-tmd");
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(&src, b"new-binary").unwrap();
+        let target = bin.join("tmd");
+        fs::write(&target, b"old-binary").unwrap();
+        let fake = FakeCommandRunner::new();
+        install_binary_at(&fake, true, &src, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+        assert!(!bin.join("tmd.new").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let calls = fake.recorded();
+            assert!(calls.iter().any(|call| {
+                call.program == "codesign" && call.args.iter().any(|arg| arg.ends_with("tmd.new"))
+            }));
+        }
+    }
+
     #[tokio::test]
     async fn json_setup_never_prompts_lan() {
         let dir = tempdir().unwrap();
         std::env::set_var("TMD_DATA_DIR", dir.path());
+        std::env::set_var("TMD_INSTALL_BIN", dir.path().join("tmd"));
         let args = SetupArgs {
             tailscale_serve: false,
             lan: false,
@@ -443,6 +499,7 @@ mod tests {
         let fake = FakeCommandRunner::new();
         let r = run_setup_inner(&args, true, &fake).await;
         std::env::remove_var("TMD_DATA_DIR");
+        std::env::remove_var("TMD_INSTALL_BIN");
         // May fail without daemon pairing still works if auth opens
         let _ = r;
         let codesign_calls: Vec<_> = fake

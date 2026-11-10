@@ -7,6 +7,7 @@ use devices::{format_devices_table, resolve_device_id};
 use output::{build_pairing_display, print_pairing_block};
 
 use crate::auth::AuthStore;
+use crate::checks::health::{self, pairing_endpoint};
 use crate::cli::{DevicesArgs, DevicesCommand, PairArgs};
 use crate::config::default_data_dir;
 use crate::discovery::{link_host, link_port};
@@ -16,9 +17,13 @@ pub async fn run_pair(args: &PairArgs, json: bool) -> anyhow::Result<()> {
     let store = AuthStore::open(&data_dir)?;
     let _name = args.name.as_deref();
     let code = store.create_pairing_code()?;
-    let host = link_host();
-    let port = link_port();
-    let display = build_pairing_display(&host, port, false, &code.code, code.expires_ms);
+    let health = health::read(&data_dir);
+    let (host, port, tls) = health
+        .as_ref()
+        .and_then(pairing_endpoint)
+        .map(|ep| (ep.host, ep.port, ep.tls))
+        .unwrap_or_else(|| (link_host(), link_port(), false));
+    let display = build_pairing_display(&host, port, tls, &code.code, code.expires_ms);
     if json {
         println!(
             "{}",
@@ -28,6 +33,7 @@ pub async fn run_pair(args: &PairArgs, json: bool) -> anyhow::Result<()> {
                 "link": display.link,
                 "host": host,
                 "port": port,
+                "tls": tls,
             })
         );
     } else {

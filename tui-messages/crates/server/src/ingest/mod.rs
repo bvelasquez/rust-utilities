@@ -15,10 +15,11 @@ use tm_proto::{EventData, Message};
 use tracing::{debug, info, warn};
 
 use crate::chatdb::map::{compute_chat_from_messages, map_message, unread_for_chat, ChatBuilder};
+use crate::chatdb::reader::MessageRef;
 use crate::chatdb::reader::{ChatDb, ChatFingerprint, GlobalFingerprint, MessageFingerprint};
 use crate::config::default_chat_db_path;
 use crate::contacts::ContactsMap;
-use crate::reconcile::{claim, confirm};
+use crate::reconcile::{claim, confirm, expire_unconfirmed_sent};
 use crate::store::Store;
 
 const WATERMARK_KEY: &str = "ingest.watermark";
@@ -77,6 +78,7 @@ impl std::ops::AddAssign for SyncStats {
     }
 }
 
+#[allow(dead_code)]
 struct FpEntry {
     rowid: i64,
     chat_guid: String,
@@ -96,6 +98,7 @@ pub struct Ingestor {
     last_sweep: Instant,
     messages_ingested: u64,
     chat_rowid_to_guid: HashMap<i64, String>,
+    builders_reloaded_this_sync: bool,
 }
 
 impl Ingestor {
@@ -122,7 +125,34 @@ impl Ingestor {
             last_sweep: Instant::now(),
             messages_ingested: 0,
             chat_rowid_to_guid: HashMap::new(),
+            builders_reloaded_this_sync: false,
         })
+    }
+
+    fn chat_needs_upsert(stored: Option<&tm_proto::Chat>, rebuilt: &tm_proto::Chat) -> bool {
+        match stored {
+            None => true,
+            Some(s) => {
+                s.last_message != rebuilt.last_message
+                    || s.last_activity_ms != rebuilt.last_activity_ms
+                    || s.unread_count != rebuilt.unread_count
+                    || s.name != rebuilt.name
+                    || s.archived != rebuilt.archived
+                    || s.participants != rebuilt.participants
+                    || s.group_name != rebuilt.group_name
+            }
+        }
+    }
+
+    fn ensure_chat_builders(&mut self, db: &ChatDb, needed: &[String]) -> anyhow::Result<()> {
+        if self.builders_reloaded_this_sync {
+            return Ok(());
+        }
+        if needed.iter().any(|g| !self.chat_builders.contains_key(g)) {
+            self.reload_chat_builders(db)?;
+            self.builders_reloaded_this_sync = true;
+        }
+        Ok(())
     }
 
     fn open_db(&self) -> anyhow::Result<ChatDb> {
@@ -135,6 +165,7 @@ impl Ingestor {
     }
 
     pub fn sync_once(&mut self) -> anyhow::Result<SyncStats> {
+        self.builders_reloaded_this_sync = false;
         let mut stats = SyncStats::default();
         let db = self.open_db()?;
 
@@ -156,6 +187,11 @@ impl Ingestor {
             stats = self.initial_scan(&db)?;
             self.watermark = max_rowid;
             self.persist_watermark()?;
+            // The bulk load logs no events, so a client that snapshotted the
+            // empty/partial store beforehand (e.g. between a rebuild and this
+            // load) would never learn about the new rows. A fresh epoch forces
+            // it to resnapshot the complete store.
+            self.store.bump_epoch()?;
             self.build_fp_map(&db)?;
             self.load_chat_fps(&db)?;
             return Ok(stats);
@@ -180,6 +216,7 @@ impl Ingestor {
             self.last_sweep = Instant::now();
         }
 
+        expire_unconfirmed_sent(self.store.as_ref())?;
         self.persist_watermark()?;
         Ok(stats)
     }
@@ -328,27 +365,41 @@ impl Ingestor {
             return Ok(SyncStats::default());
         }
 
+        let mut next_watermark = self.watermark;
         let mut by_chat: HashMap<String, Vec<crate::chatdb::RawMessageRow>> = HashMap::new();
-        for row in rows {
-            self.watermark = self.watermark.max(row.rowid);
-            by_chat.entry(row.chat_guid.clone()).or_default().push(row);
+        for row in &rows {
+            next_watermark = next_watermark.max(row.rowid);
+            by_chat
+                .entry(row.chat_guid.clone())
+                .or_default()
+                .push(row.clone());
         }
 
-        let mut changes: Vec<EventData> = Vec::new();
-        let mut stats = SyncStats::default();
+        let chat_guids: Vec<String> = by_chat.keys().cloned().collect();
+        self.ensure_chat_builders(db, &chat_guids)?;
 
-        for (chat_guid, chat_rows) in &by_chat {
-            let mapped = self.map_rows(db, chat_rows)?;
-            if let Some(builder) = self.chat_builders.get(chat_guid) {
-                let existing: Vec<Message> = chat_rows
-                    .iter()
-                    .filter_map(|r| mapped.iter().find(|m| m.guid == r.guid).cloned())
-                    .collect();
-                let unread = unread_for_chat(&chat_rows.iter().collect::<Vec<_>>());
-                let chat = compute_chat_from_messages(builder, &existing, unread);
-                changes.push(EventData::ChatUpsert { chat: chat.clone() });
+        let mut stats = SyncStats::default();
+        let mut chat_changes: Vec<EventData> = Vec::new();
+        for chat_guid in &chat_guids {
+            let Some(builder) = self.chat_builders.get(chat_guid) else {
+                continue;
+            };
+            let chat = self.rebuild_chat_summary(db, builder)?;
+            let stored = self.store.get_chat(chat_guid)?;
+            if Self::chat_needs_upsert(stored.as_ref(), &chat) {
+                chat_changes.push(EventData::ChatUpsert { chat });
                 stats.upserted_chats += 1;
             }
+        }
+        if !chat_changes.is_empty() {
+            self.store.append(chat_changes)?;
+        }
+
+        let mut message_changes: Vec<EventData> = Vec::new();
+        let mut confirm_queue: Vec<(String, Message)> = Vec::new();
+        let mut fp_updates: Vec<(String, FpEntry)> = Vec::new();
+
+        for (chat_guid, chat_rows) in &by_chat {
             for row in chat_rows {
                 let atts = db.attachments_for_message(row.rowid)?;
                 let Some(mut msg) = map_message(row, &atts, &self.contacts) else {
@@ -357,34 +408,39 @@ impl Ingestor {
                 if msg.is_from_me {
                     if let Some(cid) = claim(self.store.as_ref(), &msg, &self.claimed)? {
                         msg.client_id = Some(cid.clone());
-                        self.claimed.insert(cid.clone());
+                        self.claimed.insert(cid);
                     }
                 }
-                changes.push(EventData::MessageUpsert {
+                message_changes.push(EventData::MessageUpsert {
                     message: msg.clone(),
                 });
                 stats.new_messages += 1;
-                if let Some(cid) = msg.client_id.as_deref() {
-                    let _ = confirm(self.store.as_ref(), cid, &msg)?;
+                if let Some(cid) = msg.client_id.clone() {
+                    confirm_queue.push((cid, msg.clone()));
                 }
-                if let Some(fp) = self.fp_by_guid.get_mut(&msg.guid) {
-                    fp.fp = MessageFingerprint::from_row(row);
-                    fp.rowid = row.rowid;
-                } else {
-                    self.fp_by_guid.insert(
-                        msg.guid.clone(),
-                        FpEntry {
-                            rowid: row.rowid,
-                            chat_guid: msg.chat_guid.clone(),
-                            fp: MessageFingerprint::from_row(row),
-                        },
-                    );
-                }
+                let entry = FpEntry {
+                    rowid: row.rowid,
+                    chat_guid: chat_guid.clone(),
+                    fp: MessageFingerprint::from_row(row),
+                };
+                fp_updates.push((msg.guid.clone(), entry));
             }
         }
 
-        if !changes.is_empty() {
-            self.store.append(changes)?;
+        if !message_changes.is_empty() {
+            self.store.append(message_changes)?;
+        }
+        for (cid, msg) in confirm_queue {
+            let _ = confirm(self.store.as_ref(), &cid, &msg)?;
+        }
+
+        self.watermark = next_watermark;
+        for (guid, entry) in fp_updates {
+            if let Some(old) = self.fp_by_guid.get_mut(&guid) {
+                *old = entry;
+            } else {
+                self.fp_by_guid.insert(guid, entry);
+            }
         }
         self.messages_ingested += stats.new_messages;
         Ok(stats)
@@ -394,67 +450,102 @@ impl Ingestor {
         let min = (db.max_rowid()? - self.opts.fingerprint_window).max(0);
         let window = db.fingerprint_window(min)?;
         let mut stats = SyncStats::default();
-        let mut changes: Vec<EventData> = Vec::new();
+        let mut message_changes: Vec<EventData> = Vec::new();
+        let mut confirm_queue: Vec<(String, Message)> = Vec::new();
         let mut touched_chats: HashSet<String> = HashSet::new();
+        let mut need_builder: Vec<String> = Vec::new();
 
-        for (rowid, guid, fp) in window {
-            match self.fp_by_guid.get(&guid) {
-                Some(old) if old.fp == fp => continue,
+        for (rowid, guid, fp) in &window {
+            match self.fp_by_guid.get(guid) {
+                Some(old) if old.fp == *fp => continue,
                 Some(old) => {
-                    let rows = db.messages_by_rowids(&[rowid])?;
+                    let rows = db.messages_by_rowids(&[*rowid])?;
                     let Some(row) = rows.first() else { continue };
-                    let atts = db.attachments_for_message(rowid)?;
+                    let atts = db.attachments_for_message(*rowid)?;
                     let Some(mut msg) = map_message(row, &atts, &self.contacts) else {
                         continue;
                     };
-                    if msg.is_from_me {
+                    if let Some(stored) = self.store.get_message(guid)? {
                         if msg.client_id.is_none() {
-                            if let Some(cid) = claim(self.store.as_ref(), &msg, &self.claimed)? {
-                                msg.client_id = Some(cid.clone());
-                                self.claimed.insert(cid);
-                            }
-                        }
-                        if let Some(cid) = msg.client_id.as_deref() {
-                            let _ = confirm(self.store.as_ref(), cid, &msg)?;
+                            msg.client_id = stored.client_id;
                         }
                     }
-                    changes.push(EventData::MessageUpsert {
+                    if msg.is_from_me && msg.client_id.is_none() {
+                        if let Some(cid) = claim(self.store.as_ref(), &msg, &self.claimed)? {
+                            msg.client_id = Some(cid.clone());
+                            self.claimed.insert(cid);
+                        }
+                    }
+                    message_changes.push(EventData::MessageUpsert {
                         message: msg.clone(),
                     });
                     stats.updated_messages += 1;
                     touched_chats.insert(msg.chat_guid.clone());
+                    need_builder.push(msg.chat_guid.clone());
+                    if msg.is_from_me {
+                        if let Some(cid) = msg.client_id.clone() {
+                            confirm_queue.push((cid, msg));
+                        }
+                    }
                     self.fp_by_guid.insert(
-                        guid,
+                        guid.clone(),
                         FpEntry {
-                            rowid,
+                            rowid: *rowid,
                             chat_guid: old.chat_guid.clone(),
-                            fp,
+                            fp: fp.clone(),
                         },
                     );
                 }
                 None => {
+                    let rows = db.messages_by_rowids(&[*rowid])?;
+                    let Some(row) = rows.first() else { continue };
+                    let atts = db.attachments_for_message(*rowid)?;
+                    let Some(mut msg) = map_message(row, &atts, &self.contacts) else {
+                        continue;
+                    };
+                    if let Some(stored) = self.store.get_message(guid)? {
+                        if msg.client_id.is_none() {
+                            msg.client_id = stored.client_id;
+                        }
+                    }
+                    message_changes.push(EventData::MessageUpsert {
+                        message: msg.clone(),
+                    });
+                    stats.updated_messages += 1;
+                    touched_chats.insert(msg.chat_guid.clone());
+                    need_builder.push(msg.chat_guid.clone());
                     self.fp_by_guid.insert(
-                        guid,
+                        guid.clone(),
                         FpEntry {
-                            rowid,
-                            chat_guid: String::new(),
-                            fp,
+                            rowid: *rowid,
+                            chat_guid: msg.chat_guid.clone(),
+                            fp: fp.clone(),
                         },
                     );
                 }
             }
         }
 
+        self.ensure_chat_builders(db, &need_builder)?;
+        let mut chat_changes: Vec<EventData> = Vec::new();
         for chat_guid in touched_chats {
-            if let Some(builder) = self.chat_builders.get(&chat_guid) {
-                let chat = self.rebuild_chat_summary(db, builder)?;
-                changes.push(EventData::ChatUpsert { chat });
+            let Some(builder) = self.chat_builders.get(&chat_guid) else {
+                continue;
+            };
+            let chat = self.rebuild_chat_summary(db, builder)?;
+            let stored = self.store.get_chat(&chat_guid)?;
+            if Self::chat_needs_upsert(stored.as_ref(), &chat) {
+                chat_changes.push(EventData::ChatUpsert { chat });
                 stats.upserted_chats += 1;
             }
         }
-
-        if !changes.is_empty() {
-            self.store.append(changes)?;
+        let mut batch = chat_changes;
+        batch.append(&mut message_changes);
+        if !batch.is_empty() {
+            self.store.append(batch)?;
+        }
+        for (cid, msg) in confirm_queue {
+            let _ = confirm(self.store.as_ref(), &cid, &msg)?;
         }
         Ok(stats)
     }
@@ -463,22 +554,30 @@ impl Ingestor {
         let fps = db.chat_fingerprints()?;
         let mut stats = SyncStats::default();
         let mut changes = Vec::new();
+        let mut need_builder: Vec<String> = Vec::new();
         for (guid, fp) in fps {
             if self.chat_fp.get(&guid) == Some(&fp) {
                 continue;
             }
+            need_builder.push(guid.clone());
             if let Some(builder) = self.chat_builders.get_mut(&guid) {
                 if fp.display_name != builder.display_name {
                     builder.display_name = fp.display_name.clone();
                 }
                 builder.archived = fp.archived;
             }
+            self.chat_fp.insert(guid, fp);
+        }
+        self.ensure_chat_builders(db, &need_builder)?;
+        for guid in need_builder {
             if let Some(builder) = self.chat_builders.get(&guid) {
                 let chat = self.rebuild_chat_summary(db, builder)?;
-                changes.push(EventData::ChatUpsert { chat });
-                stats.upserted_chats += 1;
+                let stored = self.store.get_chat(&guid)?;
+                if Self::chat_needs_upsert(stored.as_ref(), &chat) {
+                    changes.push(EventData::ChatUpsert { chat });
+                    stats.upserted_chats += 1;
+                }
             }
-            self.chat_fp.insert(guid, fp);
         }
         if !changes.is_empty() {
             self.store.append(changes)?;
@@ -557,11 +656,15 @@ impl Ingestor {
             }
         }
 
+        self.ensure_chat_builders(db, &touched_chats.iter().cloned().collect::<Vec<_>>())?;
         for chat_guid in touched_chats {
             if let Some(builder) = self.chat_builders.get(&chat_guid) {
                 let chat = self.rebuild_chat_summary(db, builder)?;
-                changes.push(EventData::ChatUpsert { chat });
-                stats.upserted_chats += 1;
+                let stored = self.store.get_chat(&chat_guid)?;
+                if Self::chat_needs_upsert(stored.as_ref(), &chat) {
+                    changes.push(EventData::ChatUpsert { chat });
+                    stats.upserted_chats += 1;
+                }
             }
         }
 
@@ -582,6 +685,15 @@ impl Ingestor {
             .into_iter()
             .filter(|r| r.chat_guid == builder.guid)
             .collect();
+        self.rebuild_chat_summary_with_refs(db, builder, &refs)
+    }
+
+    fn rebuild_chat_summary_with_refs(
+        &self,
+        db: &ChatDb,
+        builder: &ChatBuilder,
+        refs: &[MessageRef],
+    ) -> anyhow::Result<tm_proto::Chat> {
         let rowids: Vec<i64> = refs.iter().map(|r| r.rowid).collect();
         let rows = db.messages_by_rowids(&rowids)?;
         let msgs = self.map_rows(db, &rows)?;
@@ -593,6 +705,11 @@ impl Ingestor {
         let mut n = 0u32;
         let guids: Vec<String> = self.chat_builders.keys().cloned().collect();
         let mut changes = Vec::new();
+        let all_refs = db.message_refs()?;
+        let mut refs_by_chat: HashMap<String, Vec<MessageRef>> = HashMap::new();
+        for r in all_refs {
+            refs_by_chat.entry(r.chat_guid.clone()).or_default().push(r);
+        }
         for guid in guids {
             if let Some(builder) = self.chat_builders.get_mut(&guid) {
                 for p in &mut builder.participants {
@@ -600,9 +717,13 @@ impl Ingestor {
                 }
             }
             if let Some(builder) = self.chat_builders.get(&guid) {
-                let chat = self.rebuild_chat_summary(db, builder)?;
-                changes.push(EventData::ChatUpsert { chat });
-                n += 1;
+                let refs = refs_by_chat.get(&guid).map(Vec::as_slice).unwrap_or(&[]);
+                let chat = self.rebuild_chat_summary_with_refs(db, builder, refs)?;
+                let stored = self.store.get_chat(&guid)?;
+                if Self::chat_needs_upsert(stored.as_ref(), &chat) {
+                    changes.push(EventData::ChatUpsert { chat });
+                    n += 1;
+                }
             }
         }
         if !changes.is_empty() {
@@ -746,7 +867,7 @@ mod tests {
     use super::*;
     use crate::cache::SqliteStore;
     use crate::testutil::chatdb_fixture::{seed_basic, FixtureDb, MsgSpec};
-    use tm_proto::{OutboxItem, OutboxState};
+    use tm_proto::{EventData, OutboxItem, OutboxState};
 
     fn opts(path: &Path) -> IngestOptions {
         IngestOptions {
@@ -951,5 +1072,185 @@ mod tests {
     fn seed_base_ms() -> i64 {
         crate::testutil::chatdb_fixture::unix_ms_to_apple_ns(1_794_063_600_000);
         1_794_063_600_000
+    }
+
+    #[test]
+    fn new_chat_after_daemon_start_emits_chat_before_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        let seed = seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
+        ing.sync_once().unwrap();
+        ing.chat_builders.remove(&seed.dm_chat_guid);
+
+        let handle = fixture.add_handle("+15550009999", "iMessage");
+        let new_guid = "any;-;+15550009999";
+        let chat_rowid = fixture.add_chat(
+            new_guid,
+            crate::testutil::chatdb_fixture::CHAT_STYLE_DIRECT,
+            "+15550009999",
+            None,
+            "iMessage",
+            &[handle],
+        );
+        fixture.add_message(
+            &MsgSpec::default()
+                .chat_rowid(chat_rowid)
+                .text("brand new chat")
+                .date_ms(seed.base_ms + 50_000_000),
+        );
+        ing.sync_once().unwrap();
+        let events = store.events_after(0, 500).unwrap();
+        let seq_chat = events.iter().position(
+            |e| matches!(&e.data, EventData::ChatUpsert { chat } if chat.guid == new_guid),
+        );
+        let seq_msg = events.iter().position(|e| {
+            matches!(&e.data, EventData::MessageUpsert { message } if message.text == "brand new chat")
+        });
+        assert!(seq_chat.is_some());
+        assert!(seq_msg.is_some());
+        assert!(seq_chat.unwrap() < seq_msg.unwrap());
+    }
+
+    #[test]
+    fn tapback_only_batch_keeps_last_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        let seed = seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
+        ing.sync_once().unwrap();
+        let before = store.get_chat(&seed.dm_chat_guid).unwrap().unwrap();
+        assert!(before.last_message.is_some());
+
+        fixture.add_message(
+            &MsgSpec::default()
+                .chat_rowid(seed.dm_chat_rowid)
+                .associated_message_type(2000)
+                .associated_message_guid(Some(&seed.message_guids[1]))
+                .text("")
+                .date_ms(seed.base_ms + 40_000_000),
+        );
+        ing.sync_once().unwrap();
+        let after = store.get_chat(&seed.dm_chat_guid).unwrap().unwrap();
+        assert_eq!(after.last_message, before.last_message);
+        assert_eq!(after.last_activity_ms, before.last_activity_ms);
+    }
+
+    #[test]
+    fn fingerprint_update_preserves_client_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        let seed = seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
+        ing.sync_once().unwrap();
+        let from_me = store
+            .list_messages(&seed.dm_chat_guid, None, 50)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|m| m.is_from_me && !m.text.is_empty())
+            .expect("outgoing");
+        let cid = "persist-client-42";
+        let mut patched = from_me.clone();
+        patched.client_id = Some(cid.into());
+        store
+            .append(vec![EventData::MessageUpsert { message: patched }])
+            .unwrap();
+        let idx = seed
+            .message_guids
+            .iter()
+            .position(|g| g == &from_me.guid)
+            .expect("rowid");
+        let rowid = seed.message_rowids[idx];
+        fixture.mark_delivered(rowid, seed.base_ms + 5_000);
+        ing.sync_once().unwrap();
+        let updated = store.get_message(&from_me.guid).unwrap().unwrap();
+        assert_eq!(updated.client_id.as_deref(), Some(cid));
+    }
+
+    #[test]
+    fn late_row_inside_watermark_emits_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        let seed = seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(
+            store.clone(),
+            IngestOptions {
+                fingerprint_window: 1_000_000,
+                ..opts(&chat_path)
+            },
+        )
+        .unwrap();
+        ing.sync_once().unwrap();
+        let head = store.head_seq().unwrap();
+        let late_guid = "late-fp-guid";
+        fixture.add_message(
+            &MsgSpec::default()
+                .chat_rowid(seed.dm_chat_rowid)
+                .guid(late_guid)
+                .text("late fingerprint")
+                .date_ms(seed.base_ms + 2_000),
+        );
+        ing.fp_by_guid.remove(late_guid);
+        ing.sync_once().unwrap();
+        assert!(
+            store.get_message(late_guid).unwrap().is_some(),
+            "late row should be ingested"
+        );
+        assert!(store.head_seq().unwrap() > head);
+    }
+
+    #[test]
+    fn outbox_claim_with_new_chat_in_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        let seed = seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
+        ing.sync_once().unwrap();
+        ing.chat_builders.clear();
+
+        let handle = fixture.add_handle("+15550008888", "iMessage");
+        let chat_guid = "any;-;+15550008888";
+        let chat_rowid = fixture.add_chat(
+            chat_guid,
+            crate::testutil::chatdb_fixture::CHAT_STYLE_DIRECT,
+            "+15550008888",
+            None,
+            "iMessage",
+            &[handle],
+        );
+        let item = OutboxItem {
+            client_id: "client-new-chat".into(),
+            chat_guid: Some(chat_guid.into()),
+            to: None,
+            text: "first in new".into(),
+            state: OutboxState::Sent,
+            message_guid: None,
+            error: None,
+            created_ms: seed.base_ms + 60_000,
+            updated_ms: seed.base_ms + 60_500,
+        };
+        store.outbox_create(item).unwrap();
+        fixture.add_message(
+            &MsgSpec::default()
+                .chat_rowid(chat_rowid)
+                .text("first in new")
+                .is_from_me(true)
+                .date_ms(seed.base_ms + 61_000)
+                .body_in_attributed_only(true),
+        );
+        ing.sync_once().unwrap();
+        let ob = store.outbox_get("client-new-chat").unwrap().unwrap();
+        assert_eq!(ob.state, OutboxState::Confirmed);
     }
 }

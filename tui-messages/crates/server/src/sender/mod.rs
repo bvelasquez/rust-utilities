@@ -5,6 +5,11 @@
 mod applescript;
 mod worker;
 
+/// Prefix for outbox errors after an osascript hard-kill timeout (reconcile matches these).
+pub const SEND_ERR_TIMEOUT_PREFIX: &str = "timeout:";
+/// Prefix for outbox errors when recovery marks an in-flight send after restart.
+pub const SEND_ERR_INTERRUPTED_PREFIX: &str = "interrupted:";
+
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -49,7 +54,9 @@ impl SendError {
             SendError::NotAuthorized => "macOS blocked tmd from controlling Messages. Open System Settings > Privacy & Security > Automation and allow it, or run `tmd doctor`.".into(),
             SendError::MessagesNotRunning => "Messages is not running. Open Messages, sign in, and try again.".into(),
             SendError::ChatNotFound => "That conversation was not found in Messages.".into(),
-            SendError::Timeout => "Messages did not respond in time. Try again.".into(),
+            SendError::Timeout => format!(
+                "{SEND_ERR_TIMEOUT_PREFIX} osascript did not finish in 15s; the message may still have been sent"
+            ),
             SendError::Other(msg) => msg.clone(),
         }
     }
@@ -87,7 +94,12 @@ impl Sender for AppleScriptSender {
             if !cfg!(target_os = "macos") {
                 return Err(SendError::Other("sending requires macOS".into()));
             }
-            applescript::run_applescript_send(script, &args).await
+            if text.contains('\0') {
+                return Err(SendError::Other(
+                    "message text must not contain NUL bytes".into(),
+                ));
+            }
+            applescript::run_applescript_send(script, &args, target).await
         })
     }
 }
@@ -184,8 +196,8 @@ pub fn spawn_worker(store: Arc<dyn Store>, sender: Arc<dyn Sender>) -> SendHandl
 }
 
 /// Startup recovery: items left in `sending` by a crash/restart are marked
-/// `failed` ("interrupted by a server restart; retry"); items still `queued`
-/// are returned so the caller can `enqueue` them. `sent` items are untouched.
+/// `failed` with an `interrupted:` error; items still `queued` are returned so
+/// the caller can `enqueue` them. `sent` items are untouched.
 pub fn recover(store: &dyn Store) -> anyhow::Result<Vec<String>> {
     worker::recover(store)
 }
@@ -220,25 +232,86 @@ mod tests {
 
     #[test]
     fn classify_osascript_errors() {
+        let chat = SendTarget::Chat("g".into());
         assert_eq!(
-            applescript::classify_osascript_failure(Some(-1743), ""),
+            applescript::classify_osascript_failure(Some(-1743), "", &chat),
             SendError::NotAuthorized
         );
         assert_eq!(
-            applescript::classify_osascript_failure(None, "Not authorized to send"),
+            applescript::classify_osascript_failure(None, "Not authorized to send", &chat),
             SendError::NotAuthorized
         );
         assert_eq!(
-            applescript::classify_osascript_failure(Some(-1728), "Can't get chat"),
+            applescript::classify_osascript_failure(Some(-1728), "Can't get chat", &chat),
             SendError::ChatNotFound
         );
         assert_eq!(
-            applescript::classify_osascript_failure(Some(-600), "app isn't running"),
+            applescript::classify_osascript_failure(Some(-600), "app isn't running", &chat),
             SendError::MessagesNotRunning
         );
         assert_eq!(
-            applescript::classify_osascript_failure(Some(-1712), ""),
+            applescript::classify_osascript_failure(Some(-1712), "", &chat),
             SendError::Timeout
+        );
+    }
+
+    #[test]
+    fn timeout_user_message_has_prefix() {
+        let msg = SendError::Timeout.user_message();
+        assert!(msg.starts_with(SEND_ERR_TIMEOUT_PREFIX));
+        assert!(msg.contains("15s"));
+    }
+
+    #[test]
+    fn sanitize_stderr_truncates_on_char_boundary() {
+        let apostrophe = '\u{2019}';
+        let mut s = "x".repeat(499);
+        s.push(apostrophe);
+        s.push('y');
+        assert!(s.len() > 500);
+        let out = applescript::sanitize_osascript_stderr(&s);
+        assert!(out.ends_with('…'));
+        assert!(std::str::from_utf8(out.trim_end_matches('…').as_bytes()).is_ok());
+        assert!(!out.contains('y'));
+    }
+
+    #[test]
+    fn buddy_phone_not_found_returns_imessage_only_message() {
+        let target = SendTarget::Handle("+15551234567".into());
+        let err = applescript::classify_osascript_failure(
+            None,
+            "Can't get buddy id \"+15551234567\"",
+            &target,
+        );
+        assert_eq!(
+            err,
+            SendError::Other(
+                "no iMessage account for this number (SMS/RCS fallback is not supported in v1)"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn osascript_argv_passes_dash_prefix_and_long_text_intact() {
+        let dash_body = "-not-a-flag\nsecond line";
+        let long_body = "z".repeat(20 * 1024);
+        for body in [dash_body, long_body.as_str()] {
+            let (_, args) = applescript::script_args(&SendTarget::Chat("g".into()), body);
+            let argv = applescript::osascript_argv(applescript::SEND_TO_CHAT, &args);
+            assert_eq!(argv.len(), 4);
+            assert_eq!(argv[3], body);
+        }
+    }
+
+    #[tokio::test]
+    async fn applescript_sender_rejects_nul_in_text() {
+        let sender = AppleScriptSender::new();
+        let target = SendTarget::Chat("g".into());
+        let err = sender.send(&target, "before\u{0}after").await.unwrap_err();
+        assert_eq!(
+            err,
+            SendError::Other("message text must not contain NUL bytes".into())
         );
     }
 
@@ -423,6 +496,51 @@ mod tests {
             store.outbox_get("q").unwrap().unwrap().state,
             OutboxState::Queued
         );
+        let interrupted = store.outbox_get("s").unwrap().unwrap();
+        assert!(interrupted
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with(SEND_ERR_INTERRUPTED_PREFIX)));
+    }
+
+    struct PanicOnceSender {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Sender for PanicOnceSender {
+        fn send<'a>(&'a self, _target: &'a SendTarget, _text: &'a str) -> SendFuture<'a> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    panic!("simulated send panic");
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_continues_after_sender_panics() {
+        let store = Arc::new(MemStore::new());
+        let sender: Arc<dyn Sender> = Arc::new(PanicOnceSender {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let handle = spawn_worker(store.clone(), sender);
+        store
+            .outbox_create(queued_item("p1", "boom", None, Some("g")))
+            .unwrap();
+        store
+            .outbox_create(queued_item("p2", "ok", None, Some("g")))
+            .unwrap();
+        handle.enqueue("p1".into());
+        handle.enqueue("p2".into());
+        sleep(Duration::from_millis(400)).await;
+
+        let first = store.outbox_get("p1").unwrap().unwrap();
+        assert_eq!(first.state, OutboxState::Failed);
+        assert_eq!(first.error.as_deref(), Some("internal: send panicked"));
+        let second = store.outbox_get("p2").unwrap().unwrap();
+        assert_eq!(second.state, OutboxState::Sent);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! HTTP client for the tm-proto API.
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client as HttpClient, StatusCode};
 use tm_proto::{
     ApiError, ChatsPage, DevicesResponse, Info, MessagesPage, PairRequest, PairResponse,
@@ -50,11 +50,15 @@ impl Client {
 
     async fn decode<T: serde::de::DeserializeOwned>(&self, resp: reqwest::Response) -> Result<T> {
         let status = resp.status();
+        let retry_after = retry_after_ms(resp.headers());
         let bytes = resp.bytes().await.map_err(map_reqwest)?;
         if status.is_success() {
             serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode(e.to_string()))
         } else {
-            Err(self.api_error(status, &bytes))
+            Err(apply_retry_after(
+                self.api_error(status, &bytes),
+                retry_after,
+            ))
         }
     }
 
@@ -75,10 +79,30 @@ impl Client {
     }
 
     pub async fn info(&self) -> Result<Info> {
+        Ok(self.info_with_readiness().await?.0)
+    }
+
+    /// `GET /v1/info` plus whether the server says it can serve traffic.
+    ///
+    /// Only an explicit `ready: false` means the server is still starting; a
+    /// missing field (servers without a startup gate) counts as ready. Callers that only need discovery
+    /// should use [`Self::info`].
+    pub async fn info_with_readiness(&self) -> Result<(Info, bool)> {
         let url = self.v1("info")?;
         let req = self.authed(self.http.get(url));
         let resp = req.send().await.map_err(map_reqwest)?;
-        self.decode(resp).await
+        let status = resp.status();
+        let retry_after = retry_after_ms(resp.headers());
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        if !status.is_success() {
+            return Err(apply_retry_after(
+                self.api_error(status, &bytes),
+                retry_after,
+            ));
+        }
+        let info: Info =
+            serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode(e.to_string()))?;
+        Ok((info, info_body_ready(&bytes)))
     }
 
     pub async fn pair(&self, body: &PairRequest) -> Result<PairResponse> {
@@ -88,13 +112,21 @@ impl Client {
         self.decode(resp).await
     }
 
-    pub async fn chats(&self, limit: u32, before: Option<i64>) -> Result<ChatsPage> {
+    pub async fn chats(
+        &self,
+        limit: u32,
+        before: Option<i64>,
+        before_guid: Option<&str>,
+    ) -> Result<ChatsPage> {
         let mut url = self.v1("chats")?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("limit", &limit.to_string());
             if let Some(b) = before {
                 q.append_pair("before", &b.to_string());
+            }
+            if let Some(guid) = before_guid {
+                q.append_pair("before_guid", guid);
             }
         }
         let req = self.authed(self.http.get(url));
@@ -151,11 +183,15 @@ impl Client {
         let req = self.authed(self.http.post(url).json(body));
         let resp = req.send().await.map_err(map_reqwest)?;
         let status = resp.status();
+        let retry_after = retry_after_ms(resp.headers());
         if status == StatusCode::OK || status == StatusCode::ACCEPTED {
             self.decode(resp).await
         } else {
             let bytes = resp.bytes().await.map_err(map_reqwest)?;
-            Err(self.api_error(status, &bytes))
+            Err(apply_retry_after(
+                self.api_error(status, &bytes),
+                retry_after,
+            ))
         }
     }
 
@@ -214,6 +250,74 @@ fn map_reqwest(err: reqwest::Error) -> ClientError {
     }
 }
 
+/// Percent-encode one URL path segment. Space is `%20` (never `+`).
 fn urlencoding_path_segment(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs: u64 = value.parse().ok()?;
+    Some(secs.saturating_mul(1000))
+}
+
+fn apply_retry_after(mut err: ClientError, retry_after: Option<u64>) -> ClientError {
+    if let (ClientError::Api(api), Some(ms)) = (&mut err, retry_after) {
+        if api.error.retry_after_ms.is_none() {
+            api.error.retry_after_ms = Some(ms);
+        }
+    }
+    err
+}
+
+/// `false` only when the info document says `"ready": false`.
+/// A missing field means an older/third-party server that has no startup gate
+/// (protocol: absent == ready), so it is treated as ready.
+pub(crate) fn info_body_ready(bytes: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return true;
+    };
+    !matches!(value.get("ready"), Some(serde_json::Value::Bool(false)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_segment_encodes_space_as_percent20() {
+        let encoded = urlencoding_path_segment("a b/c+d");
+        assert_eq!(encoded, "a%20b%2Fc%2Bd");
+        assert!(!encoded.contains('+'));
+        assert!(!encoded.contains(' '));
+    }
+
+    #[test]
+    fn readiness_only_false_means_not_ready() {
+        assert!(info_body_ready(br#"{"ready":true}"#));
+        assert!(!info_body_ready(br#"{"ready":false}"#));
+        assert!(info_body_ready(br#"{"name":"x"}"#));
+        assert!(info_body_ready(br#"{"ready":null}"#));
+    }
+
+    #[test]
+    fn retry_after_header_is_seconds() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(retry_after_ms(&headers), Some(2000));
+    }
 }

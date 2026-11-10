@@ -61,9 +61,6 @@ pub fn decide_binds(
             false,
         )
     } else if lan {
-        binds.push("0.0.0.0".to_string());
-        warnings
-            .push("LAN exposure: traffic is not encrypted unless you use Tailscale".to_string());
         (LinkHostKind::Lan, lan_ipv4_or_local(), false)
     } else {
         warnings.push(
@@ -74,12 +71,35 @@ pub fn decide_binds(
     };
 
     let _port = port;
+    // `--lan` is applied even when Tailscale (or Tailscale serve) already
+    // chose the link host. It used to be skipped in that branch.
+    if lan {
+        if !binds.iter().any(|b| b == "0.0.0.0") {
+            binds.push("0.0.0.0".to_string());
+        }
+        warnings
+            .push("LAN exposure: traffic is not encrypted unless you use Tailscale".to_string());
+    }
     BindPlan {
         binds,
         warnings,
         link_host_kind,
         link_host,
         use_tls_link: use_tls,
+    }
+}
+
+/// `100.64.0.0/10` (CGNAT) or Tailscale's IPv6 ULA `fd7a:115c:a1e0::/48`.
+pub fn is_tailnet_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (64..128).contains(&o[1])
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
     }
 }
 
@@ -157,6 +177,15 @@ mod tests {
         let plan = decide_binds(None, true, 7878, false);
         assert!(plan.binds.contains(&"0.0.0.0".to_string()));
         assert!(plan.warnings.iter().any(|w| w.contains("not encrypted")));
+    }
+
+    #[test]
+    fn lan_honoured_when_tailscale_present() {
+        let plan = decide_binds(Some(&ts()), true, 7878, false);
+        assert!(plan.binds.contains(&"127.0.0.1".to_string()));
+        assert!(plan.binds.iter().any(|b| b.starts_with("100.")));
+        assert!(plan.binds.contains(&"0.0.0.0".to_string()));
+        assert_eq!(plan.link_host, "mac.tailnet.ts.net");
     }
 
     #[test]

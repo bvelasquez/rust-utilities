@@ -11,6 +11,9 @@ const META_CURSOR: &str = "cursor";
 
 pub struct Cache {
     conn: Connection,
+    /// When set, the next `apply_events` fails without writing. Test-only.
+    #[cfg(test)]
+    fail_applies: bool,
 }
 
 impl Cache {
@@ -21,16 +24,31 @@ impl Cache {
         let conn = Connection::open(path).map_err(|e| ClientError::Cache(e.to_string()))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(|e| ClientError::Cache(e.to_string()))?;
-        let cache = Self { conn };
+        let cache = Self {
+            conn,
+            #[cfg(test)]
+            fail_applies: false,
+        };
         cache.init_schema()?;
         Ok(cache)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(|e| ClientError::Cache(e.to_string()))?;
-        let cache = Self { conn };
+        let cache = Self {
+            conn,
+            #[cfg(test)]
+            fail_applies: false,
+        };
         cache.init_schema()?;
         Ok(cache)
+    }
+
+    /// Force the next event apply to fail. The error text may contain a body
+    /// so callers can prove status strings do not echo it.
+    #[cfg(test)]
+    pub fn fail_next_apply(&mut self) {
+        self.fail_applies = true;
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -80,6 +98,13 @@ impl Cache {
     }
 
     pub fn apply_events(&mut self, epoch: &str, events: &[Event], next_cursor: i64) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_applies {
+            self.fail_applies = false;
+            return Err(ClientError::Cache(
+                "failed to store message body: hello secret".into(),
+            ));
+        }
         let tx = self
             .conn
             .transaction()
@@ -451,6 +476,30 @@ impl Cache {
         self.conn
             .execute("DELETE FROM pending WHERE client_id=?1", params![client_id])
             .map_err(|e| ClientError::Cache(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Drop `old_id` and insert `new_id` with the same thread position (`created_ms`).
+    pub fn replace_pending(&mut self, old_id: &str, new_id: &str, row: &PendingRow) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute("DELETE FROM pending WHERE client_id=?1", params![old_id])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO pending(client_id,chat_guid,to_handle,text,created_ms,state,error,next_attempt_ms)
+             VALUES(?1,?2,?3,?4,?5,'pending',NULL,0)",
+            params![
+                new_id,
+                row.chat_guid,
+                row.to_handle,
+                row.text,
+                row.created_ms
+            ],
+        )
+        .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.commit().map_err(|e| ClientError::Cache(e.to_string()))?;
         Ok(())
     }
 

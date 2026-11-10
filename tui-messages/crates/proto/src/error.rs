@@ -111,5 +111,6 @@ mod tests {
         assert_eq!(ErrorCode::PairingCodeInvalid.http_status(), 403);
         assert_eq!(ErrorCode::Unauthorized.http_status(), 401);
         assert_eq!(ErrorCode::NotImplemented.http_status(), 501);
+        assert_eq!(ErrorCode::Unavailable.http_status(), 503);
     }
 }

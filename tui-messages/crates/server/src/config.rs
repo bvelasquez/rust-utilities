@@ -21,7 +21,13 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// Path of the Messages database: `~/Library/Messages/chat.db`.
+/// Override with `TMD_CHAT_DB` (used by end-to-end tests with a synthetic db).
 pub fn default_chat_db_path() -> PathBuf {
+    if let Ok(p) = std::env::var("TMD_CHAT_DB") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library/Messages/chat.db")

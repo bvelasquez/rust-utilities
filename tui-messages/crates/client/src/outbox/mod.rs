@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tm_proto::SendRequest;
+use tm_proto::{OutboxState, SendRequest};
 use tracing::warn;
 
 use crate::cache::{Cache, PendingRow};
@@ -58,6 +58,9 @@ impl Outbox {
         Ok(client_id)
     }
 
+    /// User retry of a terminal failure. The server treats `client_id` as an
+    /// idempotency key, so re-POSTing the failed id returns the same `failed`
+    /// item and sends nothing. A new id is stored in the same thread position.
     pub fn retry(&self, client_id: &str) -> Result<()> {
         let row = {
             let cache = self
@@ -75,15 +78,17 @@ impl Outbox {
                 "only failed sends can be retried".into(),
             ));
         }
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let target = pending_row_target(&row);
+        let text = row.text.clone();
         {
             let mut cache = self
                 .cache
                 .lock()
                 .map_err(|_| ClientError::Cache("lock".into()))?;
-            cache.update_pending(client_id, "pending", None, 0)?;
+            cache.replace_pending(client_id, &new_id, &row)?;
         }
-        let target = pending_row_target(&row);
-        self.spawn_send(client_id.to_string(), target, row.text);
+        self.spawn_send(new_id, target, text);
         Ok(())
     }
 
@@ -173,13 +178,33 @@ async fn post_with_retry(
         };
 
         match client.send(&req).await {
-            Ok(_item) => {
-                let mut c = cache
-                    .lock()
-                    .map_err(|_| ClientError::Cache("lock".into()))?;
-                c.update_pending(client_id, "sent", None, 0)?;
-                return Ok(());
-            }
+            Ok(item) => match item.state {
+                OutboxState::Sent | OutboxState::Confirmed => {
+                    let mut c = cache
+                        .lock()
+                        .map_err(|_| ClientError::Cache("lock".into()))?;
+                    c.update_pending(client_id, "sent", None, 0)?;
+                    return Ok(());
+                }
+                OutboxState::Failed => {
+                    let msg = item
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "The message could not be sent.".into());
+                    let mut c = cache
+                        .lock()
+                        .map_err(|_| ClientError::Cache("lock".into()))?;
+                    c.update_pending(client_id, "failed", Some(&msg), 0)?;
+                    return Err(ClientError::Config(msg));
+                }
+                OutboxState::Queued | OutboxState::Sending => {
+                    let mut c = cache
+                        .lock()
+                        .map_err(|_| ClientError::Cache("lock".into()))?;
+                    c.update_pending(client_id, "sending", None, 0)?;
+                    return Ok(());
+                }
+            },
             Err(e) => {
                 if !e.is_retryable() {
                     let mut c = cache

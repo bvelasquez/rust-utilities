@@ -44,7 +44,15 @@ pub enum SyncStatus {
     Offline {
         error: String,
     },
+    /// Local apply failed. The same cursor is retried after backoff.
+    /// `error` is safe to show: it never includes message bodies.
+    Degraded {
+        error: String,
+    },
 }
+
+/// Shown while the server answers 503 `unavailable` or `/v1/info` is not ready.
+pub const STARTUP_STATUS: &str = "Server is starting up (initial scan)";
 
 #[derive(Debug, Clone)]
 pub enum SyncUpdate {
@@ -157,8 +165,25 @@ async fn run_loop(
         }
 
         if !protocol_checked {
-            match client.info().await {
-                Ok(info) => {
+            match client.info_with_readiness().await {
+                Ok((info, ready)) => {
+                    if !ready {
+                        let e = startup_error(None);
+                        if handle_sync_error(
+                            &client,
+                            e,
+                            &mut attempt,
+                            &opts,
+                            &updates_tx,
+                            &status,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                        {
+                            break 'outer;
+                        }
+                        continue;
+                    }
                     if let Err(e) = Client::check_protocol(&info) {
                         set_fatal(&updates_tx, &status, e.user_message());
                         break;
@@ -204,7 +229,6 @@ async fn run_loop(
 
         match client.sync(&query).await {
             Ok(resp) => {
-                attempt = 0;
                 if resp.reset {
                     if let Err(e) = handle_reset(&client, &cache, &resp, &updates_tx).await {
                         warn!(error = %e, "reset snapshot failed");
@@ -223,12 +247,24 @@ async fn run_loop(
                         }
                         continue;
                     }
-                } else {
-                    if let Err(e) = apply_delta(&cache, &resp, &updates_tx) {
-                        warn!(error = %e, "apply delta failed");
+                } else if let Err(e) = apply_delta(&cache, &resp, &updates_tx) {
+                    warn!(error = %e, "apply delta failed");
+                    if handle_apply_error(
+                        e,
+                        &mut attempt,
+                        &opts,
+                        &updates_tx,
+                        &status,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        break 'outer;
                     }
+                    continue;
                 }
 
+                attempt = 0;
                 let now = now_ms();
                 let _ = send_status(
                     &updates_tx,
@@ -267,12 +303,25 @@ async fn handle_reset(
 ) -> Result<()> {
     let mut all_chats = Vec::new();
     let mut before: Option<i64> = None;
-    loop {
-        let page = client.chats(100, before).await?;
+    let mut before_guid: Option<String> = None;
+    for _ in 0..10_000 {
+        let page = client.chats(100, before, before_guid.as_deref()).await?;
+        let page_len = page.chats.len();
         all_chats.extend(page.chats);
-        before = page.next_before;
-        if before.is_none() {
-            break;
+        match page.next_before {
+            None => break,
+            Some(ms) => {
+                if page_len == 0 {
+                    break;
+                }
+                let next_guid = page.next_before_guid.clone();
+                if before == Some(ms) && before_guid == next_guid {
+                    break;
+                }
+                before = Some(ms);
+                // Absent `next_before_guid` falls back to `before` alone.
+                before_guid = next_guid;
+            }
         }
     }
 
@@ -376,33 +425,106 @@ async fn handle_sync_error(
     *attempt += 1;
     let idx = (*attempt as usize)
         .saturating_sub(1)
-        .min(opts.backoff_schedule_secs.len() - 1);
-    let base = opts.backoff_schedule_secs[idx];
+        .min(opts.backoff_schedule_secs.len().saturating_sub(1));
+    let base = opts.backoff_schedule_secs.get(idx).copied().unwrap_or(1);
     let jitter = pseudo_jitter_ms(opts.jitter_ms);
-    let retry_in = base;
+    let startup = is_startup(&err);
+    let delay_ms = retry_delay_ms(&err, base, jitter);
+    let retry_in_secs = u32::try_from(delay_ms.div_ceil(1000)).unwrap_or(u32::MAX);
+    let shown = if startup {
+        STARTUP_STATUS.to_string()
+    } else {
+        err.user_message()
+    };
     let _ = send_status(
         updates_tx,
         status,
         SyncStatus::Reconnecting {
             attempt: *attempt,
-            retry_in_secs: retry_in,
-            error: Some(err.user_message()),
+            retry_in_secs,
+            error: Some(shown),
         },
     );
 
-    let sleep_ms = u64::from(retry_in) * 1000 + jitter;
-    let slept = tokio::time::timeout(
-        std::time::Duration::from_millis(sleep_ms),
-        shutdown_rx.changed(),
-    )
-    .await;
-    if slept.is_ok() && *shutdown_rx.borrow() {
+    wait_for_backoff(shutdown_rx, delay_ms).await
+}
+
+async fn handle_apply_error(
+    err: ClientError,
+    attempt: &mut u32,
+    opts: &SyncOpts,
+    updates_tx: &mpsc::UnboundedSender<SyncUpdate>,
+    status: &Arc<Mutex<SyncStatus>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    *attempt += 1;
+    let idx = (*attempt as usize)
+        .saturating_sub(1)
+        .min(opts.backoff_schedule_secs.len().saturating_sub(1));
+    let base = opts.backoff_schedule_secs.get(idx).copied().unwrap_or(1);
+    let jitter = pseudo_jitter_ms(opts.jitter_ms);
+    let delay_ms = u64::from(base).saturating_mul(1000).saturating_add(jitter);
+    let _ = send_status(
+        updates_tx,
+        status,
+        SyncStatus::Degraded {
+            error: apply_error_text(&err),
+        },
+    );
+    wait_for_backoff(shutdown_rx, delay_ms).await
+}
+
+/// One wait: either the backoff elapses, shutdown is signaled, or the
+/// shutdown sender is dropped (treated as shutdown). A dropped sender used to
+/// make `changed()` return immediately and the loop spin; a timeout used to
+/// be followed by a second sleep.
+async fn wait_for_backoff(shutdown_rx: &mut watch::Receiver<bool>, sleep_ms: u64) -> bool {
+    if *shutdown_rx.borrow() {
         return true;
     }
-    if slept.is_err() {
-        tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+    let sleep = tokio::time::sleep(std::time::Duration::from_millis(sleep_ms));
+    tokio::pin!(sleep);
+    tokio::select! {
+        _ = &mut sleep => false,
+        changed = shutdown_rx.changed() => match changed {
+            Ok(()) => *shutdown_rx.borrow(),
+            Err(_) => true,
+        },
     }
-    false
+}
+
+fn is_startup(err: &ClientError) -> bool {
+    matches!(err, ClientError::Api(api) if api.code() == tm_proto::ErrorCode::Unavailable)
+}
+
+fn startup_error(retry_after_ms: Option<u64>) -> ClientError {
+    let mut api = tm_proto::ApiError::new(tm_proto::ErrorCode::Unavailable, STARTUP_STATUS);
+    if let Some(ms) = retry_after_ms {
+        api = api.with_retry_after_ms(ms);
+    }
+    ClientError::Api(api)
+}
+
+fn retry_delay_ms(err: &ClientError, base_secs: u32, jitter_ms: u64) -> u64 {
+    if let ClientError::Api(api) = err {
+        if api.code() == tm_proto::ErrorCode::Unavailable {
+            if let Some(ms) = api.error.retry_after_ms {
+                return ms;
+            }
+        }
+    }
+    u64::from(base_secs)
+        .saturating_mul(1000)
+        .saturating_add(jitter_ms)
+}
+
+/// Status text for a local apply failure. Cache errors keep their detail out
+/// of the UI so a stored message body cannot leak into the status line.
+fn apply_error_text(err: &ClientError) -> String {
+    match err {
+        ClientError::Cache(_) => "A local storage error occurred.".into(),
+        other => other.user_message(),
+    }
 }
 
 fn set_fatal(
@@ -447,12 +569,92 @@ fn pseudo_jitter_ms(cap: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::{mpsc, watch};
+
     use super::*;
+    use super::{
+        apply_error_text, handle_apply_error, is_startup, retry_delay_ms, startup_error,
+        wait_for_backoff,
+    };
+    use crate::error::ClientError;
 
     #[test]
     fn backoff_schedule_default() {
         let o = SyncOpts::default();
         assert_eq!(o.wait_secs, 25);
         assert_eq!(o.backoff_schedule_secs.len(), 6);
+    }
+
+    #[test]
+    fn apply_error_text_omits_message_body() {
+        let err = ClientError::Cache("failed to store message body: hello secret".into());
+        let text = apply_error_text(&err);
+        assert_eq!(text, "A local storage error occurred.");
+        assert!(!text.contains("hello secret"));
+    }
+
+    #[test]
+    fn unavailable_uses_retry_after_delay() {
+        let err = startup_error(Some(1500));
+        assert!(is_startup(&err));
+        assert_eq!(retry_delay_ms(&err, 30, 500), 1500);
+    }
+
+    #[tokio::test]
+    async fn backoff_waits_once() {
+        let (_tx, mut rx) = watch::channel(false);
+        let start = tokio::time::Instant::now();
+        let shutdown = wait_for_backoff(&mut rx, 80).await;
+        let elapsed = start.elapsed();
+        assert!(!shutdown);
+        assert!(elapsed >= std::time::Duration::from_millis(70));
+        assert!(elapsed < std::time::Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn dropped_shutdown_sender_is_shutdown() {
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        let start = tokio::time::Instant::now();
+        assert!(wait_for_backoff(&mut rx, 10_000).await);
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn apply_error_sets_degraded_without_body() {
+        let status = Arc::new(Mutex::new(SyncStatus::Online { last_sync_ms: 1 }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_shut_tx, mut shut_rx) = watch::channel(false);
+        let opts = SyncOpts {
+            backoff_schedule_secs: vec![0],
+            jitter_ms: 0,
+            ..SyncOpts::default()
+        };
+        let mut attempt = 0;
+        let err = ClientError::Cache("failed to store message body: hello secret".into());
+        let stop = handle_apply_error(err, &mut attempt, &opts, &tx, &status, &mut shut_rx).await;
+        assert!(!stop);
+        let current = status.lock().unwrap().clone();
+        match current {
+            SyncStatus::Degraded { error } => {
+                assert_eq!(error, "A local storage error occurred.");
+                assert!(!error.contains("hello secret"));
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_backoff_returns_early() {
+        let (tx, mut rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx.send(true);
+        });
+        let start = tokio::time::Instant::now();
+        assert!(wait_for_backoff(&mut rx, 5_000).await);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
     }
 }

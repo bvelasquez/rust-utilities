@@ -166,16 +166,23 @@ pub fn from_client(err: ClientError) -> CliError {
 /// Every chat, newest first, following `next_before` until the server is done.
 pub async fn fetch_all_chats(client: &Client) -> Result<Vec<Chat>, CliError> {
     let mut out = Vec::new();
-    let mut before: Option<i64> = None;
+    let mut cursor: Option<(i64, Option<String>)> = None;
     for _ in 0..10_000 {
-        let page = client.chats(200, before).await.map_err(from_client)?;
+        let (before, before_guid) = match &cursor {
+            Some((b, g)) => (Some(*b), g.as_deref()),
+            None => (None, None),
+        };
+        let page = client
+            .chats(200, before, before_guid)
+            .await
+            .map_err(from_client)?;
         if page.chats.is_empty() {
             break;
         }
-        let next = page.next_before;
+        let next = page.next_before.map(|b| (b, page.next_before_guid.clone()));
         out.extend(page.chats);
         match next {
-            Some(cursor) if before != Some(cursor) => before = Some(cursor),
+            Some(n) if cursor.as_ref() != Some(&n) => cursor = Some(n),
             _ => break,
         }
     }
@@ -188,24 +195,28 @@ pub async fn fetch_chats(client: &Client, limit: u32) -> Result<Vec<Chat>, CliEr
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let mut before: Option<i64> = None;
+    let mut cursor: Option<(i64, Option<String>)> = None;
     for _ in 0..10_000 {
         if out.len() as u32 >= limit {
             break;
         }
         let page_limit = (limit - out.len() as u32).clamp(1, 200);
+        let (before, before_guid) = match &cursor {
+            Some((b, g)) => (Some(*b), g.as_deref()),
+            None => (None, None),
+        };
         let page = client
-            .chats(page_limit, before)
+            .chats(page_limit, before, before_guid)
             .await
             .map_err(from_client)?;
         if page.chats.is_empty() {
             break;
         }
-        let next = page.next_before;
+        let next = page.next_before.map(|b| (b, page.next_before_guid.clone()));
         out.extend(page.chats);
         match next {
-            Some(cursor) if before != Some(cursor) && (out.len() as u32) < limit => {
-                before = Some(cursor);
+            Some(n) if cursor.as_ref() != Some(&n) && (out.len() as u32) < limit => {
+                cursor = Some(n);
             }
             _ => break,
         }

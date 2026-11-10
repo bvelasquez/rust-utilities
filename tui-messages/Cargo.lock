@@ -2365,6 +2365,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
+ "tm-client",
  "tm-proto",
  "tokio",
  "tokio-util",

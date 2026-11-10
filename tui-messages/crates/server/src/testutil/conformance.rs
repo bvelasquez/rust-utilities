@@ -26,6 +26,7 @@ pub fn run_all(make: &dyn Fn() -> Box<dyn Store>) {
     delete_unknown_is_noop(make);
     events_after_respects_cursor_and_limit(make);
     list_chats_order_and_paging(make);
+    list_chats_tied_activity_pages(make);
     list_messages_paging_ascending(make);
     find_direct_chat_matches_handle(make);
     outbox_create_is_idempotent(make);
@@ -36,6 +37,7 @@ pub fn run_all(make: &dyn Fn() -> Box<dyn Store>) {
     rebuild_resets_epoch_and_seq(make);
     subscribe_notifies_on_append(make);
     meta_roundtrip(make);
+    sync_bounds_matches_parts(make);
 }
 
 /// `seq` starts at 1, stays gapless across batches, and unknown deletes do not
@@ -253,22 +255,84 @@ pub fn list_chats_order_and_paging(make: &dyn Fn() -> Box<dyn Store>) {
 
     let (page, next) = must(store.list_chats(None, 2), "page 1");
     assert_eq!(guids(&page), vec!["m", "a"]);
-    assert_eq!(next, Some(40), "next_before is the last row's activity");
+    assert_eq!(
+        next,
+        Some((40, "a".to_string())),
+        "next cursor is the last row"
+    );
 
-    let (page, next) = must(store.list_chats(Some(40), 2), "page 2");
+    let (page, next) = must(store.list_chats(Some((40, "a".to_string())), 2), "page 2");
     assert_eq!(
         guids(&page),
-        vec!["c", "z"],
-        "before_ms is strict <, so the rest of the 40 tie (b) is not on this page"
+        vec!["b", "c"],
+        "same activity continues at the next guid, then older chats"
     );
-    assert!(next.is_none(), "last page");
+    assert_eq!(next, Some((30, "c".to_string())));
 
-    let (page, _) = must(store.list_chats(Some(50), 10), "exclude top");
+    let (page, _) = must(
+        store.list_chats(Some((50, String::new())), 10),
+        "exclude top",
+    );
     assert_eq!(
         guids(&page),
         vec!["a", "b", "c", "z"],
         "activity equal to before_ms is excluded"
     );
+
+    let (legacy, legacy_next) = must(
+        store.list_chats(Some((40, String::new())), 2),
+        "legacy before without guid",
+    );
+    assert_eq!(
+        guids(&legacy),
+        vec!["c", "z"],
+        "empty guid stays a strict timestamp cut and skips the rest of the tie"
+    );
+    assert!(legacy_next.is_none());
+}
+
+/// More than `limit` chats share one `last_activity_ms` and still page through.
+pub fn list_chats_tied_activity_pages(make: &dyn Fn() -> Box<dyn Store>) {
+    let store = make();
+    let changes = ["a", "b", "c", "d", "e"]
+        .into_iter()
+        .map(|guid| EventData::ChatUpsert {
+            chat: sample_chat(guid, 7),
+        })
+        .collect();
+    must(store.append(changes), "seed ties");
+
+    let (page, next) = must(store.list_chats(None, 2), "page 1");
+    assert_eq!(guids(&page), vec!["a", "b"]);
+    assert_eq!(next, Some((7, "b".to_string())));
+
+    let (page, next) = must(store.list_chats(next, 2), "page 2");
+    assert_eq!(guids(&page), vec!["c", "d"]);
+    assert_eq!(next, Some((7, "d".to_string())));
+
+    let (page, next) = must(store.list_chats(next, 2), "page 3");
+    assert_eq!(guids(&page), vec!["e"]);
+    assert!(next.is_none(), "exhausted");
+}
+
+/// `sync_bounds` agrees with the individual reads on one store.
+pub fn sync_bounds_matches_parts(make: &dyn Fn() -> Box<dyn Store>) {
+    let store = make();
+    let bounds = must(store.sync_bounds(), "empty");
+    assert_eq!(bounds.epoch, store.epoch());
+    assert_eq!(bounds.head, 0);
+    assert_eq!(bounds.oldest, 1);
+    must(
+        store.append(vec![EventData::ChatUpsert {
+            chat: sample_chat("c", 1),
+        }]),
+        "one",
+    );
+    let bounds = must(store.sync_bounds(), "after append");
+    assert_eq!(bounds.epoch, store.epoch());
+    assert_eq!(bounds.head, must(store.head_seq(), "head"));
+    assert_eq!(bounds.oldest, must(store.oldest_seq(), "oldest"));
+    assert_eq!(bounds.head, 1);
 }
 
 /// Messages come back ascending. The cursor is the oldest row of the previous page.

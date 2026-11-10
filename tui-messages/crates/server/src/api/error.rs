@@ -22,7 +22,8 @@ impl ApiErrorResponse {
     }
 
     pub fn spawn_join(err: tokio::task::JoinError) -> Self {
-        Self::internal(format!("task join error: {err}"))
+        tracing::error!(error = %err, "blocking task failed to join");
+        Self::internal("internal error")
     }
 }
 
@@ -35,7 +36,10 @@ impl IntoResponse for ApiErrorResponse {
         if self.0.code() == tm_proto::ErrorCode::Unauthorized {
             headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        if self.0.code() == tm_proto::ErrorCode::RateLimited {
+        if matches!(
+            self.0.code(),
+            tm_proto::ErrorCode::RateLimited | tm_proto::ErrorCode::Unavailable
+        ) {
             if let Some(ms) = self.0.error.retry_after_ms {
                 let secs = ms.div_ceil(1000).max(1);
                 if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {

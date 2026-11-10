@@ -36,7 +36,7 @@ the network layer (Tailscale/WireGuard) or by TLS in front of the server
 | `rate_limited` | 429 | too many attempts; honor `retry_after_ms` |
 | `internal` | 500 | server bug |
 | `not_implemented` | 501 | reserved feature |
-| `unavailable` | 503 | e.g. chat.db unreadable |
+| `unavailable` | 503 | initial cache scan still running, or chat.db unreadable. Retryable: honor `Retry-After` and `retry_after_ms` (the server uses 2 seconds during the initial scan) |
 
 ## 2. Data model
 
@@ -109,10 +109,12 @@ is set. If a `sent` item is never matched it stays `sent`; the normal
 ## 3. Endpoints
 
 ### `GET /v1/info` (no auth, minimal)
-Returns `name`, `server_id`, `version`, `protocol`, `pairing_open`. With a valid
-token it additionally returns `capabilities` (e.g. `send.text`,
-`sync.longpoll`, `pairing`), `epoch` and `head`. Clients use the minimal form
-to verify a server before pairing.
+Returns `name`, `server_id`, `version`, `protocol`, `pairing_open`, and
+`ready`. With a valid token it additionally returns `capabilities` (e.g.
+`send.text`, `sync.longpoll`, `pairing`), `epoch` and `head`. Clients use the
+minimal form to verify a server before pairing. `ready` is false while the
+initial chat.db scan is still filling the cache. `GET /v1/info` stays
+available either way.
 
 ### `POST /v1/pair` (no auth)
 Body `{"code":"K7QX-92MF","device_name":"beast-pc-linux"}`. Codes are 8 chars of
@@ -126,16 +128,24 @@ is shown only once and stored hashed on the server.
 List paired devices (`current:true` marks the caller) and revoke one. A device
 may revoke itself. Revoked tokens get `401 unauthorized`.
 
-### `GET /v1/chats?limit=&before=`
-Chats ordered by `last_activity_ms` descending. `limit` 1..=200 (default 100).
-`before` is a `last_activity_ms` value from `next_before`. Response
-`{"epoch","cursor","chats":[…],"next_before"}`. `cursor` is the event head when
-the page was produced.
+### `GET /v1/chats?limit=&before=&before_guid=`
+Chats ordered by `last_activity_ms` descending, then `guid` ascending.
+`limit` 1..=200 (default 100). `before` is a `last_activity_ms` from
+`next_before`. `before_guid` is the companion from `next_before_guid`; together
+they mean `(last_activity_ms < before) OR (last_activity_ms = before AND guid >
+before_guid)`. `before` alone (no `before_guid`) stays the older strict
+`last_activity_ms < before` cut, which skips the rest of a timestamp tie.
+Response `{"epoch","cursor","chats":[…],"next_before","next_before_guid"}`.
+`cursor` is the event head when the page was produced. Both next fields are
+omitted when the list is exhausted. Until `ready` is true this endpoint
+returns `503 unavailable` with `Retry-After`.
 
 ### `GET /v1/chats/{guid}/messages?limit=&before=`
 The newest `limit` (1..=200, default 50) messages older than `before` (opaque
 token from `next_before`), returned ascending by time. Response
-`{"chat_guid","messages":[…],"next_before"}`. URL-encode the GUID.
+`{"chat_guid","messages":[…],"next_before"}`. URL-encode the GUID. A `before`
+token that is not `{sent_ms}:{guid}` is `400 bad_request`. Until `ready` is
+true this endpoint returns `503 unavailable` with `Retry-After`.
 
 ### `GET /v1/sync?cursor=&epoch=&wait=&limit=`
 The heart of the protocol. A cursor-based, ordered event feed.
@@ -144,6 +154,10 @@ The heart of the protocol. A cursor-based, ordered event feed.
 - `epoch`: epoch of the client's cache (omit when fresh).
 - `wait`: long-poll up to N seconds (max 60) if there are no events yet; `0`
   or omitted returns immediately. Pure polling clients simply use `wait=0`.
+  The server subscribes to new events before the first read, so an append that
+  lands during that call is not lost. A device revoked while a long-poll is
+  waiting is re-checked when the call wakes and then gets `401`. Until `ready`
+  is true the endpoint returns `503 unavailable` with `Retry-After`.
 - `limit`: 1..=1000, default 500.
 
 Response `{"epoch","events":[…],"next_cursor","has_more","reset"}`:
@@ -164,7 +178,11 @@ applied strictly in `seq` order; applying an event twice must be safe.
 Body `{"client_id":"<uuid>","chat_guid":"…","text":"hi"}` or with `"to":"+1555…"`
 instead of `chat_guid` (exactly one). Returns `202` with an OutboxItem
 (`queued`). **Idempotent on `client_id`**: re-posting the same `client_id` with
-the same body returns the existing item (`200`); with a different body `409`.
+the same requested body returns the existing item (`200`); with a different
+body `409`. The comparison uses the requested `text` and the requested target
+(`chat_guid` or `to`), not a `chat_guid` the server resolved from `to`. A retry
+after that send created the chat is still the same body. `text`, `chat_guid`,
+`to`, and `client_id` must not contain NUL bytes (`400`).
 Progress is observable through `outbox.update` events in `/v1/sync` or by
 `GET /v1/outbox/{client_id}`. The resulting message arrives as a
 `message.upsert` with `client_id` set.

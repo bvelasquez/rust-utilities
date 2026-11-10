@@ -28,6 +28,7 @@ pub fn default_device_name() -> String {
 }
 
 pub async fn pair(link: &TmLink, code: &str, device_name: &str) -> Result<Config> {
+    super::warn_plaintext_http_once(&link.base_url());
     let _probe = probe::probe(link).await?;
     let normalized = normalize_code(code)
         .ok_or_else(|| ClientError::Network("Enter a pairing code like XXXX-XXXX.".into()))?;

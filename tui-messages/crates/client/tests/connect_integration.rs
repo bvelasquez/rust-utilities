@@ -34,6 +34,7 @@ async fn info() -> Json<Info> {
         capabilities: vec![],
         epoch: None,
         head: None,
+        ready: true,
     })
 }
 
@@ -47,6 +48,7 @@ async fn info_auth() -> Json<Info> {
         capabilities: vec!["sync".into()],
         epoch: Some("epoch-1".into()),
         head: Some(1),
+        ready: true,
     })
 }
 
@@ -173,6 +175,7 @@ async fn protocol_mismatch() {
             capabilities: vec![],
             epoch: None,
             head: None,
+            ready: true,
         })
     }
     let router = Router::new().route("/v1/info", get(bad_proto));
@@ -198,6 +201,7 @@ async fn discovery_probe_two_servers() {
             capabilities: vec![],
             epoch: None,
             head: None,
+            ready: true,
         })
     }
 

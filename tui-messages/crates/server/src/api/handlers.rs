@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Path, Query, Request, State,
+    },
     http::StatusCode,
     response::IntoResponse,
     Json,
@@ -16,13 +19,14 @@ use tm_proto::{
     PairRequest, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
 };
 
-use crate::store::{OutboxCreate, Store};
+use crate::store::{OutboxCreate, Store, INGEST_WATERMARK_META};
 
 use super::error::ApiErrorResponse;
 use super::middleware::current_device;
 use super::state::ApiState;
 use super::util::{
     self, auth_call, bad_request, client_key, conflict, not_found, not_implemented, store_call,
+    unauthorized, unavailable,
 };
 
 const DEFAULT_CHATS_LIMIT: u32 = 100;
@@ -55,12 +59,14 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
         let a = state.auth.clone();
         auth_call(a, |auth| Ok(auth.pairing_open())).await?
     };
+    let ready = cache_ready(state).await?;
     let mut info = Info {
         name,
         server_id,
         version: state.version.to_string(),
         protocol: PROTOCOL_VERSION,
         pairing_open,
+        ready,
         capabilities: vec![],
         epoch: None,
         head: None,
@@ -145,23 +151,60 @@ pub struct ChatsQuery {
     pub limit: Option<u32>,
     #[serde(default)]
     pub before: Option<i64>,
+    #[serde(default)]
+    pub before_guid: Option<String>,
+}
+
+async fn cache_ready(state: &ApiState) -> Result<bool, ApiErrorResponse> {
+    let Some(health) = state.health.clone() else {
+        // No ingestor is attached (tests, or a cache used on its own).
+        return Ok(true);
+    };
+    let store = Arc::clone(&state.store);
+    let watermark = store_call(store, |s| s.meta_get(INGEST_WATERMARK_META)).await?;
+    if watermark.is_some() {
+        return Ok(true);
+    }
+    let snap = health.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    Ok(snap.ok && snap.last_sync_ms.is_some())
+}
+
+async fn ensure_ready(state: &ApiState) -> Result<(), ApiErrorResponse> {
+    if cache_ready(state).await? {
+        Ok(())
+    } else {
+        Err(unavailable("initial sync has not finished"))
+    }
 }
 
 pub async fn get_chats(
     State(state): State<ApiState>,
-    Query(q): Query<ChatsQuery>,
+    q: Result<Query<ChatsQuery>, QueryRejection>,
 ) -> Result<Json<ChatsPage>, ApiErrorResponse> {
+    let Query(q) = q.map_err(|_| bad_request("invalid query"))?;
+    ensure_ready(&state).await?;
     let limit = chats_limit(q.limit);
     let store = Arc::clone(&state.store);
     let epoch = store_call(store.clone(), |s| Ok(s.epoch())).await?;
     let head = store_call(store.clone(), |s| s.head_seq()).await?;
-    let before = q.before;
-    let (chats, next_before) = store_call(store, move |s| s.list_chats(before, limit)).await?;
+    let before_guid = q.before_guid.filter(|g| !g.is_empty());
+    let before = match (q.before, before_guid) {
+        (Some(ms), Some(guid)) => Some((ms, guid)),
+        (Some(ms), None) => Some((ms, String::new())),
+        (None, Some(_)) => return Err(bad_request("before_guid requires before")),
+        (None, None) => None,
+    };
+    let (chats, next) = store_call(store, move |s| s.list_chats(before, limit)).await?;
+    let (next_before, next_before_guid) = match next {
+        Some((ms, guid)) => (Some(ms), Some(guid)),
+        None => (None, None),
+    };
     Ok(Json(ChatsPage {
         epoch,
         cursor: head,
         chats,
         next_before,
+        next_before_guid,
     }))
 }
 
@@ -176,8 +219,10 @@ pub struct MessagesQuery {
 pub async fn get_chat_messages(
     State(state): State<ApiState>,
     Path(guid): Path<String>,
-    Query(q): Query<MessagesQuery>,
+    q: Result<Query<MessagesQuery>, QueryRejection>,
 ) -> Result<Json<MessagesPage>, ApiErrorResponse> {
+    let Query(q) = q.map_err(|_| bad_request("invalid query"))?;
+    ensure_ready(&state).await?;
     let limit = messages_limit(q.limit);
     let store = Arc::clone(&state.store);
     let exists = store_call(store.clone(), {
@@ -231,24 +276,41 @@ async fn load_sync_page(
     Ok((events, next_cursor, has_more))
 }
 
+async fn token_still_valid(state: &ApiState, token: &str) -> Result<bool, ApiErrorResponse> {
+    let auth = state.auth.clone();
+    let token = token.to_string();
+    auth_call(auth, move |auth| Ok(auth.authenticate(&token).is_some())).await
+}
+
 pub async fn get_sync(
     State(state): State<ApiState>,
-    Query(query): Query<SyncQuery>,
+    query: Result<Query<SyncQuery>, QueryRejection>,
+    req: Request,
 ) -> Result<Json<SyncResponse>, ApiErrorResponse> {
+    let Query(query) = query.map_err(|_| bad_request("invalid query"))?;
+    ensure_ready(&state).await?;
+    let token = util::bearer_token(req.headers()).ok_or_else(unauthorized)?;
     let cursor = query.cursor;
     let limit = query.effective_limit() as usize;
     let wait_secs = query.effective_wait_secs();
 
     let store = Arc::clone(&state.store);
-    let epoch = store_call(store.clone(), |s| Ok(s.epoch())).await?;
-    let head = store_call(store.clone(), |s| s.head_seq()).await?;
-    let oldest = store_call(store.clone(), |s| s.oldest_seq()).await?;
+    // Subscribe first so an append between the snapshot and the wait cannot
+    // be missed (watch only wakes receivers that already exist).
+    let mut rx = store_call(Arc::clone(&store), |s| Ok(s.subscribe())).await?;
+    let bounds = store_call(Arc::clone(&store), |s| s.sync_bounds()).await?;
 
-    if sync_needs_reset(&epoch, query.epoch.as_deref(), cursor, head, oldest) {
+    if sync_needs_reset(
+        &bounds.epoch,
+        query.epoch.as_deref(),
+        cursor,
+        bounds.head,
+        bounds.oldest,
+    ) {
         return Ok(Json(SyncResponse {
-            epoch,
+            epoch: bounds.epoch,
             events: vec![],
-            next_cursor: head,
+            next_cursor: bounds.head,
             has_more: false,
             reset: true,
         }));
@@ -257,7 +319,7 @@ pub async fn get_sync(
     let (events, next_cursor, has_more) = load_sync_page(&store, cursor, limit).await?;
     if !events.is_empty() || wait_secs == 0 {
         return Ok(Json(SyncResponse {
-            epoch,
+            epoch: bounds.epoch,
             events,
             next_cursor,
             has_more,
@@ -265,10 +327,6 @@ pub async fn get_sync(
         }));
     }
 
-    let mut rx = {
-        let store = Arc::clone(&store);
-        store_call(store, |s| Ok(s.subscribe())).await?
-    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs as u64);
 
     loop {
@@ -286,20 +344,22 @@ pub async fn get_sync(
             }
         }
 
-        let epoch_now = store_call(Arc::clone(&store), |s| Ok(s.epoch())).await?;
-        let head_now = store_call(Arc::clone(&store), |s| s.head_seq()).await?;
-        let oldest_now = store_call(Arc::clone(&store), |s| s.oldest_seq()).await?;
+        if !token_still_valid(&state, &token).await? {
+            return Err(unauthorized());
+        }
+
+        let bounds = store_call(Arc::clone(&store), |s| s.sync_bounds()).await?;
         if sync_needs_reset(
-            &epoch_now,
+            &bounds.epoch,
             query.epoch.as_deref(),
             cursor,
-            head_now,
-            oldest_now,
+            bounds.head,
+            bounds.oldest,
         ) {
             return Ok(Json(SyncResponse {
-                epoch: epoch_now,
+                epoch: bounds.epoch,
                 events: vec![],
-                next_cursor: head_now,
+                next_cursor: bounds.head,
                 has_more: false,
                 reset: true,
             }));
@@ -308,7 +368,7 @@ pub async fn get_sync(
         let (events, next_cursor, has_more) = load_sync_page(&store, cursor, limit).await?;
         if !events.is_empty() {
             return Ok(Json(SyncResponse {
-                epoch: epoch_now,
+                epoch: bounds.epoch,
                 events,
                 next_cursor,
                 has_more,
@@ -318,7 +378,7 @@ pub async fn get_sync(
     }
 
     Ok(Json(SyncResponse {
-        epoch,
+        epoch: bounds.epoch,
         events: vec![],
         next_cursor: cursor,
         has_more: false,
@@ -326,44 +386,68 @@ pub async fn get_sync(
     }))
 }
 
+fn requested_target(value: &Option<String>) -> Option<String> {
+    value
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Idempotency compares the body the client sent. A `to` retry must still match
+/// after the server resolved (or later created) a `chat_guid`.
+fn same_requested_send(
+    existing: &OutboxItem,
+    requested_chat: &Option<String>,
+    requested_to: &Option<String>,
+    text: &str,
+) -> bool {
+    if existing.text != text {
+        return false;
+    }
+    match (requested_chat, requested_to) {
+        (Some(guid), None) => {
+            existing.to.is_none() && existing.chat_guid.as_deref() == Some(guid.as_str())
+        }
+        (None, Some(to)) => existing.to.as_deref() == Some(to.as_str()),
+        _ => false,
+    }
+}
+
 pub async fn post_messages(
     State(state): State<ApiState>,
-    Json(req): Json<SendRequest>,
+    body: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiErrorResponse> {
+    let Json(req) = body.map_err(|_| bad_request("invalid json body"))?;
     req.validate().map_err(ApiErrorResponse)?;
 
-    if let Some(ref g) = req.chat_guid {
+    let requested_chat = requested_target(&req.chat_guid);
+    let requested_to = requested_target(&req.to);
+
+    if let Some(ref guid) = requested_chat {
         let store = Arc::clone(&state.store);
-        let guid = g.clone();
+        let guid = guid.clone();
         let chat = store_call(store, move |s| s.get_chat(&guid)).await?;
         if chat.is_none() {
             return Err(not_found("chat not found"));
         }
     }
 
-    let to = req
-        .to
-        .as_ref()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
-    let mut chat_guid = req
-        .chat_guid
-        .clone()
-        .map(|g| g.trim().to_string())
-        .filter(|g| !g.is_empty());
-    if let Some(ref handle) = to {
-        let store = Arc::clone(&state.store);
-        let handle = handle.clone();
-        if let Some(guid) = store_call(store, move |s| s.find_direct_chat(&handle)).await? {
-            chat_guid = Some(guid);
+    let mut stored_chat = requested_chat.clone();
+    if stored_chat.is_none() {
+        if let Some(ref handle) = requested_to {
+            let store = Arc::clone(&state.store);
+            let handle = handle.clone();
+            if let Some(guid) = store_call(store, move |s| s.find_direct_chat(&handle)).await? {
+                stored_chat = Some(guid);
+            }
         }
     }
 
     let now = Utc::now().timestamp_millis();
     let item = OutboxItem {
         client_id: req.client_id.clone(),
-        chat_guid: chat_guid.clone(),
-        to: to.clone(),
+        chat_guid: stored_chat,
+        to: requested_to.clone(),
         text: req.text.clone(),
         state: OutboxState::Queued,
         message_guid: None,
@@ -382,9 +466,7 @@ pub async fn post_messages(
             Ok((StatusCode::ACCEPTED, Json(out)))
         }
         OutboxCreate::Existing(existing) => {
-            let same =
-                existing.text == req.text && existing.chat_guid == chat_guid && existing.to == to;
-            if same {
+            if same_requested_send(&existing, &requested_chat, &requested_to, &req.text) {
                 Ok((StatusCode::OK, Json(existing)))
             } else {
                 Err(conflict("client_id already used with a different body"))

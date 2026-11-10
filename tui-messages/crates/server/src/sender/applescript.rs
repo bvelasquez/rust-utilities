@@ -29,6 +29,9 @@ end run"#;
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
 
+const NO_IMESSAGE_FOR_NUMBER: &str =
+    "no iMessage account for this number (SMS/RCS fallback is not supported in v1)";
+
 pub(crate) fn script_args(target: &SendTarget, text: &str) -> (&'static str, Vec<String>) {
     match target {
         SendTarget::Chat(guid) => (SEND_TO_CHAT, vec![guid.clone(), text.to_string()]),
@@ -36,13 +39,28 @@ pub(crate) fn script_args(target: &SendTarget, text: &str) -> (&'static str, Vec
     }
 }
 
-pub(crate) fn classify_osascript_failure(code: Option<i32>, stderr: &str) -> SendError {
+/// argv passed to `osascript` (including `-e` and the script body), for tests.
+#[allow(dead_code)]
+pub(crate) fn osascript_argv(script: &str, args: &[String]) -> Vec<String> {
+    let mut argv = vec!["-e".to_string(), script.to_string()];
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+pub(crate) fn classify_osascript_failure(
+    code: Option<i32>,
+    stderr: &str,
+    target: &SendTarget,
+) -> SendError {
     let lower = stderr.to_ascii_lowercase();
     if code == Some(-1743) || stderr.contains("(-1743)") || lower.contains("not authorized") {
         return SendError::NotAuthorized;
     }
     if code == Some(-1728) || stderr.contains("(-1728)") || lower.contains("can't get chat") {
         return SendError::ChatNotFound;
+    }
+    if buddy_send_no_imessage(target, stderr) {
+        return SendError::Other(NO_IMESSAGE_FOR_NUMBER.into());
     }
     if code == Some(-600) || stderr.contains("(-600)") || lower.contains("isn't running") {
         return SendError::MessagesNotRunning;
@@ -53,23 +71,58 @@ pub(crate) fn classify_osascript_failure(code: Option<i32>, stderr: &str) -> Sen
     SendError::Other(sanitize_osascript_stderr(stderr))
 }
 
-fn sanitize_osascript_stderr(stderr: &str) -> String {
+fn buddy_send_no_imessage(target: &SendTarget, stderr: &str) -> bool {
+    let SendTarget::Handle(handle) = target else {
+        return false;
+    };
+    if !looks_like_phone(handle) {
+        return false;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("can't get buddy") || lower.contains("not found")
+}
+
+fn looks_like_phone(handle: &str) -> bool {
+    if handle.contains('@') {
+        return false;
+    }
+    let trimmed = handle.trim();
+    trimmed.starts_with('+') || trimmed.chars().any(|c| c.is_ascii_digit())
+}
+
+pub(crate) fn sanitize_osascript_stderr(stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
         return "Messages returned an error".to_string();
     }
     if trimmed.len() > 500 {
-        format!("{}…", &trimmed[..500])
+        let head = truncate_to_char_boundary(trimmed, 500);
+        format!("{head}…")
     } else {
         trimmed.to_string()
     }
 }
 
+fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[cfg(target_os = "macos")]
-pub(crate) async fn run_applescript_send(script: &str, args: &[String]) -> Result<(), SendError> {
+pub(crate) async fn run_applescript_send(
+    script: &str,
+    args: &[String],
+    target: &SendTarget,
+) -> Result<(), SendError> {
     let mut attempt = 0_u8;
     loop {
-        match run_once(script, args).await {
+        match run_once(script, args, target).await {
             Ok(()) => return Ok(()),
             Err(SendError::MessagesNotRunning) if attempt == 0 => {
                 if launch_messages_and_wait().await {
@@ -84,15 +137,18 @@ pub(crate) async fn run_applescript_send(script: &str, args: &[String]) -> Resul
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) async fn run_applescript_send(_script: &str, _args: &[String]) -> Result<(), SendError> {
+pub(crate) async fn run_applescript_send(
+    _script: &str,
+    _args: &[String],
+    _target: &SendTarget,
+) -> Result<(), SendError> {
     Err(SendError::Other("sending requires macOS".into()))
 }
 
 #[cfg(target_os = "macos")]
-async fn run_once(script: &str, args: &[String]) -> Result<(), SendError> {
+async fn run_once(script: &str, args: &[String], target: &SendTarget) -> Result<(), SendError> {
     let mut cmd = Command::new("osascript");
-    cmd.arg("-e").arg(script);
-    for arg in args {
+    for arg in osascript_argv(script, args) {
         cmd.arg(arg);
     }
     cmd.kill_on_drop(true);
@@ -109,7 +165,11 @@ async fn run_once(script: &str, args: &[String]) -> Result<(), SendError> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(classify_osascript_failure(output.status.code(), &stderr))
+    Err(classify_osascript_failure(
+        output.status.code(),
+        &stderr,
+        target,
+    ))
 }
 
 #[cfg(target_os = "macos")]

@@ -168,8 +168,12 @@ impl ContactsMap {
         if g.loaded_at.elapsed() < ttl {
             return false;
         }
-        g.map = load_map_from_disk();
+        let fresh = load_map_from_disk();
         g.loaded_at = Instant::now();
+        if fresh == g.map {
+            return false;
+        }
+        g.map = fresh;
         true
     }
 
@@ -237,5 +241,15 @@ mod tests {
         m.insert("+15551234567".into(), "Alex".into());
         let c = ContactsMap::from_map(m);
         assert_eq!(c.name_for("+15551234567").as_deref(), Some("Alex"));
+    }
+
+    #[test]
+    fn reload_returns_false_when_map_unchanged() {
+        let c = ContactsMap::empty();
+        if c.reload_if_stale(Duration::from_secs(0)) {
+            let head = c.len();
+            assert!(!c.reload_if_stale(Duration::from_secs(0)));
+            assert_eq!(c.len(), head);
+        }
     }
 }

@@ -157,7 +157,14 @@ pub async fn run(args: &ServeArgs, json: bool) -> anyhow::Result<()> {
     let auth = AuthStore::open(&data_dir)?;
     let ingest = ingest::spawn(Arc::clone(&store), IngestOptions::default());
 
-    let sender_impl: Arc<dyn Sender> = Arc::new(AppleScriptSender::new());
+    // `TMD_SENDER=dry-run` swaps in a recording mock so end-to-end tests never
+    // send real messages. Anything else (the default) uses Messages.app.
+    let sender_impl: Arc<dyn Sender> = if std::env::var("TMD_SENDER").as_deref() == Ok("dry-run") {
+        tracing::warn!("TMD_SENDER=dry-run: messages will NOT be sent");
+        Arc::new(crate::sender::MockSender::new())
+    } else {
+        Arc::new(AppleScriptSender::new())
+    };
     let send = sender::spawn_worker(Arc::clone(&store), Arc::clone(&sender_impl));
     let pending = sender::recover(store.as_ref())?;
     for id in pending {
@@ -218,7 +225,7 @@ pub async fn run(args: &ServeArgs, json: bool) -> anyhow::Result<()> {
 
     // LAN discovery (best effort; never fatal).
     let _mdns = match listen_addrs.first() {
-        Some(addr) => {
+        Some(addr) if crate::discovery::should_advertise(&listen_addrs) => {
             match crate::discovery::advertise(&server_name, &auth.server_id(), addr.port()) {
                 Ok(handle) => Some(handle),
                 Err(e) => {
@@ -227,7 +234,7 @@ pub async fn run(args: &ServeArgs, json: bool) -> anyhow::Result<()> {
                 }
             }
         }
-        None => None,
+        _ => None,
     };
 
     wait_for_shutdown().await;

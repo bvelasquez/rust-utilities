@@ -1,8 +1,17 @@
 mod api_common;
 
-use api_common::{auth_header, json_value, pair_device, setup};
+use std::sync::{Arc, Mutex};
+
+use api_common::{auth_header, json_value, pair_device, seed_chat, setup};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use tm_server::api::{router, ApiState};
+use tm_server::auth::AuthStore;
+use tm_server::ingest::IngestHealth;
+use tm_server::sender::{spawn_worker, MockSender, Sender};
+use tm_server::store::{Store, INGEST_WATERMARK_META};
+use tm_server::testutil::conformance::sample_chat;
+use tm_server::testutil::mem_store::MemStore;
 
 #[tokio::test]
 async fn reserved_endpoints_501() {
@@ -64,4 +73,137 @@ async fn gzip_when_accepted() {
             .and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
+}
+
+#[tokio::test]
+async fn not_ready_is_503_until_watermark_and_info_stays_up() {
+    let store = Arc::new(MemStore::new());
+    let auth = AuthStore::open_in_memory().unwrap();
+    let mock = Arc::new(MockSender::new());
+    let send = spawn_worker(store.clone() as Arc<dyn Store>, mock as Arc<dyn Sender>);
+    let health = Arc::new(Mutex::new(IngestHealth::default()));
+    let mut app = router(ApiState {
+        store: store.clone(),
+        auth: auth.clone(),
+        send,
+        health: Some(health),
+        version: "0.1.0-test",
+    });
+    let info = api_common::call(
+        &mut app,
+        Request::builder()
+            .uri("/v1/info")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(info.status(), StatusCode::OK);
+    let info_v = json_value(info).await;
+    assert_eq!(info_v["ready"], false);
+
+    let code = auth.create_pairing_code().unwrap();
+    let pair = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"code": code.code, "device_name": "wait"}).to_string(),
+        ))
+        .unwrap();
+    let paired = json_value(api_common::call(&mut app, pair).await).await;
+    let token = paired["token"].as_str().unwrap().to_string();
+    let auth_h = auth_header(&token);
+    let chats = api_common::call(
+        &mut app,
+        Request::builder()
+            .uri("/v1/chats")
+            .header(auth_h.0, auth_h.1.clone())
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(chats.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        chats
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    let body = json_value(chats).await;
+    assert_eq!(body["error"]["code"], "unavailable");
+    assert_eq!(body["error"]["retry_after_ms"], 2000);
+
+    store.meta_set(INGEST_WATERMARK_META, "1").unwrap();
+    let ready = api_common::call(
+        &mut app,
+        Request::builder()
+            .uri("/v1/info")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(json_value(ready).await["ready"], true);
+    let chats = api_common::call(
+        &mut app,
+        Request::builder()
+            .uri("/v1/chats")
+            .header(auth_h.0, auth_h.1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(chats.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bad_query_json_and_before_are_400() {
+    let mut test = setup();
+    let token = pair_device(&mut test, "c", None).await;
+    let auth_h = auth_header(&token);
+    seed_chat(&test.store, sample_chat("any;-;+1", 1));
+
+    let resp = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .uri("/v1/chats?limit=nope")
+            .header(auth_h.0, auth_h.1.clone())
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_value(resp).await["error"]["code"], "bad_request");
+
+    let resp = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(auth_h.0, auth_h.1.clone())
+            .header("content-type", "application/json")
+            .body(Body::from("{"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = json_value(resp).await;
+    assert_eq!(body["error"]["code"], "bad_request");
+    assert!(!body.to_string().contains("anyhow"));
+
+    let resp = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .uri("/v1/chats/any;-;+1/messages?before=not-a-token")
+            .header(auth_h.0, auth_h.1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = json_value(resp).await;
+    assert_eq!(body["error"]["code"], "bad_request");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("anyhow"));
+    assert!(message.contains("before"));
 }
