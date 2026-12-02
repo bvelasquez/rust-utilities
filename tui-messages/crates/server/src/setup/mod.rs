@@ -8,8 +8,9 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 use crate::agent_install::{
-    agent_loaded, agent_pid, install_agent, render_serve_args, restart_agent, stable_binary_path,
-    CommandRunner, RealCommandRunner,
+    agent_loaded, agent_pid, cli_shim_path, ensure_app_bundle_metadata, install_agent,
+    render_serve_args, restart_agent, stable_app_path, stable_binary_path, CommandRunner,
+    RealCommandRunner,
 };
 use crate::auth::AuthStore;
 use crate::checks::health::read as read_health;
@@ -23,6 +24,17 @@ const WAIT_DAEMON_SECS: u64 = 20;
 const PERM_POLL_MS: u64 = 2000;
 const PERM_TIMEOUT_MS: i64 = 180_000;
 
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub async fn run_setup(args: &SetupArgs, json: bool) -> anyhow::Result<()> {
     run_setup_inner(args, json, &RealCommandRunner).await
 }
@@ -32,6 +44,16 @@ pub(crate) async fn run_setup_inner<R: CommandRunner>(
     json: bool,
     runner: &R,
 ) -> anyhow::Result<()> {
+    // LaunchAgents live in the user `gui/<uid>` domain. Under `sudo`, uid is 0
+    // and `launchctl bootstrap gui/0` fails with "Domain does not support
+    // specified action" (125). TCC grants are also per-user / per-binary.
+    if running_as_root() {
+        anyhow::bail!(
+            "do not run `tmd setup` with sudo — install as your normal user \
+             (LaunchAgent + Full Disk Access / Automation belong to that account)"
+        );
+    }
+
     let data_dir = default_data_dir();
     let port = DEFAULT_SERVER_PORT;
     let mut steps: Vec<serde_json::Value> = Vec::new();
@@ -82,7 +104,11 @@ pub(crate) async fn run_setup_inner<R: CommandRunner>(
                 failed = true;
                 if !json {
                     println!("FAIL  LaunchAgent — {e}");
-                    println!("      Fix: check ~/Library/LaunchAgents and launchctl bootstrap");
+                    println!(
+                        "      Fix: run without sudo; remove a bad plist with \
+                         `rm ~/Library/LaunchAgents/{LAUNCH_AGENT_LABEL}.plist` \
+                         then `tmd setup` again"
+                    );
                 }
             }
         }
@@ -171,20 +197,34 @@ fn install_binary<R: CommandRunner>(
 /// Install `current` over `target` by writing `tmd.new` beside it, signing that
 /// file, then renaming it into place. Copying onto a running `tmd` truncates
 /// the live inode; rename swaps the directory entry instead.
+///
+/// On the default path this also wraps the binary in `~/Applications/tmd.app`
+/// (macOS Full Disk Access reliably lists app bundles, not bare CLI tools) and
+/// keeps `~/.local/bin/tmd` as a symlink for the shell.
 pub(crate) fn install_binary_at<R: CommandRunner>(
     runner: &R,
     json: bool,
     current: &Path,
     target: &Path,
 ) -> anyhow::Result<(bool, String)> {
+    let default_app_target = target == stable_binary_path();
+    if default_app_target {
+        ensure_app_bundle_metadata(&stable_app_path())?;
+    }
+
     if current == target {
-        codesign_best_effort(runner, target);
-        return Ok((true, "already at ~/.local/bin/tmd".to_string()));
+        codesign_app_or_bin(runner, target, default_app_target);
+        ensure_cli_shim(target)?;
+        return Ok((
+            true,
+            format!("already at {}", target.display()),
+        ));
     }
     if target.exists() {
         let same = fs::read(current).ok() == fs::read(target).ok();
         if same {
-            codesign_best_effort(runner, target);
+            codesign_app_or_bin(runner, target, default_app_target);
+            ensure_cli_shim(target)?;
             return Ok((true, "binary already installed (unchanged)".to_string()));
         }
     }
@@ -201,13 +241,52 @@ pub(crate) fn install_binary_at<R: CommandRunner>(
     }
     codesign_best_effort(runner, &staged);
     fs::rename(&staged, target)?;
+    codesign_app_or_bin(runner, target, default_app_target);
+    ensure_cli_shim(target)?;
     if !json {
         println!("PASS  Binary — installed to {}", target.display());
+        if default_app_target {
+            println!(
+                "      App wrapper: {} (add THIS to Full Disk Access, not ~/.local/bin/tmd)",
+                stable_app_path().display()
+            );
+        }
         println!(
             "      Note: after upgrading tmd, macOS may ask for permissions again — re-run tmd setup"
         );
     }
     Ok((true, format!("installed {}", target.display())))
+}
+
+fn ensure_cli_shim(target: &Path) -> anyhow::Result<()> {
+    let shim = cli_shim_path();
+    if let Some(parent) = shim.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Replace a previous real binary or stale symlink.
+    let _ = fs::remove_file(&shim);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, &shim)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(target, &shim)?;
+    }
+    Ok(())
+}
+
+fn codesign_app_or_bin<R: CommandRunner>(runner: &R, bin: &Path, as_app: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if as_app {
+            let app = stable_app_path();
+            let p = app.to_str().unwrap_or("");
+            let _ = runner.output("codesign", &["--force", "--deep", "--sign", "-", p]);
+            return;
+        }
+    }
+    codesign_best_effort(runner, bin);
 }
 
 fn codesign_best_effort<R: CommandRunner>(runner: &R, path: &Path) {

@@ -18,11 +18,64 @@ use crate::config::{default_data_dir, log_path, LAUNCH_AGENT_LABEL};
 const PATH_ENV: &str =
     "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/Applications/Tailscale.app/Contents/MacOS";
 
-/// Stable install path for the `tmd` binary.
+/// App bundle used for Full Disk Access / Automation. Plain CLI binaries in
+/// `~/.local/bin` are often silently dropped from the FDA list on recent macOS;
+/// an `.app` with a real `CFBundleIdentifier` shows up reliably.
+///
+/// Installed under `/Applications` (the folder Finder's sidebar opens), not
+/// `~/Applications`, which is easy to miss.
+pub fn stable_app_path() -> PathBuf {
+    PathBuf::from("/Applications/tmd.app")
+}
+
+/// Stable install path for the `tmd` binary (inside the app bundle).
 pub fn stable_binary_path() -> PathBuf {
+    stable_app_path().join("Contents/MacOS/tmd")
+}
+
+/// Shell-facing shim so `tmd` on `PATH` still works after install.
+pub fn cli_shim_path() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local/bin/tmd")
+}
+
+/// Write `Contents/Info.plist` (and `PkgInfo`) for the app wrapper.
+pub fn ensure_app_bundle_metadata(app: &Path) -> io::Result<()> {
+    let contents = app.join("Contents");
+    fs::create_dir_all(contents.join("MacOS"))?;
+    let info = contents.join("Info.plist");
+    // Use a normal string so `\t` becomes real tabs (raw strings leave `\t` literal).
+    let plist = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+\t<key>CFBundleDevelopmentRegion</key>\n\
+\t<string>en</string>\n\
+\t<key>CFBundleExecutable</key>\n\
+\t<string>tmd</string>\n\
+\t<key>CFBundleIdentifier</key>\n\
+\t<string>com.tui-messages.tmd</string>\n\
+\t<key>CFBundleInfoDictionaryVersion</key>\n\
+\t<string>6.0</string>\n\
+\t<key>CFBundleName</key>\n\
+\t<string>tmd</string>\n\
+\t<key>CFBundlePackageType</key>\n\
+\t<string>APPL</string>\n\
+\t<key>CFBundleShortVersionString</key>\n\
+\t<string>0.1.0</string>\n\
+\t<key>CFBundleVersion</key>\n\
+\t<string>0.1.0</string>\n\
+\t<key>LSMinimumSystemVersion</key>\n\
+\t<string>13.0</string>\n\
+\t<key>NSHighResolutionCapable</key>\n\
+\t<true/>\n\
+</dict>\n\
+</plist>\n";
+    fs::write(&info, plist)?;
+    fs::write(contents.join("PkgInfo"), b"APPL????")?;
+    Ok(())
 }
 
 pub fn launch_agent_plist_path() -> PathBuf {

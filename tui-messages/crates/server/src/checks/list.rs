@@ -208,7 +208,10 @@ fn ingest_checks(out: &mut Vec<CheckItem>, h: &HealthFile) {
         out.push(fail(
             "Full Disk Access (ingest)",
             &err,
-            Some("System Settings → Privacy → Full Disk Access → enable tmd (~/.local/bin/tmd)"),
+            Some(
+                "System Settings → Privacy → Full Disk Access → enable /Applications/tmd.app \
+                 (the .app wrapper — bare ~/.local/bin/tmd often will not appear in the list)",
+            ),
         ));
     }
 }
