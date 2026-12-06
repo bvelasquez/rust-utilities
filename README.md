@@ -1,13 +1,14 @@
 # rust-utilities
 
-A collection of small, focused Rust CLIs for day-to-day development workflows: keeping git repos tidy, backing up local secrets safely, and generating App Store marketing screenshots.
+A collection of small, focused Rust CLIs and TUIs for day-to-day workflows: keeping git repos tidy, backing up local secrets, App Store screenshots, ads/email/LLM ops — and reading your Mac’s iMessage inbox from Linux over Tailscale.
 
-Each tool lives in its own crate, builds independently, and is designed for both interactive use and automation (`--json`, `--strict`, non-interactive flags).
+Each tool lives in its own crate (or workspace), builds independently, and is designed for both interactive use and automation (`--json`, `--strict`, non-interactive flags).
 
 ## Tools
 
 | Tool | What it does |
 |------|----------------|
+| [**tui-messages**](./tui-messages/) | iMessage/SMS in the terminal — Mac host (`tmd`) + remote ratatui client (`tm`) over Tailscale. |
 | [**git-sweep**](./git-sweep/) | Scan a projects folder for git repos with uncommitted or unpushed work. Optionally stage, commit, and push across many repos at once. |
 | [**secret-sweep**](./secret-sweep/) | Find local-only secrets and dotfiles across your projects, warn about credentials committed to git, and back everything up into an encrypted `.svault` archive. |
 | [**storeshots**](./storeshots/) | Turn raw iOS simulator captures into polished App Store screenshots with headlines, AI backgrounds, and a photoreal iPhone frame. |
@@ -28,6 +29,7 @@ Each tool lives in its own crate, builds independently, and is designed for both
 Build a single tool:
 
 ```bash
+cd tui-messages && make install   # Mac: tmd + tm; then run tmd setup
 cd git-sweep && cargo build --release
 cd secret-sweep && cargo build --release
 cd storeshots && cargo build --release
@@ -37,9 +39,10 @@ cd disk-sweep && cargo build --release
 cd mail-sweep && cargo build --release
 ```
 
-Binaries land in each crate’s `target/release/` directory. Add them to your `PATH`, or install with:
+Binaries land in each crate’s `target/release/` directory (or `~/.local/bin` for tui-messages). Add them to your `PATH`, or install with:
 
 ```bash
+# tui-messages is a workspace — use make install / make install-client (see its README)
 cargo install --path git-sweep
 cargo install --path secret-sweep
 cargo install --path storeshots
@@ -104,12 +107,21 @@ mail-sweep process --dry-run --json
 mail-sweep
 ```
 
-Full docs: [gads/README.md](./gads/README.md). Agent skill: [gads/skills/gads-cli/](./gads/skills/gads-cli/).
+**iMessage from a remote terminal (Mac host + any client):**
+
+```bash
+cd tui-messages && make install && tmd setup   # Mac — grant FDA to /Applications/tmd.app
+tm connect 'tm://mac:7878?code=XXXX-XXXX'      # client
+tm
+```
+
+Full docs: [tui-messages/README.md](./tui-messages/README.md), [gads/README.md](./gads/README.md). Agent skill: [gads/skills/gads-cli/](./gads/skills/gads-cli/).
 
 ## Configuration
 
 | Tool | Default config location |
 |------|-------------------------|
+| tui-messages | Mac: `~/Library/Application Support/tmd`; client: `~/.config/tm/config.toml` |
 | git-sweep | `~/.config/git-sweep/config.toml` |
 | secret-sweep | `~/.config/secret-sweep/config.toml` |
 | storeshots | `<app-root>/storeshots.toml` |

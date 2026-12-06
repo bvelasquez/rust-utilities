@@ -1,10 +1,20 @@
 # tui-messages
 
-Read and send your Mac’s iMessage/SMS history from any machine over HTTP.
-`tmd` runs on the Mac (reads `chat.db`, sends via Messages); `tm` is the TUI and agent CLI.
+**iMessage / SMS in the terminal — from any machine on your Tailscale network.**
 
-**Mac:** `make install` then `tmd setup`. **Client:** `tm connect '<link>'` then `tm`.  
-**Linux client (beast):** after code changes, `make update-beast`.
+![tui-messages TUI](docs/images/tui-messages-hero.jpg)
+
+Your Mac keeps Messages signed in. `tmd` reads `chat.db` and sends via Messages.app; `tm` is a ratatui client (and agent-friendly CLI) you run on Linux, another Mac, or wherever.
+
+- **Remote inbox** — browse chats, history, reactions, and attachments over HTTP
+- **Send from anywhere** — text + file paths; Mac does the AppleScript / Messages work
+- **Pair once** — one-time `tm://` link, per-device tokens, revoke anytime
+
+Self-hosted only: message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transport.
+
+**Mac:** `make install` → `tmd setup` → grant **Full Disk Access** to `/Applications/tmd.app`.  
+**Client:** `tm connect '<link>'` then `tm`.  
+**Linux client (this repo):** after changes, `make update-beast`.
 
 ## Quick start
 
@@ -145,10 +155,10 @@ Global `tmd --json` where supported.
 |---|---|
 | `tm` can’t connect | Tailscale up on both sides? `tmd status` / `tmd doctor`. Try link host from setup. LAN: `tmd setup --lan --yes`. |
 | 401 after reinstall | Old token revoked; `tmd pair` on Mac, `tm connect` again. Or `tmd devices revoke <id>`. |
-| Messages permission never appeared | Run `tmd setup` in Terminal (not only upgrade copy); check Automation for `~/.local/bin/tmd` → Messages. |
+| Messages permission never appeared | Run `tmd setup` in Terminal; check Automation for **tmd** / `tmd.app` → Messages. |
 | No contact names | Grant Contacts or Full Disk Access for AddressBook; optional. |
 | Messages not sending | `tmd doctor`: Automation must pass; Messages.app running. |
-| Binary updated, macOS prompts again | Re-run `tmd setup` (stable path `~/.local/bin/tmd`). |
+| Binary updated, macOS prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`** in Full Disk Access if the signing identity changed. |
 
 ## Security
 
