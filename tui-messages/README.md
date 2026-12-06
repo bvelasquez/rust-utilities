@@ -91,6 +91,10 @@ Mouse: click a chat to open it, click the thread/composer to focus, scroll the l
 | `Esc` | exit filter | cycle focus | → thread |
 | `PgUp`/`PgDn`, `Home`/`End` | — | scroll | — |
 | `r` | — | retry last failed send | — |
+| `y` / `Ctrl-Shift-C` | — | copy newest message | `Ctrl-Y` copies |
+| `Ctrl/Cmd-V` | paste → composer | paste → composer | paste into composer |
+| `o` | — | open newest attachment | — |
+| `Ctrl-T` | — | — | send composer text as file path |
 | `Enter` + Shift/Alt/Ctrl | — | — | newline |
 | `Ctrl-D` | quit | quit | quit |
 | `Ctrl-C` | quit (confirm if typing in composer) | quit | quit |
@@ -170,7 +174,7 @@ Global `tmd --json` where supported.
 
 ## v1 limitations
 
-- Attachments: download via `GET /v1/attachments/{id}`; in the TUI press `o` to open (Preview). Send a file by typing a path in the composer and pressing `Ctrl-A`.
+- Attachments: download via `GET /v1/attachments/{id}`; in the TUI press `o` to open. Send a file by typing/pasting a path in the composer and pressing `Ctrl-T`.
 - Tapbacks/reactions are folded onto parent messages and shown under bubbles (display-only; no send).
 - No read-receipts sync, typing indicators, or mark-as-read over the API.
 - Tested on **macOS 26**; chat GUIDs are `any;…` form.

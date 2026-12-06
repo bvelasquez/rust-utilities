@@ -598,7 +598,9 @@ pub async fn get_attachment(
     let Some(path_str) = row.filename.filter(|s| !s.is_empty()) else {
         return Err(not_found("attachment file path missing"));
     };
-    let path = PathBuf::from(&path_str);
+    // chat.db stores paths like `~/Library/Messages/Attachments/...` — expand
+    // before the jail check / open, or every download 404s.
+    let path = expand_user_path(&path_str);
     if !path_is_under_jail(&path, &jail) {
         return Err(not_found("attachment path outside allowed root"));
     }
@@ -646,6 +648,19 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
+/// Expand a leading `~/` using the process home directory (Apple Messages paths).
+pub(crate) fn expand_user_path(path: &str) -> PathBuf {
+    if path == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(path));
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
 fn path_is_under_jail(path: &FsPath, jail: &FsPath) -> bool {
     let Ok(canon) = path.canonicalize() else {
         // File may not exist yet for canonicalize of parent — try parent jail check on absolute path.
@@ -655,6 +670,33 @@ fn path_is_under_jail(path: &FsPath, jail: &FsPath) -> bool {
         return canon.starts_with(jail);
     };
     canon.starts_with(&root)
+}
+
+#[cfg(test)]
+mod attachment_path_tests {
+    use super::*;
+
+    #[test]
+    fn expands_tilde_home_prefix() {
+        let home = dirs::home_dir().expect("home");
+        let got = expand_user_path("~/Library/Messages/Attachments/a/b/c.jpg");
+        assert_eq!(got, home.join("Library/Messages/Attachments/a/b/c.jpg"));
+        assert_eq!(expand_user_path("~"), home);
+        assert_eq!(
+            expand_user_path("/tmp/absolute.jpg"),
+            PathBuf::from("/tmp/absolute.jpg")
+        );
+    }
+
+    #[test]
+    fn jail_accepts_expanded_attachments_path() {
+        let home = dirs::home_dir().expect("home");
+        let jail = home.join("Library/Messages/Attachments");
+        let path = expand_user_path("~/Library/Messages/Attachments/ff/15/x.heic");
+        // Without a real file, canonicalize fails — starts_with still holds after expand.
+        assert!(path.starts_with(&jail));
+        assert!(!PathBuf::from("~/Library/Messages/Attachments/x").starts_with(&jail));
+    }
 }
 
 pub async fn get_openapi() -> impl IntoResponse {

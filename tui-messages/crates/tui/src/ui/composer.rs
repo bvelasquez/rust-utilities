@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Block;
 use ratatui::Frame;
-use ratatui_textarea::{CursorMove, TextArea};
+use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::viewmodel::{ComposerView, Focus, ViewModel};
@@ -50,6 +50,8 @@ pub fn draw_composer(
 
     let mut textarea = TextArea::from(c.text.lines());
     textarea.set_block(block);
+    // Soft-wrap at the composer width; without this, long lines scroll off horizontally.
+    textarea.set_wrap_mode(WrapMode::WordOrGlyph);
     textarea.set_style(if c.enabled {
         theme.style_text().bg(theme.surface)
     } else {

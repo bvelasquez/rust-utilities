@@ -21,14 +21,34 @@ pub struct KeyContext {
 }
 
 pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+
+    if ctrl && key.code == KeyCode::Char('c') && !shift {
         return handle_ctrl_c(state);
     }
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+    if ctrl && key.code == KeyCode::Char('d') {
         return vec![Action::Quit];
     }
+
+    // Clipboard: Ctrl/Cmd+V paste; Ctrl/Cmd+Shift+C or `y` (thread) copy.
+    if matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        && (ctrl || super_key)
+        && state.overlay.is_none()
+    {
+        return vec![Action::PasteClipboard];
+    }
+    if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        && shift
+        && (ctrl || super_key)
+        && state.overlay.is_none()
+    {
+        return vec![Action::CopyNewestMessage];
+    }
+
     // Font size + refresh work even in composer.
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    if ctrl {
         match key.code {
             KeyCode::Char('=') | KeyCode::Char('+') => return vec![Action::ZoomIn],
             KeyCode::Char('-') | KeyCode::Char('_') => return vec![Action::ZoomOut],
@@ -223,6 +243,9 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         KeyCode::Char('o') => {
             actions.push(Action::OpenAttachment);
         }
+        KeyCode::Char('y') => {
+            actions.push(Action::CopyNewestMessage);
+        }
         _ => {}
     }
     actions
@@ -234,7 +257,9 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-    if ctrl && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+    // Ctrl-T: send composer text as a local file path (attachments).
+    // Ctrl-A stays beginning-of-line (was previously overloaded for attach).
+    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
         let path = state.composer_text.trim().to_string();
         if !path.is_empty() {
             state.composer_text.clear();
@@ -305,6 +330,9 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         ),
         KeyCode::Char('u') if ctrl => {
             composer_edit::clear_line(&mut state.composer_text, &mut state.composer_cursor)
+        }
+        KeyCode::Char('y') if ctrl => {
+            actions.push(Action::CopyNewestMessage);
         }
         KeyCode::Char('j') if shift || alt || ctrl => {
             composer_edit::insert_newline(&mut state.composer_text, &mut state.composer_cursor)

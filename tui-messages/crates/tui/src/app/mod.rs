@@ -373,6 +373,12 @@ async fn execute_actions(
             Action::AttachFile(path) => {
                 send_attachment_file(state, bridge, path).await;
             }
+            Action::CopyNewestMessage => {
+                copy_newest_message(state, bridge);
+            }
+            Action::PasteClipboard => {
+                paste_clipboard(state);
+            }
         }
     }
     Ok(if quit {
@@ -573,20 +579,95 @@ async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
     }
 }
 
+fn copy_newest_message(state: &mut AppState, bridge: &Bridge) {
+    let Some(chat) = state.open_chat_guid.clone() else {
+        state.toast = Some(("Open a chat to copy".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    let text = {
+        let Ok(guard) = bridge.cache.lock() else {
+            state.toast = Some(("Cache locked".into(), now_ms() + TOAST_MS));
+            return;
+        };
+        let Ok(msgs) = guard.messages(&chat, 80, None) else {
+            state.toast = Some(("No messages".into(), now_ms() + TOAST_MS));
+            return;
+        };
+        msgs.iter().rev().find_map(|m| {
+            let t = m.text.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+            m.attachments.first().map(|a| {
+                a.name
+                    .clone()
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| a.id.clone())
+            })
+        })
+    };
+    let Some(text) = text else {
+        state.toast = Some(("Nothing to copy".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    match crate::clipboard::copy_text(&text) {
+        Ok(()) => {
+            let preview = if text.chars().count() > 40 {
+                let short: String = text.chars().take(37).collect();
+                format!("{short}…")
+            } else {
+                text
+            };
+            state.toast = Some((format!("Copied: {preview}"), now_ms() + TOAST_MS));
+        }
+        Err(e) => {
+            state.toast = Some((e, now_ms() + TOAST_MS));
+        }
+    }
+}
+
+fn paste_clipboard(state: &mut AppState) {
+    match crate::clipboard::paste_text() {
+        Ok(text) if !text.is_empty() => {
+            if state.focus != Focus::Composer {
+                state.focus = Focus::Composer;
+            }
+            apply_paste(state, &text);
+            state.quit_armed = false;
+            let n = text.chars().count();
+            state.toast = Some((format!("Pasted {n} chars"), now_ms() + TOAST_MS));
+        }
+        Ok(_) => {
+            state.toast = Some(("Clipboard empty".into(), now_ms() + TOAST_MS));
+        }
+        Err(e) => {
+            state.toast = Some((e, now_ms() + TOAST_MS));
+        }
+    }
+}
+
 fn open_local_path(path: &std::path::Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
+        Command::new("open")
             .arg(path)
-            .status()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
+        // Detach: xdg-open often exits 0 before the viewer is up; waiting can hang.
+        Command::new("xdg-open")
             .arg(path)
-            .status()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .map_err(|e| e.to_string())?;
         return Ok(());
     }
@@ -602,7 +683,8 @@ async fn send_attachment_file(state: &mut AppState, bridge: &Bridge, path: Strin
         state.toast = Some(("Open a chat to attach a file".into(), now_ms() + TOAST_MS));
         return;
     };
-    let p = std::path::PathBuf::from(path.trim());
+    let normalized = crate::clipboard::normalize_path_input(&path);
+    let p = std::path::PathBuf::from(&normalized);
     if !p.is_file() {
         state.toast = Some((format!("not a file: {}", p.display()), now_ms() + TOAST_MS));
         return;

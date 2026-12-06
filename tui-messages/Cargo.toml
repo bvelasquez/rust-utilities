@@ -63,6 +63,7 @@ unicode-segmentation = "1"
 fuzzy-matcher = "0.3"
 ratatui-textarea = "0.9"
 serde_yaml = "0.9"
+arboard = "3"
 
 http-body-util = "0.1"
 assert_cmd = "2"

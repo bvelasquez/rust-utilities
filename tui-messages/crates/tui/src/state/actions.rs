@@ -18,4 +18,8 @@ pub enum Action {
     OpenAttachment,
     /// Attach a local file path and send it (Phase 3).
     AttachFile(String),
+    /// Copy the newest message text (or attachment label) to the system clipboard.
+    CopyNewestMessage,
+    /// Paste system clipboard into the composer (focuses composer if needed).
+    PasteClipboard,
 }

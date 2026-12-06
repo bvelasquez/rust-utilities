@@ -170,14 +170,15 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
 
     let text = "\
 Chat list: j/k g/G Enter / f noise n ^K ? q  R refresh  +/- font
-Thread: j/k PgUp/PgDn Tab Esc r retry  R refresh  +/- font
-Composer: Enter send  Shift-Enter newline  Esc  ^D/^C quit  ^A attach path
+Thread: j/k PgUp/PgDn Tab Esc r retry  y copy  o open file  R refresh
+Composer: Enter send  Shift-Enter newline  ^V paste  ^T attach path  Esc
+Copy/paste: y or Ctrl-Shift-C copy · Ctrl/Cmd-V paste (bracketed paste too)
 Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
 Overlays: type  ↑↓  Enter  Esc
 Font: +/- changes kitty/iTerm size (saved as font_size)
 Noise: f cycles All → Hide → Only (2FA/bank short-codes; saved)
 Reactions: shown under bubbles (display-only)
-Attachments: o opens file · composer ^A sends path as file";
+Attachments: o opens newest file · type/paste path then Ctrl-T to send";
     frame.render_widget(
         Paragraph::new(text)
             .style(theme.style_text().bg(theme.surface))
