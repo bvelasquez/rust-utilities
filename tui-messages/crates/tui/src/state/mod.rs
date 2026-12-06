@@ -4,6 +4,7 @@ mod actions;
 mod app_state;
 mod composer_edit;
 mod keys;
+pub(crate) mod noise;
 pub(crate) mod overlay;
 mod snapshot;
 mod view_model;

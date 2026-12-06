@@ -21,7 +21,7 @@ pub mod pair;
 
 pub use api::{
     ChatsPage, Info, MessagesPage, SendRequest, SyncQuery, SyncResponse, DEFAULT_SYNC_LIMIT,
-    MAX_SYNC_LIMIT, MAX_TEXT_BYTES, MAX_WAIT_SECS,
+    MAX_ATTACHMENT_BYTES, MAX_SYNC_LIMIT, MAX_TEXT_BYTES, MAX_WAIT_SECS,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use events::{Event, EventData, OutboxItem, OutboxState};

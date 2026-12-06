@@ -177,6 +177,8 @@ pub async fn run(args: &ServeArgs, json: bool) -> anyhow::Result<()> {
         send,
         health: Some(Arc::clone(&ingest.health)),
         version: env!("CARGO_PKG_VERSION"),
+        chat_db_path: crate::config::default_chat_db_path(),
+        attachments_root: crate::config::default_attachments_root(),
     };
 
     let tailscale = tailscale_ipv4_timed();

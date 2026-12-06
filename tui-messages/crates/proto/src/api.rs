@@ -14,6 +14,8 @@ pub const DEFAULT_SYNC_LIMIT: u32 = 500;
 pub const MAX_SYNC_LIMIT: u32 = 1000;
 /// Maximum UTF-8 size of a message sent through `POST /v1/messages`.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Maximum upload size for `POST /v1/attachments` (25 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
 /// `GET /v1/info`.
 ///
@@ -140,7 +142,12 @@ pub struct SendRequest {
     /// Phone number or email for a new 1:1 conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// Message body. May be empty when `attachment_id` is set.
+    #[serde(default)]
     pub text: String,
+    /// Staging id returned by `POST /v1/attachments` (file send).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 impl SendRequest {
@@ -151,6 +158,10 @@ impl SendRequest {
             || self.text.contains('\0')
             || self.chat_guid.as_ref().is_some_and(|s| s.contains('\0'))
             || self.to.as_ref().is_some_and(|s| s.contains('\0'))
+            || self
+                .attachment_id
+                .as_ref()
+                .is_some_and(|s| s.contains('\0'))
         {
             return bad("NUL bytes are not allowed");
         }
@@ -164,7 +175,11 @@ impl SendRequest {
             (None, Some(t)) if t.trim().is_empty() => return bad("to is empty"),
             _ => {}
         }
-        if self.text.trim().is_empty() {
+        let has_att = self
+            .attachment_id
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if self.text.trim().is_empty() && !has_att {
             return bad("text is empty");
         }
         if self.text.len() > MAX_TEXT_BYTES {
@@ -184,6 +199,7 @@ mod tests {
             chat_guid: Some("any;-;+1".into()),
             to: None,
             text: "hi".into(),
+            attachment_id: None,
         }
     }
 

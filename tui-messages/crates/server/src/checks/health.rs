@@ -177,10 +177,17 @@ fn best_listen(listening: &[String]) -> Option<SocketAddr> {
 
 /// One-shot Tailscale hint for the health file. Failures stay quiet.
 /// Bounded so a stuck `tailscale` binary cannot stall the writer.
-fn detect_pair_hint() -> (bool, Option<String>) {
+///
+/// `tls` is true only when `tailscale serve` / Funnel actually proxies **this**
+/// daemon's port. A Serve config aimed at another local service (e.g. soki-ci
+/// on :9847) must not produce a `tms://…:443` pairing link.
+fn detect_pair_hint(listening: &[String]) -> (bool, Option<String>) {
+    let port = best_listen(listening)
+        .map(|a| a.port())
+        .unwrap_or(crate::config::DEFAULT_SERVER_PORT);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        let tls = tailscale_serve_enabled();
+        let tls = tailscale_serve_proxies_port(port);
         let host = crate::discovery::tailscale_info()
             .and_then(|info| info.dns_name.or_else(|| info.ip4.map(|ip| ip.to_string())));
         let _ = tx.send((tls, host));
@@ -189,8 +196,15 @@ fn detect_pair_hint() -> (bool, Option<String>) {
         .unwrap_or((false, None))
 }
 
-fn tailscale_serve_enabled() -> bool {
+/// True when `tailscale serve status` shows an https/443 handler proxying
+/// `http://127.0.0.1:<port>` (or localhost / [::1]).
+fn tailscale_serve_proxies_port(port: u16) -> bool {
     let runner = crate::agent_install::RealCommandRunner;
+    let needles = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+    ];
     for bin in [
         "tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
@@ -200,7 +214,10 @@ fn tailscale_serve_enabled() -> bool {
             continue;
         }
         let text = out.stdout.to_ascii_lowercase();
-        if text.contains("https://") || text.contains(":443") {
+        if needles
+            .iter()
+            .any(|n| text.contains(&n.to_ascii_lowercase()))
+        {
             return true;
         }
     }
@@ -234,7 +251,7 @@ pub fn spawn_writer(
 ) -> tokio::task::JoinHandle<()> {
     let started = now_ms();
     let pid = std::process::id();
-    let (tls, link_host) = detect_pair_hint();
+    let (tls, link_host) = detect_pair_hint(&listening);
     let auto_fail_interval = Duration::from_secs(10);
     let auto_ok_interval = Duration::from_secs(300);
 

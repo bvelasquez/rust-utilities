@@ -324,6 +324,10 @@ mod tests {
             server_id: None,
             server_name: None,
             device_name: None,
+            theme: None,
+            ui_scale: 125,
+            font_size: None,
+            noise_filter: crate::NoiseFilterMode::default(),
         };
         let r = diagnose(Some(&cfg)).await;
         assert_eq!(r[0].status, CheckStatus::Pass);

@@ -4,7 +4,7 @@ mod devices;
 pub mod output;
 
 use devices::{format_devices_table, resolve_device_id};
-use output::{build_pairing_display, print_pairing_block};
+use output::{build_pairing_options, print_pairing_block};
 
 use crate::auth::AuthStore;
 use crate::checks::health::{self, pairing_endpoint};
@@ -18,12 +18,13 @@ pub async fn run_pair(args: &PairArgs, json: bool) -> anyhow::Result<()> {
     let _name = args.name.as_deref();
     let code = store.create_pairing_code()?;
     let health = health::read(&data_dir);
+    let display = build_pairing_options(health.as_ref(), &code.code, code.expires_ms);
+    // Keep a single primary endpoint for JSON consumers that expect host/port/tls.
     let (host, port, tls) = health
         .as_ref()
         .and_then(pairing_endpoint)
         .map(|ep| (ep.host, ep.port, ep.tls))
         .unwrap_or_else(|| (link_host(), link_port(), false));
-    let display = build_pairing_display(&host, port, tls, &code.code, code.expires_ms);
     if json {
         println!(
             "{}",
@@ -34,6 +35,10 @@ pub async fn run_pair(args: &PairArgs, json: bool) -> anyhow::Result<()> {
                 "host": host,
                 "port": port,
                 "tls": tls,
+                "links": display.options.iter().map(|o| serde_json::json!({
+                    "label": o.label,
+                    "link": o.link,
+                })).collect::<Vec<_>>(),
             })
         );
     } else {

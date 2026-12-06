@@ -108,14 +108,54 @@ pub fn find_match(
     chat_handles: &[String],
     claimed: &HashSet<String>,
 ) -> Option<String> {
-    if !msg.is_from_me || msg.kind != MessageKind::Text {
+    if !msg.is_from_me {
+        return None;
+    }
+    if msg.kind == MessageKind::Attachment
+        || (msg.kind == MessageKind::Text
+            && msg.text.trim().is_empty()
+            && !msg.attachments.is_empty())
+    {
+        return find_attachment_match(pending, msg, chat_handles, claimed);
+    }
+    if msg.kind != MessageKind::Text {
         return None;
     }
     let text = normalize_text(&msg.text);
     pending
         .iter()
         .filter(|i| !claimed.contains(&i.client_id))
+        .filter(|i| i.attachment_path.is_none())
         .filter(|i| item_matches(i, msg, chat_handles, &text))
+        .min_by(|a, b| (a.created_ms, &a.client_id).cmp(&(b.created_ms, &b.client_id)))
+        .map(|i| i.client_id.clone())
+}
+
+fn find_attachment_match(
+    pending: &[OutboxItem],
+    msg: &Message,
+    chat_handles: &[String],
+    claimed: &HashSet<String>,
+) -> Option<String> {
+    pending
+        .iter()
+        .filter(|i| !claimed.contains(&i.client_id))
+        .filter(|i| i.attachment_path.is_some())
+        .filter(|i| {
+            if !reconcile_state_ok(i) {
+                return false;
+            }
+            let chat_ok = i.chat_guid.as_deref() == Some(msg.chat_guid.as_str())
+                || match (&i.to, chat_handles) {
+                    (Some(to), [only]) => normalize_handle(to) == normalize_handle(only),
+                    _ => false,
+                };
+            if !chat_ok {
+                return false;
+            }
+            msg.sent_ms >= i.created_ms - SKEW_BEFORE_MS
+                && msg.sent_ms <= i.updated_ms + LATE_AFTER_MS
+        })
         .min_by(|a, b| (a.created_ms, &a.client_id).cmp(&(b.created_ms, &b.client_id)))
         .map(|i| i.client_id.clone())
 }
@@ -233,6 +273,7 @@ mod tests {
             state: OutboxState::Sent,
             message_guid: None,
             error: None,
+            attachment_path: None,
             created_ms: created,
             updated_ms: created + 500,
         }

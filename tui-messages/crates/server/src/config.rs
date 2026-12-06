@@ -33,6 +33,19 @@ pub fn default_chat_db_path() -> PathBuf {
         .join("Library/Messages/chat.db")
 }
 
+/// Root directory for Messages attachment files (path jail for downloads).
+/// Override with `TMD_ATTACHMENTS_ROOT` (tests).
+pub fn default_attachments_root() -> PathBuf {
+    if let Ok(p) = std::env::var("TMD_ATTACHMENTS_ROOT") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/Messages/Attachments")
+}
+
 /// Log file written by the LaunchAgent: `<data_dir>/tmd.log`.
 pub fn log_path(data_dir: &std::path::Path) -> PathBuf {
     data_dir.join("tmd.log")

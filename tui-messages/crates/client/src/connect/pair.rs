@@ -48,6 +48,10 @@ pub async fn pair(link: &TmLink, code: &str, device_name: &str) -> Result<Config
         server_id: Some(resp.server_id),
         server_name: Some(resp.server_name),
         device_name: Some(device_name.to_string()),
+        theme: None,
+        ui_scale: 125,
+        font_size: None,
+        noise_filter: crate::NoiseFilterMode::default(),
     };
     cfg.save()?;
     Ok(cfg)

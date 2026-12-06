@@ -13,9 +13,12 @@ Step-by-step host and client setup for `tmd` / `tm`. For protocol details see [P
 ```bash
 cd tui-messages
 make install
+tmd setup
 ```
 
-Installs `~/.local/bin/tmd` and `~/.local/bin/tm` from `cargo build --release`. Ensure `~/.local/bin` is on your `PATH`.
+`make install` builds release binaries into `~/.local/bin/`. On macOS, **`tmd setup` is required** — it installs the real daemon as **`/Applications/tmd.app`** (Full Disk Access lists `.app` bundles reliably; bare CLI tools often disappear from the FDA list), codesigns with a stable identity when available, writes a `~/.local/bin/tmd` shim → the app binary, and installs the LaunchAgent.
+
+Ensure `~/.local/bin` is on your `PATH`.
 
 ## 2. Host setup (`tmd setup`)
 
@@ -27,9 +30,9 @@ tmd setup
 
 | Step | Action |
 |---|---|
-| Binary | Copy current `tmd` to `~/.local/bin/tmd`, `chmod 755`, ad-hoc `codesign` on macOS |
+| Binary | Install `/Applications/tmd.app` (stable FDA path), codesign (Developer ID / Apple Development when available, else ad-hoc), symlink `~/.local/bin/tmd` → app binary |
 | Network | Compute binds and pairing hostname (Tailscale DNS/IP preferred) |
-| LaunchAgent | Plist at `~/Library/LaunchAgents/com.tui-messages.tmd.plist`, label `com.tui-messages.tmd`, logs to `~/Library/Application Support/tmd/tmd.log` |
+| LaunchAgent | Plist at `~/Library/LaunchAgents/com.tui-messages.tmd.plist`, label `com.tui-messages.tmd`, runs `/Applications/tmd.app/Contents/MacOS/tmd`, logs to `~/Library/Application Support/tmd/tmd.log` |
 | Daemon wait | Poll `http://127.0.0.1:<port>/v1/info` for up to 20 seconds |
 | Permissions | Poll `health.json` until ingest + automation probes succeed (or 180s timeout) |
 | Pairing | Create one pairing code; print `tm connect '…'`, expiry, QR |
@@ -48,18 +51,19 @@ If Tailscale is not running and you did not pass `--lan`, setup still works loca
 
 ### Permission walkthrough (no screenshots)
 
-macOS ties **Full Disk Access** and **Automation** to the **exact binary path**. Use `~/.local/bin/tmd`, not a `target/release/tmd` build path.
+macOS ties **Full Disk Access** and **Automation** to the **code-signed identity / app bundle**. Always grant **`/Applications/tmd.app`**, never `target/release/tmd` and preferably not a bare `~/.local/bin/tmd` copy (shim is fine for PATH; FDA must be the `.app`).
 
 1. **Full Disk Access (required for sync)**  
    - While setup runs, you may see `WAITING  Full Disk Access`.  
-   - System Settings opens **Privacy & Security → Full Disk Access**; Finder may reveal `~/.local/bin/tmd`.  
-   - Click **+** if needed, add `~/.local/bin/tmd`, enable the toggle.  
+   - System Settings opens **Privacy & Security → Full Disk Access**.  
+   - Click **+** if needed, add **`/Applications/tmd.app`**, enable the toggle.  
    - After ~30s setup may `launchctl kickstart` the agent once to pick up the grant.  
-   - Success: `health.json` → `ingest.ok: true` → `PASS  Permissions`.
+   - Success: `health.json` → `ingest.ok: true` → `PASS  Permissions`.  
+   - **Updates:** keep the same signing identity (Apple Development / Developer ID). Ad-hoc re-sign changes the cdhash and can revoke FDA until you toggle it again.
 
 2. **Automation (required for send)**  
    - `WAITING  Automation` → Settings opens **Privacy & Security → Automation**.  
-   - Enable **Messages** under **tmd** (or approve the prompt when it appears).  
+   - Enable **Messages** under **tmd** / `tmd.app` (or approve the prompt when it appears).  
    - Success: `automation.ok: true`.
 
 3. **Contacts (optional)**  
@@ -124,13 +128,27 @@ Devices can also call `DELETE /v1/devices/{id}` with their own token (self-revok
 
 ## 6. Upgrading
 
+**Mac host:**
+
 ```bash
 cd tui-messages
 make install
-tmd setup            # refresh ~/.local/bin/tmd, restart agent, re-check permissions
+tmd setup            # refresh /Applications/tmd.app, restart agent, re-check permissions
 ```
 
-If the binary changed, macOS may reset TCC prompts — grant FDA and Automation again for `~/.local/bin/tmd`.
+If the signing identity changed (especially ad-hoc → new ad-hoc), macOS may drop FDA — re-enable **`/Applications/tmd.app`** in Full Disk Access, then `tmd doctor`.
+
+**Linux client (beast-pc-linux, from this Mac):**
+
+```bash
+make update-beast    # rsync + remote cargo build --release -p tm-tui → ~/.local/bin/tm
+```
+
+Or any Linux box with Rust:
+
+```bash
+make install-client  # local: cargo build --release -p tm-tui → ~/.local/bin/tm
+```
 
 ## 7. Uninstall
 
@@ -140,7 +158,7 @@ tmd uninstall --purge          # also delete ~/Library/Application Support/tmd (
 TMD_ASSUME_YES=1 tmd uninstall --purge --json   # non-interactive purge
 ```
 
-`make uninstall` only removes `~/.local/bin/tmd` and `~/.local/bin/tm`.
+`make uninstall` only removes `~/.local/bin/tmd` and `~/.local/bin/tm` (does not remove `/Applications/tmd.app`).
 
 ## 8. Client config
 
@@ -164,7 +182,7 @@ tmd doctor          # full checklist; exit 1 on failure
 
 ## 10. Release tarball
 
-On the build host (macOS includes both binaries):
+On the build host (macOS includes both binaries; Linux builds `tm` only):
 
 ```bash
 make dist
@@ -172,3 +190,17 @@ make dist
 ```
 
 Extract, place `tm` / `tmd` on `PATH`, then run `tmd setup` on the Mac.
+
+## 11. Making installs easier / more reliable (roadmap)
+
+Pain we already hit in practice, and the durable fixes:
+
+| Gap | Today | Better |
+|---|---|---|
+| macOS FDA drops after update | `/Applications/tmd.app` + stable Apple Development / Developer ID sign | Same, plus **Developer ID + notarized** release builds so FDA survives for strangers |
+| Docs pointed at bare `~/.local/bin/tmd` | Fixed above — grant the `.app` | Keep SETUP/README in sync with `stable_app_path()` |
+| Linux clients need a Rust toolchain | `make update-beast` (rsync + remote build) or `make install-client` | **CI release artifacts** (`tm-*-linux-amd64.tar.gz`) + one-liner install script |
+| Cross-arch copy mistakes (Mach-O on Linux) | Script builds **on the target** | Also ship prebuilt multi-arch tarballs; `file` check in install script |
+| Pairing / reconnect after reinstall | `tmd pair` + `tm connect` | Optional: keep device token across host upgrades; clearer `tm doctor` when daemon ingest is down vs HTTP up |
+
+Immediate operator path for this repo: after client-visible changes, run **`make update-beast`** from the Mac.

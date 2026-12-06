@@ -1,14 +1,16 @@
 //! Route handlers.
 
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
+    body::Body,
     extract::{
         rejection::{JsonRejection, QueryRejection},
         Path, Query, Request, State,
     },
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -18,7 +20,9 @@ use tm_proto::{
     capabilities, ChatsPage, DevicesResponse, Info, MessagesPage, OutboxItem, OutboxState,
     PairRequest, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
 };
+use tokio_util::io::ReaderStream;
 
+use crate::chatdb::ChatDb;
 use crate::store::{OutboxCreate, Store, INGEST_WATERMARK_META};
 
 use super::error::ApiErrorResponse;
@@ -79,6 +83,7 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
             capabilities::SEND_TEXT.into(),
             capabilities::SYNC_LONGPOLL.into(),
             capabilities::PAIRING.into(),
+            capabilities::ATTACHMENTS.into(),
         ];
         info.epoch = Some(epoch);
         info.head = Some(head);
@@ -443,15 +448,38 @@ pub async fn post_messages(
         }
     }
 
+    let attachment_path = if let Some(ref aid) = req.attachment_id {
+        let aid = aid.trim();
+        if aid.is_empty() || aid.contains('/') || aid.contains("..") {
+            return Err(bad_request("invalid attachment_id"));
+        }
+        let path = crate::config::default_data_dir()
+            .join("attachments")
+            .join("staging")
+            .join(aid);
+        if !path.is_file() {
+            return Err(not_found("staged attachment not found; upload first"));
+        }
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
     let now = Utc::now().timestamp_millis();
+    let text = if req.text.trim().is_empty() && attachment_path.is_some() {
+        String::new()
+    } else {
+        req.text.clone()
+    };
     let item = OutboxItem {
         client_id: req.client_id.clone(),
         chat_guid: stored_chat,
         to: requested_to.clone(),
-        text: req.text.clone(),
+        text,
         state: OutboxState::Queued,
         message_guid: None,
         error: None,
+        attachment_path,
         created_ms: now,
         updated_ms: now,
     };
@@ -493,6 +521,140 @@ pub async fn reserved_not_implemented() -> ApiErrorResponse {
 
 pub async fn mark_read_not_implemented() -> ApiErrorResponse {
     not_implemented()
+}
+
+/// Response for `POST /v1/attachments` (staging upload).
+#[derive(Debug, serde::Serialize)]
+pub struct UploadAttachmentResponse {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// `POST /v1/attachments` — stage a file for later `SendRequest.attachment_id`.
+pub async fn post_attachment(
+    State(_state): State<ApiState>,
+    req: Request,
+) -> Result<Json<UploadAttachmentResponse>, ApiErrorResponse> {
+    use tm_proto::MAX_ATTACHMENT_BYTES;
+
+    let headers = req.headers().clone();
+    let body = axum::body::to_bytes(req.into_body(), MAX_ATTACHMENT_BYTES + 1)
+        .await
+        .map_err(|_| bad_request("failed to read body"))?;
+    if body.len() > MAX_ATTACHMENT_BYTES {
+        return Err(bad_request("attachment too large (max 25 MiB)"));
+    }
+    if body.is_empty() {
+        return Err(bad_request("empty body"));
+    }
+    let name = headers
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(sanitize_filename)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "upload.bin".into());
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = crate::config::default_data_dir()
+        .join("attachments")
+        .join("staging");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|_| unavailable("cannot create staging dir"))?;
+    let path = dir.join(&id);
+    tokio::fs::write(&path, &body)
+        .await
+        .map_err(|_| unavailable("cannot write staged attachment"))?;
+    let meta_path = dir.join(format!("{id}.name"));
+    let _ = tokio::fs::write(&meta_path, name.as_bytes()).await;
+    Ok(Json(UploadAttachmentResponse {
+        id,
+        name,
+        size: body.len() as u64,
+    }))
+}
+
+/// `GET /v1/attachments/{id}` — stream a Messages attachment file (path-jailed).
+pub async fn get_attachment(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiErrorResponse> {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err(bad_request("invalid attachment id"));
+    }
+    let chat_db_path = state.chat_db_path.clone();
+    let jail = state.attachments_root.clone();
+    let row = tokio::task::spawn_blocking(move || -> Result<_, ApiErrorResponse> {
+        let db = ChatDb::open(&chat_db_path).map_err(|_| {
+            unavailable("Messages database not readable (grant Full Disk Access)")
+        })?;
+        db.attachment_by_guid(&id)
+            .map_err(|_| unavailable("failed to query attachment"))?
+            .ok_or_else(|| not_found("attachment not found"))
+    })
+    .await
+    .map_err(ApiErrorResponse::spawn_join)??;
+
+    let Some(path_str) = row.filename.filter(|s| !s.is_empty()) else {
+        return Err(not_found("attachment file path missing"));
+    };
+    let path = PathBuf::from(&path_str);
+    if !path_is_under_jail(&path, &jail) {
+        return Err(not_found("attachment path outside allowed root"));
+    }
+    if !path.is_file() {
+        return Err(not_found("attachment file not found on disk"));
+    }
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| not_found("attachment file not readable"))?;
+    let stream = ReaderStream::new(file);
+    let body = Body::from_stream(stream);
+
+    let mime = row
+        .mime_type
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let name = row
+        .transfer_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "attachment".into());
+    let disp = format!("attachment; filename=\"{}\"", sanitize_filename(&name));
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disp).unwrap_or_else(|_| {
+            HeaderValue::from_static("attachment; filename=\"attachment\"")
+        }),
+    );
+    Ok((StatusCode::OK, headers, body))
+}
+
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| if matches!(c, '"' | '/' | '\\' | '\0') { '_' } else { c })
+        .collect()
+}
+
+fn path_is_under_jail(path: &FsPath, jail: &FsPath) -> bool {
+    let Ok(canon) = path.canonicalize() else {
+        // File may not exist yet for canonicalize of parent — try parent jail check on absolute path.
+        return path.starts_with(jail);
+    };
+    let Ok(root) = jail.canonicalize() else {
+        return canon.starts_with(jail);
+    };
+    canon.starts_with(&root)
 }
 
 pub async fn get_openapi() -> impl IntoResponse {

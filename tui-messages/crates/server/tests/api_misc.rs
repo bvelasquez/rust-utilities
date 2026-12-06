@@ -17,7 +17,7 @@ use tm_server::testutil::mem_store::MemStore;
 async fn reserved_endpoints_501() {
     let mut test = setup();
     let token = pair_device(&mut test, "c", None).await;
-    for uri in ["/v1/attachments/x", "/v1/search?q=hi", "/v1/chats/foo/read"] {
+    for uri in ["/v1/search?q=hi", "/v1/chats/foo/read"] {
         let mut b = Request::builder()
             .uri(uri)
             .header(auth_header(&token).0, auth_header(&token).1);
@@ -29,6 +29,24 @@ async fn reserved_endpoints_501() {
         let v = json_value(resp).await;
         assert_eq!(v["error"]["code"], "not_implemented");
     }
+    // Attachments endpoint is implemented; missing id → 404 (or 503 if chat.db unreadable).
+    let resp = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .uri("/v1/attachments/no-such-id")
+            .header(auth_header(&token).0, auth_header(&token).1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            resp.status(),
+            StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "unexpected {}",
+        resp.status()
+    );
 }
 
 #[tokio::test]
@@ -88,6 +106,8 @@ async fn not_ready_is_503_until_watermark_and_info_stays_up() {
         send,
         health: Some(health),
         version: "0.1.0-test",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
     });
     let info = api_common::call(
         &mut app,

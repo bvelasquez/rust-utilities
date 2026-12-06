@@ -2,13 +2,18 @@
 
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
+use super::theme::Theme;
+
 pub const STATUS_ROWS: u16 = 1;
 pub const MIN_COLS: u16 = 20;
 pub const MIN_ROWS: u16 = 6;
 pub const NARROW_BREAK: u16 = 80;
-pub const LIST_MIN: u16 = 24;
-pub const LIST_MAX: u16 = 40;
-pub const LIST_FRAC_PERCENT: u16 = 32;
+pub const LIST_MIN: u16 = 22;
+pub const LIST_MAX: u16 = 48;
+/// Vertical hairline between chat list and thread.
+pub const DIVIDER_COLS: u16 = 1;
+/// Blank row between thread body and composer.
+pub const COMPOSER_GAP: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiLayout {
@@ -19,6 +24,8 @@ pub struct UiLayout {
     pub body: Rect,
     pub status: Rect,
     pub list: Option<Rect>,
+    /// 1-col separator between list and thread (wide layout only).
+    pub divider: Option<Rect>,
     pub thread: Option<Rect>,
     pub composer: Option<Rect>,
     pub composer_height: u16,
@@ -39,6 +46,7 @@ pub fn compute_layout(
             body: area,
             status,
             list: None,
+            divider: None,
             thread: None,
             composer: None,
             composer_height,
@@ -56,32 +64,46 @@ pub fn compute_layout(
     let show_list = !narrow || focus == crate::viewmodel::Focus::ChatList;
     let show_thread = !narrow || focus != crate::viewmodel::Focus::ChatList;
 
-    let (list, thread_block) = if narrow {
+    let (list, divider, thread_block) = if narrow {
         if show_list {
-            (Some(body), None)
+            (Some(body), None, None)
         } else {
-            (None, Some(body))
+            (None, None, Some(body))
         }
     } else {
         let list_w = list_width(area.width);
         let h = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(list_w), Constraint::Min(1)])
+            .constraints([
+                Constraint::Length(list_w),
+                Constraint::Length(DIVIDER_COLS),
+                Constraint::Min(1),
+            ])
             .split(body);
-        (Some(h[0]), Some(h[1]))
+        (Some(h[0]), Some(h[1]), Some(h[2]))
     };
 
     let (thread, composer) = if let Some(tb) = thread_block {
-        if composer_height >= tb.height {
-            (None, Some(tb))
-        } else if composer_height == 0 {
+        if composer_height == 0 {
             (Some(tb), None)
+        } else if composer_height >= tb.height {
+            (None, Some(tb))
         } else {
+            let wanted_gap = if Theme::current().list_row_height() >= 4 {
+                COMPOSER_GAP.saturating_add(1)
+            } else {
+                COMPOSER_GAP
+            };
+            let gap = wanted_gap.min(tb.height.saturating_sub(composer_height + 1));
             let v = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(composer_height)])
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(gap),
+                    Constraint::Length(composer_height),
+                ])
                 .split(tb);
-            (Some(v[0]), Some(v[1]))
+            (Some(v[0]), Some(v[2]))
         }
     } else {
         (None, None)
@@ -95,6 +117,7 @@ pub fn compute_layout(
         body,
         status,
         list,
+        divider,
         thread,
         composer,
         composer_height,
@@ -102,6 +125,7 @@ pub fn compute_layout(
 }
 
 pub fn list_width(total: u16) -> u16 {
-    let pct = (total as u32 * LIST_FRAC_PERCENT as u32 / 100) as u16;
-    pct.clamp(LIST_MIN, LIST_MAX)
+    let pct = Theme::current().list_width_pct;
+    let w = (total as u32 * pct as u32 / 100) as u16;
+    w.clamp(LIST_MIN, LIST_MAX)
 }

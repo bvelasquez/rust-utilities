@@ -12,6 +12,7 @@ pub const SEND_ERR_INTERRUPTED_PREFIX: &str = "interrupted:";
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -66,6 +67,16 @@ pub type SendFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SendError>> + S
 
 pub trait Sender: Send + Sync + 'static {
     fn send<'a>(&'a self, target: &'a SendTarget, text: &'a str) -> SendFuture<'a>;
+
+    /// Send a local file via Messages (`POSIX file`). Default: unsupported.
+    fn send_file<'a>(&'a self, target: &'a SendTarget, path: &'a Path) -> SendFuture<'a> {
+        let _ = (target, path);
+        Box::pin(async {
+            Err(SendError::Other(
+                "file send is not supported by this sender".into(),
+            ))
+        })
+    }
 }
 
 /// Sends via `osascript` to Messages.app (see spike/src/send.rs and
@@ -102,11 +113,28 @@ impl Sender for AppleScriptSender {
             applescript::run_applescript_send(script, &args, target).await
         })
     }
+
+    fn send_file<'a>(&'a self, target: &'a SendTarget, path: &'a Path) -> SendFuture<'a> {
+        let path_str = path.to_string_lossy().into_owned();
+        let (script, args) = applescript::script_args_file(target, &path_str);
+        Box::pin(async move {
+            if !cfg!(target_os = "macos") {
+                return Err(SendError::Other("sending requires macOS".into()));
+            }
+            if !Path::new(&path_str).is_file() {
+                return Err(SendError::Other(format!(
+                    "attachment file missing: {path_str}"
+                )));
+            }
+            applescript::run_applescript_send(script, &args, target).await
+        })
+    }
 }
 
 #[derive(Default)]
 struct MockInner {
     sent: Vec<(SendTarget, String)>,
+    files: Vec<(SendTarget, String)>,
     fail_queue: VecDeque<SendError>,
     delay_ms: u64,
 }
@@ -125,6 +153,11 @@ impl MockSender {
     /// Successful sends so far, in order.
     pub fn sent(&self) -> Vec<(SendTarget, String)> {
         self.lock_state().sent.clone()
+    }
+
+    /// Successful file sends so far, in order (`target`, path).
+    pub fn sent_files(&self) -> Vec<(SendTarget, String)> {
+        self.lock_state().files.clone()
     }
 
     /// Make the next `n` sends fail with `err` (then succeed again).
@@ -165,6 +198,29 @@ impl Sender for MockSender {
             }
             let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
             guard.sent.push((target, text));
+            Ok(())
+        })
+    }
+
+    fn send_file<'a>(&'a self, target: &'a SendTarget, path: &'a Path) -> SendFuture<'a> {
+        let target = target.clone();
+        let path = path.to_string_lossy().into_owned();
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let (delay, err) = {
+                let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                let delay = guard.delay_ms;
+                let err = guard.fail_queue.pop_front();
+                (delay, err)
+            };
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if let Some(err) = err {
+                return Err(err);
+            }
+            let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.files.push((target, path));
             Ok(())
         })
     }
@@ -225,6 +281,7 @@ mod tests {
             state: OutboxState::Queued,
             message_guid: None,
             error: None,
+            attachment_path: None,
             created_ms: now,
             updated_ms: now,
         }
@@ -466,6 +523,7 @@ mod tests {
                 state: OutboxState::Queued,
                 message_guid: None,
                 error: None,
+                attachment_path: None,
                 created_ms: now,
                 updated_ms: now,
             })
@@ -479,6 +537,7 @@ mod tests {
                 state: OutboxState::Queued,
                 message_guid: None,
                 error: None,
+                attachment_path: None,
                 created_ms: now,
                 updated_ms: now,
             })

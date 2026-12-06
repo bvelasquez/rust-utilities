@@ -3,6 +3,7 @@
 use crate::viewmodel::{Bubble, BubbleStatus, ThreadItem, ThreadView};
 
 use super::glyphs::Glyphs;
+use super::theme::Theme;
 use super::time::{format_clock, format_day_separator, ClockFormat};
 use super::wrap::{wrap_line_count, wrap_lines};
 
@@ -13,9 +14,21 @@ pub enum ThreadLineKind {
     DaySeparator,
     System,
     SenderLabel,
-    BubbleLine { is_from_me: bool, line_index: usize },
-    BubbleTime,
-    BubbleStatus,
+    BubbleLine {
+        is_from_me: bool,
+        line_index: usize,
+    },
+    BubbleTime {
+        is_from_me: bool,
+    },
+    BubbleStatus {
+        is_from_me: bool,
+    },
+    BubbleReactions {
+        is_from_me: bool,
+    },
+    /// Blank row between bubbles for breathing room.
+    Gap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +45,10 @@ pub struct ThreadLayoutCtx<'a> {
     pub now_ms: i64,
     pub offset_secs: i32,
     pub glyphs: Glyphs,
+    pub bubble_max_pct: u16,
+    pub inner_pad: u16,
+    pub side_gutter: u16,
+    pub gap_rows: usize,
 }
 
 impl<'a> ThreadLayoutCtx<'a> {
@@ -42,6 +59,7 @@ impl<'a> ThreadLayoutCtx<'a> {
         now_ms: i64,
         offset_secs: i32,
     ) -> Self {
+        let theme = Theme::current();
         Self {
             thread,
             inner_width,
@@ -49,13 +67,27 @@ impl<'a> ThreadLayoutCtx<'a> {
             now_ms,
             offset_secs,
             glyphs: Glyphs::new(unicode),
+            bubble_max_pct: theme.bubble_max_width_pct,
+            inner_pad: theme.bubble_inner_pad(),
+            side_gutter: theme.bubble_side_gutter(),
+            gap_rows: theme.bubble_gap_rows(),
         }
     }
 
     pub fn bubble_max_width(&self) -> u16 {
         let w = self.inner_width;
-        let pct = (w as u32 * 75 / 100).max(1) as u16;
-        pct.min(w.saturating_sub(2))
+        let pct = (w as u32 * self.bubble_max_pct as u32 / 100).max(1) as u16;
+        pct.min(w.saturating_sub(self.side_gutter * 2))
+    }
+
+    fn wrap_width(&self) -> u16 {
+        self.bubble_max_width()
+            .saturating_sub(self.inner_pad * 2)
+            .max(1)
+    }
+
+    fn gap_after_bubble(&self) -> usize {
+        self.gap_rows
     }
 
     pub fn total_line_count(&self) -> usize {
@@ -79,13 +111,13 @@ impl<'a> ThreadLayoutCtx<'a> {
 
     fn bubble_line_count(&self, b: &Bubble) -> usize {
         if b.retracted {
-            return 1;
+            return 1 + self.gap_after_bubble();
         }
         let mut n = 0usize;
         if b.sender_label.is_some() {
             n += 1;
         }
-        let mw = self.bubble_max_width().saturating_sub(2);
+        let mw = self.wrap_width();
         let body = if b.text.is_empty() {
             " "
         } else {
@@ -102,6 +134,10 @@ impl<'a> ThreadLayoutCtx<'a> {
                 n += 1;
             }
         }
+        if !b.reactions.is_empty() {
+            n += 1;
+        }
+        n += self.gap_after_bubble();
         n
     }
 
@@ -188,6 +224,13 @@ impl<'a> ThreadLayoutCtx<'a> {
                 text: "Message retracted".into(),
                 item_index,
             });
+            for _ in 0..self.gap_after_bubble() {
+                out.push(ThreadLine {
+                    kind: ThreadLineKind::Gap,
+                    text: String::new(),
+                    item_index,
+                });
+            }
             return out;
         }
 
@@ -199,7 +242,7 @@ impl<'a> ThreadLayoutCtx<'a> {
             });
         }
 
-        let mw = self.bubble_max_width().saturating_sub(2);
+        let mw = self.wrap_width();
         let body = if b.text.is_empty() {
             " "
         } else {
@@ -222,7 +265,9 @@ impl<'a> ThreadLayoutCtx<'a> {
         }
 
         out.push(ThreadLine {
-            kind: ThreadLineKind::BubbleTime,
+            kind: ThreadLineKind::BubbleTime {
+                is_from_me: b.is_from_me,
+            },
             text: time,
             item_index,
         });
@@ -231,7 +276,7 @@ impl<'a> ThreadLayoutCtx<'a> {
             let status = bubble_status_text(&self.glyphs, &b.status);
             if !status.is_empty() {
                 out.push(ThreadLine {
-                    kind: ThreadLineKind::BubbleStatus,
+                    kind: ThreadLineKind::BubbleStatus { is_from_me: true },
                     text: status,
                     item_index,
                 });
@@ -243,14 +288,65 @@ impl<'a> ThreadLayoutCtx<'a> {
                     reason
                 );
                 out.push(ThreadLine {
-                    kind: ThreadLineKind::BubbleStatus,
+                    kind: ThreadLineKind::BubbleStatus { is_from_me: true },
                     text: fail,
                     item_index,
                 });
             }
         }
 
+        if !b.reactions.is_empty() {
+            let text = format_reaction_line(&b.reactions, self._unicode);
+            out.push(ThreadLine {
+                kind: ThreadLineKind::BubbleReactions {
+                    is_from_me: b.is_from_me,
+                },
+                text,
+                item_index,
+            });
+        }
+
+        for _ in 0..self.gap_after_bubble() {
+            out.push(ThreadLine {
+                kind: ThreadLineKind::Gap,
+                text: String::new(),
+                item_index,
+            });
+        }
+
         out
+    }
+}
+
+fn format_reaction_line(reactions: &[crate::viewmodel::ReactionChip], unicode: bool) -> String {
+    reactions
+        .iter()
+        .map(|r| {
+            let g = if unicode {
+                r.glyph.clone()
+            } else {
+                ascii_reaction(&r.kind)
+            };
+            if r.count > 1 {
+                format!("{g}{}", r.count)
+            } else {
+                g
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ascii_reaction(kind: &str) -> String {
+    match kind {
+        "love" => "<3".into(),
+        "like" => "+1".into(),
+        "dislike" => "-1".into(),
+        "laugh" => "ha".into(),
+        "emphasis" => "!!".into(),
+        "question" => "?".into(),
+        other if other.starts_with("emoji:") => other.trim_start_matches("emoji:").into(),
+        other => other.into(),
     }
 }
 

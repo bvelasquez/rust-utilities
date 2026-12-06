@@ -18,7 +18,7 @@ use crate::checks::{http_get, run_checks, CheckContext, CheckStatus};
 use crate::cli::{LogsArgs, SetupArgs};
 use crate::config::{default_data_dir, log_path, DEFAULT_SERVER_PORT, LAUNCH_AGENT_LABEL};
 use crate::discovery::{decide_binds, tailscale_info};
-use crate::pair::output::{build_pairing_display, print_pairing_block};
+use crate::pair::output::{build_pairing_options, print_pairing_block};
 
 const WAIT_DAEMON_SECS: u64 = 20;
 const PERM_POLL_MS: u64 = 2000;
@@ -134,14 +134,16 @@ pub(crate) async fn run_setup_inner<R: CommandRunner>(
 
     let store = AuthStore::open(&data_dir)?;
     let pairing = store.create_pairing_code()?;
-    let link_port = if plan.use_tls_link { 443 } else { port };
-    let display = build_pairing_display(
-        &plan.link_host,
-        link_port,
-        plan.use_tls_link,
-        &pairing.code,
-        pairing.expires_ms,
-    );
+    // Prefer live health (correct tls detection) over the setup plan alone.
+    let health = read_health(&data_dir).or_else(|| {
+        Some(crate::checks::health::HealthFile {
+            listening: plan.binds.iter().map(|b| format!("{b}:{port}")).collect(),
+            tls: plan.use_tls_link,
+            link_host: Some(plan.link_host.clone()),
+            ..Default::default()
+        })
+    });
+    let display = build_pairing_options(health.as_ref(), &pairing.code, pairing.expires_ms);
     if json {
         let ctx = CheckContext {
             runner,
@@ -159,6 +161,10 @@ pub(crate) async fn run_setup_inner<R: CommandRunner>(
                     "code": pairing.code,
                     "expires_ms": pairing.expires_ms,
                     "link": display.link,
+                    "links": display.options.iter().map(|o| serde_json::json!({
+                        "label": o.label,
+                        "link": o.link,
+                    })).collect::<Vec<_>>(),
                 },
                 "binds": plan.binds,
             })
@@ -215,10 +221,7 @@ pub(crate) fn install_binary_at<R: CommandRunner>(
     if current == target {
         codesign_app_or_bin(runner, target, default_app_target);
         ensure_cli_shim(target)?;
-        return Ok((
-            true,
-            format!("already at {}", target.display()),
-        ));
+        return Ok((true, format!("already at {}", target.display())));
     }
     if target.exists() {
         let same = fs::read(current).ok() == fs::read(target).ok();
@@ -282,7 +285,8 @@ fn codesign_app_or_bin<R: CommandRunner>(runner: &R, bin: &Path, as_app: bool) {
         if as_app {
             let app = stable_app_path();
             let p = app.to_str().unwrap_or("");
-            let _ = runner.output("codesign", &["--force", "--deep", "--sign", "-", p]);
+            let id = codesign_identity(runner);
+            let _ = runner.output("codesign", &["--force", "--deep", "--sign", id.as_str(), p]);
             return;
         }
     }
@@ -293,9 +297,46 @@ fn codesign_best_effort<R: CommandRunner>(runner: &R, path: &Path) {
     #[cfg(target_os = "macos")]
     {
         let p = path.to_str().unwrap_or("");
-        let _ = runner.output("codesign", &["--force", "--sign", "-", p]);
+        let id = codesign_identity(runner);
+        let _ = runner.output("codesign", &["--force", "--sign", id.as_str(), p]);
     }
     let _ = (runner, path);
+}
+
+/// Prefer a stable Developer ID / Apple Development identity so TCC grants
+/// (Full Disk Access) survive binary updates. Ad-hoc (`-`) gets a new cdhash
+/// every sign and macOS drops the old FDA entry.
+#[cfg(target_os = "macos")]
+fn codesign_identity<R: CommandRunner>(runner: &R) -> String {
+    let out = runner.output("security", &["find-identity", "-v", "-p", "codesigning"]);
+    if out.success {
+        let mut developer_id: Option<String> = None;
+        let mut apple_dev: Option<String> = None;
+        for line in out.stdout.lines() {
+            let Some(start) = line.find('"') else {
+                continue;
+            };
+            let rest = &line[start + 1..];
+            let Some(end) = rest.find('"') else {
+                continue;
+            };
+            let name = &rest[..end];
+            if name.starts_with("Developer ID Application:") {
+                developer_id = Some(name.to_owned());
+            } else if name.starts_with("Apple Development:") && apple_dev.is_none() {
+                apple_dev = Some(name.to_owned());
+            }
+        }
+        if let Some(id) = developer_id.or(apple_dev) {
+            return id;
+        }
+    }
+    "-".into()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn codesign_identity<R: CommandRunner>(_runner: &R) -> String {
+    "-".into()
 }
 
 fn resolve_lan(args: &SetupArgs, json: bool) -> anyhow::Result<bool> {

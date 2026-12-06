@@ -29,6 +29,8 @@ pub struct RawMessageRow {
     pub service: String,
     pub associated_message_guid: Option<String>,
     pub associated_message_type: i64,
+    /// Custom emoji tapback glyph (macOS 26+); `None` when column empty/absent.
+    pub associated_message_emoji: Option<String>,
     pub item_type: i64,
     pub group_action_type: i64,
     pub cache_has_attachments: bool,
@@ -154,9 +156,9 @@ impl ChatDb {
         let sql = "\
 SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
        m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.item_type, m.group_action_type, m.cache_has_attachments,
-       m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id, m.is_read, m.is_sent,
-       m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
+       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
+       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
+       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
 FROM message m
 JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
 JOIN chat c ON c.ROWID = cmj.chat_id
@@ -175,9 +177,9 @@ LIMIT ?2";
         let sql = "\
 SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
        m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.item_type, m.group_action_type, m.cache_has_attachments,
-       m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id, m.is_read, m.is_sent,
-       m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
+       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
+       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
+       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
 FROM message m
 JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
 JOIN chat c ON c.ROWID = cmj.chat_id
@@ -219,9 +221,9 @@ ORDER BY m.ROWID";
             "\
 SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
        m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.item_type, m.group_action_type, m.cache_has_attachments,
-       m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id, m.is_read, m.is_sent,
-       m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
+       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
+       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
+       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
 FROM message m
 JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
 JOIN chat c ON c.ROWID = cmj.chat_id
@@ -432,6 +434,47 @@ GROUP BY cmj.chat_id";
             .collect())
     }
 
+    /// All tapback add/remove rows, oldest first (for one-shot reaction backfill).
+    pub fn tapback_rows(&self) -> anyhow::Result<Vec<RawMessageRow>> {
+        let sql = "\
+SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
+       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
+       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
+       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
+       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
+FROM message m
+JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+JOIN chat c ON c.ROWID = cmj.chat_id
+LEFT JOIN handle h ON h.ROWID = m.handle_id
+WHERE (m.associated_message_type BETWEEN 2000 AND 2007
+    OR m.associated_message_type BETWEEN 3000 AND 3007)
+ORDER BY m.ROWID";
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt
+            .query_map([], map_raw_message)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Look up a single message by GUID (for folding tapbacks onto parents).
+    pub fn message_by_guid(&self, guid: &str) -> anyhow::Result<Option<RawMessageRow>> {
+        let sql = "\
+SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
+       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
+       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
+       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
+       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
+FROM message m
+JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+JOIN chat c ON c.ROWID = cmj.chat_id
+LEFT JOIN handle h ON h.ROWID = m.handle_id
+WHERE m.guid = ?1
+LIMIT 1";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query_map([guid], map_raw_message)?;
+        Ok(rows.next().transpose()?)
+    }
+
     pub fn attachments_for_message(
         &self,
         message_rowid: i64,
@@ -453,6 +496,24 @@ WHERE maj.message_id = ?1 ORDER BY a.ROWID";
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Resolve an attachment by Apple `attachment.guid`.
+    pub fn attachment_by_guid(&self, guid: &str) -> anyhow::Result<Option<RawAttachmentRow>> {
+        let sql = "\
+SELECT a.guid, a.filename, a.mime_type, a.transfer_name, a.total_bytes
+FROM attachment a WHERE a.guid = ?1 LIMIT 1";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query_map([guid], |r| {
+            Ok(RawAttachmentRow {
+                guid: r.get(0)?,
+                filename: r.get(1)?,
+                mime_type: r.get(2)?,
+                transfer_name: r.get(3)?,
+                total_bytes: r.get(4)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
     }
 
     /// Decode body: `text` column else `attributedBody`.
@@ -483,18 +544,19 @@ fn map_raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessageRow> {
         service: r.get(10)?,
         associated_message_guid: r.get(11)?,
         associated_message_type: r.get(12)?,
-        item_type: r.get(13)?,
-        group_action_type: r.get(14)?,
-        cache_has_attachments: r.get::<_, i64>(15)? != 0,
-        thread_originator_guid: r.get(16)?,
-        reply_to_guid: r.get(17)?,
-        balloon_bundle_id: r.get(18)?,
-        is_read: r.get::<_, i64>(19)? != 0,
-        is_sent: r.get::<_, i64>(20)? != 0,
-        is_delivered: r.get::<_, i64>(21)? != 0,
-        error: r.get(22)?,
-        handle_id: r.get(23)?,
-        chat_guid: r.get(24)?,
+        associated_message_emoji: r.get(13)?,
+        item_type: r.get(14)?,
+        group_action_type: r.get(15)?,
+        cache_has_attachments: r.get::<_, i64>(16)? != 0,
+        thread_originator_guid: r.get(17)?,
+        reply_to_guid: r.get(18)?,
+        balloon_bundle_id: r.get(19)?,
+        is_read: r.get::<_, i64>(20)? != 0,
+        is_sent: r.get::<_, i64>(21)? != 0,
+        is_delivered: r.get::<_, i64>(22)? != 0,
+        error: r.get(23)?,
+        handle_id: r.get(24)?,
+        chat_guid: r.get(25)?,
     })
 }
 

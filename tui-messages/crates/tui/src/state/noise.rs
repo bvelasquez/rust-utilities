@@ -1,0 +1,249 @@
+//! Heuristics for “noise” chats: 2FA / OTP / bank short-code SMS.
+
+use tm_client::NoiseFilterMode;
+use tm_proto::model::ChatKind;
+use tm_proto::Chat;
+
+/// Whether a chat should appear given the text filter and noise mode.
+pub fn chat_passes_filters(chat: &Chat, text_filter: &str, mode: NoiseFilterMode) -> bool {
+    let text = text_filter.trim().to_lowercase();
+    let text_ok = text.is_empty()
+        || chat.name.to_lowercase().contains(&text)
+        || chat.guid.to_lowercase().contains(&text);
+    if !text_ok {
+        return false;
+    }
+    let noise = is_noise_chat(chat);
+    match mode {
+        NoiseFilterMode::All => true,
+        NoiseFilterMode::Hide => !noise,
+        NoiseFilterMode::Only => noise,
+    }
+}
+
+/// Direct chats that look like short-code OTP / bank alert threads.
+pub fn is_noise_chat(chat: &Chat) -> bool {
+    if chat.kind != ChatKind::Direct {
+        return false;
+    }
+
+    // Only the Messages handle — contact display names like "Alex" must not count.
+    let handle = chat
+        .participants
+        .first()
+        .map(|p| p.handle.as_str())
+        .unwrap_or("");
+    let short = is_short_code_handle(handle);
+
+    let preview = chat
+        .last_message
+        .as_ref()
+        .map(|m| m.text.as_str())
+        .unwrap_or("");
+    let otp = looks_like_otp_or_bank(preview);
+
+    if short {
+        // Short-code SMS senders are almost always transactional.
+        return true;
+    }
+    // OTP / bank copy from a normal-looking handle (rare) — strong cues only.
+    if otp && has_strong_otp_cue(preview) {
+        return true;
+    }
+    if otp && preview_is_generic_alert(preview) && looks_like_service_title(&chat.name) {
+        return true;
+    }
+    false
+}
+
+fn is_short_code_handle(raw: &str) -> bool {
+    let h = raw.trim();
+    if h.is_empty() || h.contains('@') {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('+') {
+        let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+        // Real E.164 is 10+ digits; short +codes are rare but stay conservative.
+        return (4..=8).contains(&digits.len());
+    }
+    if h.chars().all(|c| c.is_ascii_digit()) {
+        return (4..=8).contains(&h.len());
+    }
+    // Alphanumeric short codes must include a digit (AMZN1, TXT231, …).
+    // Pure letter handles like contact-ish labels are not treated as short codes.
+    if (3..=12).contains(&h.len())
+        && h.chars().all(|c| c.is_ascii_alphanumeric())
+        && h.chars().any(|c| c.is_ascii_digit())
+        && h.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    // ALL-CAPS brand short codes stored as the handle (CHASE, AMZN, VERI).
+    if (3..=8).contains(&h.len())
+        && h.chars().all(|c| c.is_ascii_uppercase())
+        && h.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    false
+}
+
+fn looks_like_service_title(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() || n.contains('@') || n.starts_with('+') {
+        return false;
+    }
+    // Single token brand-ish titles without spaces (Chase, Venmo, …).
+    (2..=24).contains(&n.len()) && !n.contains(' ') && n.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn looks_like_otp_or_bank(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if OTP_KEYWORDS.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    if BANK_KEYWORDS.iter().any(|k| lower.contains(k)) {
+        return true;
+    }
+    false
+}
+
+fn has_strong_otp_cue(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    STRONG_OTP.iter().any(|k| lower.contains(k))
+}
+
+fn preview_is_generic_alert(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    BANK_KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+const OTP_KEYWORDS: &[&str] = &[
+    "verification code",
+    "auth code",
+    "authentication code",
+    "one-time",
+    "one time",
+    "otp",
+    "2fa",
+    "2-factor",
+    "passcode",
+    "security code",
+    "login code",
+    "use code",
+    "your code",
+    "code is",
+    "expires",
+    "verification:",
+];
+
+const STRONG_OTP: &[&str] = &[
+    "verification code",
+    "auth code",
+    "authentication code",
+    "one-time password",
+    "one time password",
+    "otp",
+    "2fa",
+    "security code",
+    "login code",
+];
+
+const BANK_KEYWORDS: &[&str] = &[
+    "fraud",
+    "declined",
+    "posted to your",
+    "acct ending",
+    "account ending",
+    "available balance",
+    "card ending",
+    "purchase at",
+    "was spent",
+    "debit card",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_proto::model::{MessagePreview, Participant};
+
+    fn direct(handle: &str, name: &str, preview: Option<&str>) -> Chat {
+        Chat {
+            guid: format!("any;-;{handle}"),
+            kind: ChatKind::Direct,
+            name: name.into(),
+            group_name: None,
+            service: "SMS".into(),
+            participants: vec![Participant {
+                handle: handle.into(),
+                name: None,
+            }],
+            last_message: preview.map(|t| MessagePreview {
+                guid: "m1".into(),
+                text: t.into(),
+                is_from_me: false,
+                sent_ms: 1,
+            }),
+            last_activity_ms: 1,
+            unread_count: 0,
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn otp_from_short_code() {
+        let c = direct(
+            "334455",
+            "334455",
+            Some("Your verification code is 482913. It expires in 10 minutes."),
+        );
+        assert!(is_noise_chat(&c));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only));
+    }
+
+    #[test]
+    fn chase_alert_short_brand() {
+        let c = direct(
+            "CHASE",
+            "Chase",
+            Some("Fraud alert: did you spend $42.15 at STORE?"),
+        );
+        assert!(is_noise_chat(&c));
+        let numeric = direct(
+            "24273",
+            "Chase",
+            Some("Fraud alert: did you spend $42.15 at STORE?"),
+        );
+        assert!(is_noise_chat(&numeric));
+    }
+
+    #[test]
+    fn normal_friend_not_noise() {
+        let c = direct(
+            "+15551234567",
+            "Alex",
+            Some("Want to grab lunch tomorrow?"),
+        );
+        assert!(!is_noise_chat(&c));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Hide));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Only));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::All));
+    }
+
+    #[test]
+    fn group_never_noise() {
+        let mut c = direct("334455", "334455", Some("Your code is 123456"));
+        c.kind = ChatKind::Group;
+        assert!(!is_noise_chat(&c));
+    }
+
+    #[test]
+    fn text_filter_stacks() {
+        let otp = direct("334455", "334455", Some("code 1111"));
+        let friend = direct("+15551234567", "Bob", Some("hi"));
+        assert!(chat_passes_filters(&friend, "bob", NoiseFilterMode::Hide));
+        assert!(!chat_passes_filters(&otp, "bob", NoiseFilterMode::Hide));
+        assert!(chat_passes_filters(&otp, "334", NoiseFilterMode::Only));
+    }
+}

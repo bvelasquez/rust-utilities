@@ -1,0 +1,30 @@
+# tm UI theme (Telegram-inspired)
+# Copy to ~/.config/tm/theme.yaml  OR  ~/.config/tm/themes/my-theme.yaml
+# Select with `theme = "my-theme"` in ~/.config/tm/config.toml or TM_THEME=my-theme
+
+name: my-theme
+border: rounded          # rounded | plain
+density: comfortable     # comfortable | compact
+bubble_max_width_pct: 72
+list_width_pct: 34
+reduced_motion: false
+
+colors:
+  bg: "#17212B"
+  surface: "#232E3C"
+  text: "#F5F5F5"
+  muted: "#7D8B99"
+  accent: "#2AABEE"
+  accent_fg: "#FFFFFF"
+  outgoing_bubble: "#2B5278"
+  outgoing_fg: "#F5F5F5"
+  incoming_bubble: "#242F3D"
+  incoming_fg: "#F5F5F5"
+  unread_badge: "#2AABEE"
+  unread_fg: "#FFFFFF"
+  border: "#0E1621"
+  border_focused: "#2AABEE"
+  ok: "#4FAE4E"
+  warn: "#E5A219"
+  err: "#E53935"
+  header_bg: "#17212B"

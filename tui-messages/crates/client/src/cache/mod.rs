@@ -668,6 +668,7 @@ mod tests {
                     state: OutboxState::Failed,
                     message_guid: None,
                     error: Some("nope".into()),
+                    attachment_path: None,
                     created_ms: 1,
                     updated_ms: 2,
                 },

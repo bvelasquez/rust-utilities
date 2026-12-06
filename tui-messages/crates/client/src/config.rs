@@ -9,7 +9,55 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ClientError, Result};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Chat-list filter for 2FA / bank / short-code “noise” conversations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseFilterMode {
+    /// Show every chat.
+    All,
+    /// Hide chats that look like OTP / bank short-codes (default).
+    #[default]
+    Hide,
+    /// Show only those noise chats.
+    Only,
+}
+
+impl NoiseFilterMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::Hide,
+            Self::Hide => Self::Only,
+            Self::Only => Self::All,
+        }
+    }
+
+    pub fn toast_label(self) -> &'static str {
+        match self {
+            Self::All => "Noise: off",
+            Self::Hide => "Noise: hide",
+            Self::Only => "Noise: only",
+        }
+    }
+
+    /// Compact status-bar label; `None` when showing everything.
+    pub fn status_label(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Hide => Some("Noise:hide"),
+            Self::Only => Some("Noise:only"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Hide => "hide",
+            Self::Only => "only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -22,6 +70,61 @@ pub struct Config {
     pub server_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
+    /// Active UI theme name (`telegram-dark`, `telegram-light`, `high-contrast`,
+    /// or a file under `~/.config/tm/themes/<name>.yaml`). Override with `TM_THEME`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    /// Optional layout density percent (75/100/125/150). Prefer `font_size` for
+    /// actual glyph size in kitty/iTerm.
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: u8,
+    /// Terminal font size in points (kitty via remote control, or iTerm2 OSC).
+    /// Changed live with `+`/`-` (or `Ctrl-+` / `Ctrl--`) and restored on startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    /// Chat-list noise filter (`all` / `hide` / `only`). Cycled with `f` in the TUI.
+    #[serde(default)]
+    pub noise_filter: NoiseFilterMode,
+}
+
+/// Default layout density (100% = theme defaults).
+pub fn default_ui_scale() -> u8 {
+    100
+}
+
+/// Snap to the nearest supported zoom step.
+pub fn clamp_ui_scale(value: u8) -> u8 {
+    const STEPS: [u8; 4] = [75, 100, 125, 150];
+    let mut best = STEPS[0];
+    let mut best_dist = value.abs_diff(best);
+    for step in STEPS.into_iter().skip(1) {
+        let dist = value.abs_diff(step);
+        if dist < best_dist {
+            best = step;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
+pub fn zoom_in_scale(current: u8) -> u8 {
+    let cur = clamp_ui_scale(current);
+    match cur {
+        75 => 100,
+        100 => 125,
+        125 => 150,
+        _ => 150,
+    }
+}
+
+pub fn zoom_out_scale(current: u8) -> u8 {
+    let cur = clamp_ui_scale(current);
+    match cur {
+        150 => 125,
+        125 => 100,
+        100 => 75,
+        _ => 75,
+    }
 }
 
 impl Config {
@@ -47,6 +150,10 @@ impl Config {
                     server_id: None,
                     server_name: None,
                     device_name: None,
+                    theme: None,
+                    ui_scale: default_ui_scale(),
+                    font_size: None,
+                    noise_filter: NoiseFilterMode::default(),
                 });
             }
         }
@@ -57,6 +164,23 @@ impl Config {
             }
             if let Some(token) = env_token {
                 c.token = Some(token);
+            }
+            if let Ok(theme) = std::env::var("TM_THEME") {
+                if !theme.is_empty() {
+                    c.theme = Some(theme);
+                }
+            }
+            if let Ok(scale) = std::env::var("TM_UI_SCALE") {
+                if let Ok(n) = scale.parse::<u8>() {
+                    c.ui_scale = clamp_ui_scale(n);
+                }
+            } else {
+                c.ui_scale = clamp_ui_scale(c.ui_scale);
+            }
+            if let Ok(fs) = std::env::var("TM_FONT_SIZE") {
+                if let Ok(n) = fs.parse::<f32>() {
+                    c.font_size = Some(n.clamp(8.0, 48.0));
+                }
             }
         }
 
@@ -125,6 +249,14 @@ impl Config {
         if let Some(ref name) = self.device_name {
             lines.push(format!("device_name = {name}"));
         }
+        if let Some(ref theme) = self.theme {
+            lines.push(format!("theme = {theme}"));
+        }
+        lines.push(format!("ui_scale = {}", self.ui_scale));
+        if let Some(pt) = self.font_size {
+            lines.push(format!("font_size = {pt}"));
+        }
+        lines.push(format!("noise_filter = {}", self.noise_filter.as_str()));
         if self.token.is_some() || self.token_cmd.is_some() {
             if let Some(t) = &self.token {
                 lines.push(format!("token = {}", redact_token(t)));

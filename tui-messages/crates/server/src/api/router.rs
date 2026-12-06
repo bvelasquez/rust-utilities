@@ -9,7 +9,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use tm_proto::MAX_WAIT_SECS;
+use tm_proto::{MAX_ATTACHMENT_BYTES, MAX_WAIT_SECS};
 use tower_http::compression::CompressionLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
@@ -19,7 +19,8 @@ use super::handlers;
 use super::middleware::require_auth;
 use super::state::ApiState;
 
-const BODY_LIMIT: usize = 64 * 1024;
+/// Large enough for attachment uploads (25 MiB) plus a small margin.
+const BODY_LIMIT: usize = MAX_ATTACHMENT_BYTES + 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn router(state: ApiState) -> Router {
@@ -44,9 +45,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/messages", post(handlers::post_messages))
         .route("/v1/outbox/{client_id}", get(handlers::get_outbox))
         .route(
-            "/v1/attachments/{id}",
-            get(handlers::reserved_not_implemented),
+            "/v1/attachments",
+            axum::routing::post(handlers::post_attachment),
         )
+        .route("/v1/attachments/{id}", get(handlers::get_attachment))
         .route("/v1/search", get(handlers::reserved_not_implemented))
         .route(
             "/v1/chats/{guid}/read",

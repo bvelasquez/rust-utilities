@@ -1,11 +1,12 @@
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::viewmodel::{Overlay, ViewModel};
 
+use super::paint::fill_bg;
 use super::theme::Theme;
 use super::wrap::truncate_ellipsis;
 
@@ -13,7 +14,10 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
     let Some(ref overlay) = vm.overlay else {
         return;
     };
+
+    fill_bg(frame, area, theme);
     frame.render_widget(Clear, area);
+    fill_bg(frame, area, theme);
 
     let popup_w = (area.width * 3 / 4).clamp(24, area.width);
     let popup_h = (area.height * 3 / 4).clamp(10, area.height);
@@ -47,6 +51,18 @@ struct PickerParams<'a> {
     empty: &'a str,
 }
 
+fn modal_block<'a>(title: &str, theme: &Theme) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(theme.border_type())
+        .border_style(theme.style_border(true))
+        .style(Style::default().bg(theme.surface))
+        .title(Span::styled(
+            format!(" {title} "),
+            theme.style_title().bg(theme.surface),
+        ))
+}
+
 fn draw_picker(frame: &mut Frame, area: Rect, theme: &Theme, params: PickerParams<'_>) {
     let PickerParams {
         title,
@@ -55,10 +71,7 @@ fn draw_picker(frame: &mut Frame, area: Rect, theme: &Theme, params: PickerParam
         selected,
         empty,
     } = params;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme.style_accent())
-        .title(format!(" {title} "));
+    let block = modal_block(title, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -70,7 +83,7 @@ fn draw_picker(frame: &mut Frame, area: Rect, theme: &Theme, params: PickerParam
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw("> "),
-            Span::styled(query, theme.style_text()),
+            Span::styled(query, theme.style_text().bg(theme.surface)),
         ])),
         query_area,
     );
@@ -91,15 +104,15 @@ fn draw_picker(frame: &mut Frame, area: Rect, theme: &Theme, params: PickerParam
     for (i, item) in results.iter().enumerate() {
         let title = truncate_ellipsis(&item.title, inner.width.saturating_sub(2));
         let style = if i == selected {
-            theme.style_selected()
+            theme.style_selected_row().bg(theme.surface)
         } else {
-            theme.style_text()
+            theme.style_text().bg(theme.surface)
         };
         let mut spans = vec![Span::styled(format!(" {title}"), style)];
         if !item.subtitle.is_empty() {
             spans.push(Span::styled(
                 format!(" — {}", truncate_ellipsis(&item.subtitle, inner.width / 2)),
-                theme.style_muted(),
+                theme.style_muted().bg(theme.surface),
             ));
         }
         lines.push(Line::from(spans));
@@ -113,16 +126,13 @@ fn draw_new_message(
     theme: &Theme,
     n: &crate::viewmodel::NewMessageView,
 ) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme.style_accent())
-        .title(" New message ");
+    let block = modal_block("New message", theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let mut lines = vec![Line::from(vec![
         Span::raw("To: "),
-        Span::styled(n.to_input.as_str(), theme.style_text()),
+        Span::styled(n.to_input.as_str(), theme.style_text().bg(theme.surface)),
     ])];
     if let Some(ref err) = n.error {
         lines.push(Line::from(Span::styled(
@@ -135,9 +145,9 @@ fn draw_new_message(
     } else {
         for (i, s) in n.suggestions.iter().enumerate() {
             let style = if i == n.selected {
-                theme.style_selected()
+                theme.style_selected_row().bg(theme.surface)
             } else {
-                theme.style_text()
+                theme.style_text().bg(theme.surface)
             };
             lines.push(Line::from(Span::styled(
                 format!(" {} — {}", s.title, s.subtitle),
@@ -154,21 +164,23 @@ fn draw_new_message(
 }
 
 fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme.style_accent())
-        .title(" Help ");
+    let block = modal_block("Help", theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let text = "\
-Chat list: j/k g/G Enter / n ^K ? q
-Thread: j/k PgUp/PgDn Home/End Tab Esc r
-Composer: Enter send  Shift-Enter newline  Esc  ^C
-Overlays: type  ↑↓  Enter  Esc";
+Chat list: j/k g/G Enter / f noise n ^K ? q  R refresh  +/- font
+Thread: j/k PgUp/PgDn Tab Esc r retry  R refresh  +/- font
+Composer: Enter send  Shift-Enter newline  Esc  ^D/^C quit  ^A attach path
+Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
+Overlays: type  ↑↓  Enter  Esc
+Font: +/- changes kitty/iTerm size (saved as font_size)
+Noise: f cycles All → Hide → Only (2FA/bank short-codes; saved)
+Reactions: shown under bubbles (display-only)
+Attachments: o opens file · composer ^A sends path as file";
     frame.render_widget(
         Paragraph::new(text)
-            .style(theme.style_text())
+            .style(theme.style_text().bg(theme.surface))
             .wrap(Wrap { trim: true }),
         inner,
     );

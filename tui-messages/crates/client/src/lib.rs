@@ -7,7 +7,10 @@ pub mod outbox;
 pub mod sync;
 
 pub use cache::Cache;
-pub use config::{config_dir, data_dir, Config};
+pub use config::{
+    clamp_ui_scale, config_dir, data_dir, default_ui_scale, zoom_in_scale, zoom_out_scale, Config,
+    NoiseFilterMode,
+};
 pub use error::{ClientError, Result};
 pub use http::Client;
 pub use outbox::{Outbox, PendingMessage, SendTarget};

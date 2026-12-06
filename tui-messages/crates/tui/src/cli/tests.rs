@@ -276,6 +276,7 @@ fn send_text_mentions_unconfirmed_note() {
         state: OutboxState::Sent,
         message_guid: None,
         error: None,
+        attachment_path: None,
         created_ms: 1,
         updated_ms: 2,
     };

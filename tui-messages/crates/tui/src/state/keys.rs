@@ -27,6 +27,18 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
         return vec![Action::Quit];
     }
+    // Font size + refresh work even in composer.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('=') | KeyCode::Char('+') => return vec![Action::ZoomIn],
+            KeyCode::Char('-') | KeyCode::Char('_') => return vec![Action::ZoomOut],
+            KeyCode::Char('r') => return vec![Action::Refresh],
+            _ => {}
+        }
+    }
+    if matches!(key.code, KeyCode::F(5)) {
+        return vec![Action::Refresh];
+    }
 
     if state.overlay.is_some() {
         return handle_overlay_key(state, key, ctx);
@@ -75,9 +87,32 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
         (_, KeyCode::Char('?')) => {
             state.overlay = Some(OverlayState::Help);
         }
+        (_, KeyCode::Char('+') | KeyCode::Char('=')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::ZoomIn);
+            }
+        }
+        (_, KeyCode::Char('-')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::ZoomOut);
+            }
+        }
         (_, KeyCode::Char('q')) => {
             if !typing_in_filter(state) {
                 actions.push(Action::Quit);
+            }
+        }
+        (_, KeyCode::Char('R')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::Refresh);
+            }
+        }
+        (m, KeyCode::Char('f')) if !m.contains(KeyModifiers::CONTROL) => {
+            if !typing_in_filter(state) {
+                state.noise_filter = state.noise_filter.cycle();
+                state.list_cursor = 0;
+                actions.push(Action::PersistNoiseFilter);
+                actions.push(Action::ShowToast(state.noise_filter.toast_label().into()));
             }
         }
         (_, KeyCode::Char('j') | KeyCode::Down) => {
@@ -165,10 +200,28 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         KeyCode::Tab | KeyCode::Esc => {
             cycle_focus(state);
         }
+        KeyCode::Char('?') => {
+            state.overlay = Some(OverlayState::Help);
+        }
+        KeyCode::Char('+') | KeyCode::Char('=') => {
+            actions.push(Action::ZoomIn);
+        }
+        KeyCode::Char('-') => {
+            actions.push(Action::ZoomOut);
+        }
+        KeyCode::Char('q') => {
+            actions.push(Action::Quit);
+        }
+        KeyCode::Char('R') => {
+            actions.push(Action::Refresh);
+        }
         KeyCode::Char('r') => {
             if let Some(cid) = ctx_first_failed(ctx) {
                 actions.push(Action::RetrySend(cid));
             }
+        }
+        KeyCode::Char('o') => {
+            actions.push(Action::OpenAttachment);
         }
         _ => {}
     }
@@ -180,6 +233,16 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if ctrl && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+        let path = state.composer_text.trim().to_string();
+        if !path.is_empty() {
+            state.composer_text.clear();
+            state.composer_cursor = 0;
+            actions.push(Action::AttachFile(path));
+        }
+        return actions;
+    }
 
     match key.code {
         KeyCode::Enter if !(shift || alt || ctrl) => {
@@ -199,6 +262,9 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         KeyCode::Esc => {
             state.focus = Focus::Thread;
+        }
+        KeyCode::Char('q') if ctrl => {
+            actions.push(Action::Quit);
         }
         KeyCode::Tab => cycle_focus(state),
         KeyCode::Backspace => {
@@ -453,5 +519,73 @@ mod tests {
         assert!(st.filter_active);
         handle_key(&mut st, key_char('x'), &KeyContext::default());
         assert_eq!(st.chat_filter, "x");
+    }
+
+    #[test]
+    fn noise_filter_f_cycles() {
+        use tm_client::NoiseFilterMode;
+        let mut st = AppState::default();
+        assert_eq!(st.noise_filter, NoiseFilterMode::Hide);
+        let acts = handle_key(&mut st, key_char('f'), &KeyContext::default());
+        assert_eq!(st.noise_filter, NoiseFilterMode::Only);
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::PersistNoiseFilter)));
+        handle_key(&mut st, key_char('f'), &KeyContext::default());
+        assert_eq!(st.noise_filter, NoiseFilterMode::All);
+        handle_key(&mut st, key_char('f'), &KeyContext::default());
+        assert_eq!(st.noise_filter, NoiseFilterMode::Hide);
+    }
+
+    #[test]
+    fn quit_from_thread_and_ctrl_d() {
+        let mut st = AppState::default();
+        st.focus = Focus::Thread;
+        let acts = handle_key(&mut st, key_char('q'), &KeyContext::default());
+        assert!(acts.iter().any(|a| matches!(a, Action::Quit)));
+
+        let mut st = AppState::default();
+        st.focus = Focus::Composer;
+        st.composer_text = "still typing".into();
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &KeyContext::default(),
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::Quit)));
+    }
+
+    #[test]
+    fn zoom_keys() {
+        let mut st = AppState::default();
+        st.focus = Focus::Thread;
+        let acts = handle_key(&mut st, key_char('+'), &KeyContext::default());
+        assert!(acts.iter().any(|a| matches!(a, Action::ZoomIn)));
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL),
+            &KeyContext::default(),
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::ZoomOut)));
+    }
+
+    #[test]
+    fn refresh_keys() {
+        let mut st = AppState::default();
+        st.focus = Focus::ChatList;
+        let acts = handle_key(&mut st, key_char('R'), &KeyContext::default());
+        assert!(acts.iter().any(|a| matches!(a, Action::Refresh)));
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &KeyContext::default(),
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::Refresh)));
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::F(5), KeyModifiers::empty()),
+            &KeyContext::default(),
+        );
+        assert!(acts.iter().any(|a| matches!(a, Action::Refresh)));
     }
 }

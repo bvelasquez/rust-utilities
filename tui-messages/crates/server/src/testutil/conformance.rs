@@ -939,6 +939,7 @@ pub fn sample_outbox(client_id: &str, chat_guid: &str, text: &str) -> OutboxItem
         state: OutboxState::Queued,
         message_guid: None,
         error: None,
+        attachment_path: None,
         created_ms: 0,
         updated_ms: 0,
     }

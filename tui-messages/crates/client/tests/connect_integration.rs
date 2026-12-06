@@ -227,6 +227,10 @@ async fn diagnose_ordering_with_config() {
         server_id: Some("srv-test".into()),
         server_name: Some("Test Mac".into()),
         device_name: Some("dev".into()),
+        theme: None,
+        ui_scale: 125,
+        font_size: None,
+        noise_filter: tm_client::NoiseFilterMode::default(),
     };
 
     let checks = diagnose(Some(&cfg)).await;

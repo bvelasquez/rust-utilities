@@ -1,13 +1,15 @@
 //! Interactive TUI application loop (App agent).
 
 mod terminal;
+mod terminal_font;
 
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tm_client::SyncUpdate;
 
@@ -20,12 +22,20 @@ use crate::state::{
 };
 use crate::sync_bridge::{self, Bridge};
 use crate::ui;
+use crate::viewmodel::Focus;
 
 const FRAME_MIN_MS: u64 = 16;
 const TOAST_MS: i64 = 4_000;
 const MIN_MESSAGES: usize = 40;
 
 pub use terminal::{init_terminal, restore_terminal};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventOutcome {
+    Quit,
+    Dirty,
+    Ignored,
+}
 
 pub async fn run(json: bool) -> anyhow::Result<()> {
     let _ = json;
@@ -34,21 +44,40 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
         return Ok(());
     };
 
+    let theme_result = ui::bootstrap_theme(config.theme.as_deref());
+    if let Some(w) = &theme_result.warning {
+        tracing::warn!("{w}");
+    }
+    ui::Theme::install(theme_result.theme);
+    ui::set_ui_scale(config.ui_scale);
+    // Apply saved terminal font size once before the UI loop (kitty/iTerm).
+    if let Some(pt) = config.font_size {
+        let pt = terminal_font::clamp_points(pt);
+        let _ = tokio::task::spawn_blocking(move || terminal_font::set_points(pt)).await;
+    }
+
     let (bridge, mut updates) = sync_bridge::start(&config).await?;
     terminal::install_panic_hook();
     terminal::init_terminal()?;
 
-    let run_result = run_loop(bridge, &mut updates).await;
+    let run_result = run_loop(bridge, &mut updates, config).await;
     let _ = terminal::restore_terminal();
+    // Background sync/outbox/event-reader tasks can outlive the UI loop; leave
+    // the process immediately after a clean quit so the shell prompt returns.
+    if run_result.is_ok() {
+        std::process::exit(0);
+    }
     run_result
 }
 
 async fn run_loop(
     bridge: Bridge,
     updates: &mut tokio::sync::mpsc::UnboundedReceiver<SyncUpdate>,
+    mut config: tm_client::Config,
 ) -> anyhow::Result<()> {
     let mut state = AppState {
         sync_status: bridge.initial_status(),
+        noise_filter: config.noise_filter,
         ..AppState::default()
     };
 
@@ -66,11 +95,17 @@ async fn run_loop(
         tokio::select! {
             maybe_evt = evt_rx.recv() => {
                 if let Some(evt) = maybe_evt {
-                    if handle_crossterm_event(&mut state, &bridge, evt).await? {
-                        bridge.shutdown();
-                        return Ok(());
+                    match handle_crossterm_event(&mut state, &bridge, &mut config, evt).await? {
+                        EventOutcome::Quit => {
+                            bridge.shutdown();
+                            // Drop the receiver so the event-reader thread observes
+                            // a closed channel and exits.
+                            drop(evt_rx);
+                            return Ok(());
+                        }
+                        EventOutcome::Dirty => dirty = true,
+                        EventOutcome::Ignored => {}
                     }
-                    dirty = true;
                 }
             }
             maybe_upd = updates.recv() => {
@@ -137,34 +172,171 @@ async fn run_loop(
 async fn handle_crossterm_event(
     state: &mut AppState,
     bridge: &Bridge,
+    config: &mut tm_client::Config,
     evt: Event,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<EventOutcome> {
     match evt {
-        Event::Key(key) if key.kind == KeyEventKind::Press => {
+        Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => {
             let snapshot = build_snapshot(bridge, state)?;
             let filtered = filtered_guids(state, &snapshot);
             sync_list_selection(state, &filtered);
             let ctx = build_key_context(state, &snapshot);
             let actions = handle_key(state, key, &ctx);
-            return execute_actions(state, bridge, actions).await;
+            return execute_actions(state, bridge, config, actions).await;
+        }
+        Event::Mouse(me) => {
+            return handle_mouse_event(state, bridge, config, me).await;
         }
         Event::Paste(text) => {
             apply_paste(state, &text);
+            return Ok(EventOutcome::Dirty);
         }
+        Event::Resize(_, _) => return Ok(EventOutcome::Dirty),
         _ => {}
     }
-    Ok(false)
+    Ok(EventOutcome::Ignored)
+}
+
+async fn handle_mouse_event(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &mut tm_client::Config,
+    me: MouseEvent,
+) -> anyhow::Result<EventOutcome> {
+    // Mouse capture emits a flood of Moved events; never build a ViewModel for them.
+    if !matches!(
+        me.kind,
+        MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+    ) {
+        return Ok(EventOutcome::Ignored);
+    }
+
+    if state.overlay.is_some() {
+        if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+            state.overlay = None;
+            return Ok(EventOutcome::Dirty);
+        }
+        return Ok(EventOutcome::Ignored);
+    }
+
+    let snapshot = build_snapshot(bridge, state)?;
+    let filtered = filtered_guids(state, &snapshot);
+    sync_list_selection(state, &filtered);
+
+    let (cols, rows) = crossterm::terminal::size()?;
+    let area = Rect::new(0, 0, cols, rows);
+    let unicode = terminal_supports_unicode();
+    let mut vm = build_view_model(state, &snapshot, now_ms(), local_offset_secs(), unicode);
+    let metrics = ui::thread_metrics(&vm, area);
+    if let Some(ref mut thread) = vm.thread {
+        thread.scroll_from_bottom = state.scroll_from_bottom.min(metrics.max_scroll);
+    }
+
+    let hit = ui::hit_test(&vm, area, me.column, me.row);
+    let mut actions = Vec::new();
+    let mut changed = false;
+
+    match me.kind {
+        MouseEventKind::Down(MouseButton::Left) => match hit {
+            ui::HitTarget::ListRow { index } => {
+                if index < filtered.len() {
+                    state.list_cursor = index;
+                    state.selected_chat_guid = Some(filtered[index].clone());
+                    actions.push(Action::OpenChat(filtered[index].clone()));
+                    state.focus = Focus::Composer;
+                    changed = true;
+                }
+            }
+            ui::HitTarget::ThreadBody => {
+                if state.focus != Focus::Thread {
+                    state.focus = Focus::Thread;
+                    changed = true;
+                }
+            }
+            ui::HitTarget::Composer => {
+                if (state.open_chat_guid.is_some() || state.draft_to.is_some())
+                    && state.focus != Focus::Composer
+                {
+                    state.focus = Focus::Composer;
+                    changed = true;
+                }
+            }
+            ui::HitTarget::Status | ui::HitTarget::Outside => {}
+        },
+        MouseEventKind::ScrollUp => match hit {
+            ui::HitTarget::ListRow { .. } => {
+                if state.list_cursor > 0 {
+                    state.list_cursor -= 1;
+                    if let Some(g) = filtered.get(state.list_cursor) {
+                        state.selected_chat_guid = Some(g.clone());
+                    }
+                    changed = true;
+                }
+            }
+            ui::HitTarget::ThreadBody => {
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+                changed = true;
+            }
+            ui::HitTarget::Composer | ui::HitTarget::Status | ui::HitTarget::Outside => {}
+        },
+        MouseEventKind::ScrollDown => match hit {
+            ui::HitTarget::ListRow { .. } => {
+                if !filtered.is_empty() {
+                    let next = (state.list_cursor + 1).min(filtered.len() - 1);
+                    if next != state.list_cursor {
+                        state.list_cursor = next;
+                        if let Some(g) = filtered.get(state.list_cursor) {
+                            state.selected_chat_guid = Some(g.clone());
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            ui::HitTarget::ThreadBody => {
+                let prev = state.scroll_from_bottom;
+                state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
+                changed = state.scroll_from_bottom != prev;
+            }
+            ui::HitTarget::Composer | ui::HitTarget::Status | ui::HitTarget::Outside => {}
+        },
+        _ => {}
+    }
+
+    if !actions.is_empty() {
+        return execute_actions(state, bridge, config, actions).await;
+    }
+    Ok(if changed {
+        EventOutcome::Dirty
+    } else {
+        EventOutcome::Ignored
+    })
 }
 
 async fn execute_actions(
     state: &mut AppState,
     bridge: &Bridge,
+    config: &mut tm_client::Config,
     actions: Vec<Action>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<EventOutcome> {
     let mut quit = false;
     for action in actions {
         match action {
             Action::Quit => quit = true,
+            Action::ZoomIn => {
+                apply_font_bump(state, config, 1).await;
+            }
+            Action::ZoomOut => {
+                apply_font_bump(state, config, -1).await;
+            }
+            Action::Refresh => {
+                bridge.sync.request_refresh();
+                if let Some(guid) = state.open_chat_guid.clone() {
+                    spawn_refresh_messages(bridge, guid);
+                }
+                state.toast = Some(("Refreshing…".into(), now_ms() + TOAST_MS));
+            }
             Action::OpenChat(guid) => {
                 state.open_chat_guid = Some(guid.clone());
                 state.draft_to = None;
@@ -189,9 +361,57 @@ async fn execute_actions(
             Action::ShowToast(msg) => {
                 state.toast = Some((msg, now_ms() + TOAST_MS));
             }
+            Action::PersistNoiseFilter => {
+                config.noise_filter = state.noise_filter;
+                if let Err(e) = config.save() {
+                    state.toast = Some((format!("noise filter save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::OpenAttachment => {
+                open_newest_attachment(state, bridge).await;
+            }
+            Action::AttachFile(path) => {
+                send_attachment_file(state, bridge, path).await;
+            }
         }
     }
-    Ok(quit)
+    Ok(if quit {
+        EventOutcome::Quit
+    } else {
+        EventOutcome::Dirty
+    })
+}
+
+async fn apply_font_bump(state: &mut AppState, config: &mut tm_client::Config, steps: i32) {
+    let next = terminal_font::bump_points(config.font_size, steps);
+    // Never run `kitten` on the UI thread; also time out so a stuck RC can't freeze input.
+    let applied = tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::task::spawn_blocking(move || terminal_font::set_points(next)),
+    )
+    .await;
+    match applied {
+        Ok(Ok(Ok(change))) => {
+            config.font_size = Some(change.points);
+            if let Err(e) = config.save() {
+                state.toast = Some((format!("font save failed: {e}"), now_ms() + TOAST_MS));
+            } else {
+                state.toast = Some((format!("Font {:.0}pt", change.points), now_ms() + TOAST_MS));
+            }
+        }
+        Ok(Ok(Err(e))) => {
+            state.toast = Some((e, now_ms() + TOAST_MS));
+        }
+        Ok(Err(e)) => {
+            state.toast = Some((format!("font change failed: {e}"), now_ms() + TOAST_MS));
+        }
+        Err(_) => {
+            state.toast = Some((
+                "Font change timed out (check kitty remote control)".into(),
+                now_ms() + TOAST_MS,
+            ));
+        }
+    }
 }
 
 fn on_sync_update(state: &mut AppState, bridge: &Bridge, upd: SyncUpdate) {
@@ -225,14 +445,11 @@ fn build_snapshot(bridge: &Bridge, state: &AppState) -> anyhow::Result<DataSnaps
 }
 
 fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
-    let filter = state.chat_filter.trim().to_lowercase();
     let chat_count = data
         .chats
         .iter()
         .filter(|c| {
-            filter.is_empty()
-                || c.name.to_lowercase().contains(&filter)
-                || c.guid.to_lowercase().contains(&filter)
+            crate::state::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
         })
         .count();
 
@@ -271,14 +488,11 @@ fn overlay_choices_from_picker(items: Vec<crate::viewmodel::PickerItem>) -> Vec<
 }
 
 fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
-    let filter = state.chat_filter.trim().to_lowercase();
     let mut rows: Vec<_> = data
         .chats
         .iter()
         .filter(|c| {
-            filter.is_empty()
-                || c.name.to_lowercase().contains(&filter)
-                || c.guid.to_lowercase().contains(&filter)
+            crate::state::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
         })
         .collect();
     rows.sort_by_key(|c| std::cmp::Reverse(c.last_activity_ms));
@@ -308,6 +522,103 @@ fn spawn_load_older(bridge: &Bridge, guid: String) {
     });
 }
 
+fn spawn_refresh_messages(bridge: &Bridge, guid: String) {
+    let sync = Arc::clone(&bridge.sync);
+    tokio::spawn(async move {
+        let _ = sync.refresh_messages(&guid).await;
+    });
+}
+
+async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
+    let Some(chat) = state.open_chat_guid.clone() else {
+        state.toast = Some(("Open a chat first".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    let att_id = {
+        let Ok(guard) = bridge.cache.lock() else {
+            state.toast = Some(("Cache locked".into(), now_ms() + TOAST_MS));
+            return;
+        };
+        let Ok(msgs) = guard.messages(&chat, 80, None) else {
+            state.toast = Some(("No messages".into(), now_ms() + TOAST_MS));
+            return;
+        };
+        msgs.iter()
+            .rev()
+            .find_map(|m| m.attachments.first().map(|a| a.id.clone()))
+    };
+    let Some(id) = att_id else {
+        state.toast = Some(("No attachment in this chat".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    state.toast = Some(("Opening attachment…".into(), now_ms() + TOAST_MS));
+    match bridge.client.download_attachment(&id).await {
+        Ok(path) => {
+            let open_result = tokio::task::spawn_blocking(move || open_local_path(&path)).await;
+            match open_result {
+                Ok(Ok(())) => {
+                    state.toast = Some(("Opened attachment".into(), now_ms() + TOAST_MS));
+                }
+                Ok(Err(e)) => {
+                    state.toast = Some((format!("open failed: {e}"), now_ms() + TOAST_MS));
+                }
+                Err(e) => {
+                    state.toast = Some((format!("open failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+        }
+        Err(e) => {
+            state.toast = Some((format!("download failed: {e}"), now_ms() + TOAST_MS));
+        }
+    }
+}
+
+fn open_local_path(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("open not supported on this OS".into())
+    }
+}
+
+async fn send_attachment_file(state: &mut AppState, bridge: &Bridge, path: String) {
+    let Some(chat) = state.open_chat_guid.clone() else {
+        state.toast = Some(("Open a chat to attach a file".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    let p = std::path::PathBuf::from(path.trim());
+    if !p.is_file() {
+        state.toast = Some((format!("not a file: {}", p.display()), now_ms() + TOAST_MS));
+        return;
+    }
+    state.toast = Some(("Uploading attachment…".into(), now_ms() + TOAST_MS));
+    match bridge.client.upload_and_send_file(&chat, &p).await {
+        Ok(_) => {
+            state.toast = Some(("Attachment queued".into(), now_ms() + TOAST_MS));
+            bridge.sync.request_refresh();
+        }
+        Err(e) => {
+            state.toast = Some((format!("attach failed: {e}"), now_ms() + TOAST_MS));
+        }
+    }
+}
+
 fn log_client_err(err: tm_client::ClientError) {
     tracing::warn!(error = %err, "client action failed");
 }
@@ -325,13 +636,43 @@ fn local_offset_secs() -> i32 {
 
 fn event_reader_loop(tx: tokio::sync::mpsc::UnboundedSender<Event>) {
     loop {
-        if event::poll(Duration::from_millis(50)).unwrap_or(false) {
-            if let Ok(evt) = event::read() {
-                let _ = tx.send(evt);
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(10));
+        if tx.is_closed() {
+            break;
         }
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => match event::read() {
+                Ok(evt) => {
+                    if !forward_event(&evt) {
+                        continue;
+                    }
+                    if tx.send(evt).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            },
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Drop high-frequency noise before it reaches the async UI loop.
+fn forward_event(evt: &Event) -> bool {
+    match evt {
+        Event::Mouse(me) => matches!(
+            me.kind,
+            MouseEventKind::Down(_)
+                | MouseEventKind::Up(_)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        ),
+        Event::Key(key) => key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat,
+        Event::Paste(_) | Event::Resize(_, _) => true,
+        // FocusGained/FocusLost/etc. — ignore.
+        _ => false,
     }
 }
 

@@ -1,8 +1,14 @@
+//! Telegram-style composer painted with `ratatui-textarea`.
+//!
+//! `ComposerView` remains the source of truth (keys/send live in `state`).
+//! Each frame we rebuild a `TextArea` from that view for display only —
+//! Enter-to-send stays in the app loop.
+
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::Block;
 use ratatui::Frame;
+use ratatui_textarea::{CursorMove, TextArea};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::viewmodel::{ComposerView, Focus, ViewModel};
@@ -35,100 +41,67 @@ pub fn draw_composer(
 ) {
     let c = &vm.composer;
     let focused = vm.focus == Focus::Composer && vm.overlay.is_none();
-    let border_style = if focused {
-        theme.style_accent()
-    } else if c.enabled {
-        theme.style_dim_focus()
-    } else {
-        theme.style_muted()
-    };
-
-    let title = composer_title(c);
 
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            title,
-            theme.style_text().add_modifier(Modifier::BOLD),
-        ));
+        .borders(theme.block_borders())
+        .border_type(theme.border_type())
+        .border_style(theme.style_border(focused))
+        .style(Style::default().bg(theme.surface));
 
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width == 0 || inner.height == 0 {
-        return;
+    let mut textarea = TextArea::from(c.text.lines());
+    textarea.set_block(block);
+    textarea.set_style(if c.enabled {
+        theme.style_text().bg(theme.surface)
+    } else {
+        theme.style_muted().bg(theme.surface)
+    });
+    textarea.set_cursor_line_style(Style::default().bg(theme.surface));
+    if focused && set_cursor && c.enabled {
+        textarea.set_cursor_style(
+            Style::default()
+                .bg(theme.accent)
+                .fg(theme.accent_fg)
+                .add_modifier(Modifier::BOLD),
+        );
+    } else {
+        textarea.set_cursor_style(Style::default().bg(theme.surface));
     }
 
-    let (content, style) = if c.text.is_empty() {
-        (
-            if c.placeholder.is_empty() {
-                " ".to_string()
-            } else {
-                c.placeholder.clone()
-            },
-            theme.style_muted(),
-        )
-    } else if c.enabled {
-        (c.text.clone(), theme.style_text())
-    } else {
-        (c.text.clone(), theme.style_muted())
-    };
-
-    let wrapped = wrap_lines(&content, inner.width);
-    let scroll = wrapped.len().saturating_sub(MAX_COMPOSER_LINES);
-    let visible: Vec<Line> = wrapped
-        .into_iter()
-        .skip(scroll)
-        .take(MAX_COMPOSER_LINES)
-        .map(|s| Line::from(Span::styled(s, style)))
-        .collect();
-
-    let lines = if visible.is_empty() {
-        vec![Line::from(Span::raw(" "))]
-    } else {
-        visible
-    };
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-
-    if set_cursor && focused && c.enabled {
-        if let Some((cx, cy)) = cursor_xy(&c.text, c.cursor, inner) {
-            frame.set_cursor_position((cx, cy));
-        }
+    if c.text.is_empty() {
+        let hint = if c.placeholder.is_empty() {
+            "Write a message…"
+        } else {
+            c.placeholder.as_str()
+        };
+        textarea.set_placeholder_text(hint);
+        textarea.set_placeholder_style(theme.style_muted().bg(theme.surface));
     }
+
+    // Sync caret from ComposerView's grapheme cursor.
+    let (row, col) = cursor_row_col(&c.text, c.cursor);
+    textarea.move_cursor(CursorMove::Jump(row as u16, col as u16));
+
+    frame.render_widget(&textarea, area);
 }
 
-fn composer_title(c: &ComposerView) -> String {
-    if !c.placeholder.is_empty() {
-        format!(" {} ", c.placeholder)
-    } else {
-        " Message ".into()
-    }
-}
-
-fn cursor_xy(text: &str, cursor: usize, inner: Rect) -> Option<(u16, u16)> {
-    if inner.width == 0 || inner.height == 0 {
-        return None;
-    }
+fn cursor_row_col(text: &str, cursor: usize) -> (usize, usize) {
     let before: String = text.graphemes(true).take(cursor).collect();
-    let wrapped = wrap_lines(&before, inner.width);
-    let scroll = wrap_lines(text, inner.width)
-        .len()
-        .saturating_sub(MAX_COMPOSER_LINES);
-    let row = wrapped.len().saturating_sub(1).saturating_sub(scroll);
-    let col = wrapped
-        .last()
-        .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()))
-        .unwrap_or(0) as u16;
-    let row = row.min(inner.height.saturating_sub(1) as usize) as u16;
-    let x = inner
-        .x
-        .saturating_add(col)
-        .min(inner.x.saturating_add(inner.width.saturating_sub(1)));
-    let y = inner
-        .y
-        .saturating_add(row)
-        .min(inner.y.saturating_add(inner.height.saturating_sub(1)));
-    Some((x, y))
+    if before.is_empty() {
+        return (0, 0);
+    }
+    let lines: Vec<&str> = before.split('\n').collect();
+    let row = lines.len().saturating_sub(1);
+    let col = lines.last().map(|l| l.chars().count()).unwrap_or(0);
+    (row, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_maps_multiline() {
+        assert_eq!(cursor_row_col("hi", 2), (0, 2));
+        assert_eq!(cursor_row_col("a\nbc", 4), (1, 2));
+    }
 }

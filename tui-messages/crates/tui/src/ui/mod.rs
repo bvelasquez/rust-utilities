@@ -6,9 +6,12 @@
 mod chat_list;
 mod composer;
 pub mod demo;
+mod effects;
 mod glyphs;
+mod hit;
 mod layout;
 mod overlays;
+mod paint;
 mod status_bar;
 mod theme;
 mod thread;
@@ -28,15 +31,46 @@ use ratatui::Frame;
 
 use crate::viewmodel::ViewModel;
 
-pub use theme::Theme;
+pub use hit::{hit_test, HitTarget};
+pub use theme::{
+    active_theme_info, load_theme, set_ui_scale, ui_scale, zoom_in, zoom_out, Theme,
+    ThemeLoadResult,
+};
+
+/// Load theme for startup/config without tripping debug `nearest_ansi` when `NO_COLOR` is set.
+pub fn bootstrap_theme(preferred: Option<&str>) -> ThemeLoadResult {
+    let no_color = std::env::var("NO_COLOR").is_ok();
+    let saved_ct = std::env::var("COLORTERM").ok();
+    if no_color {
+        std::env::remove_var("NO_COLOR");
+    }
+    if saved_ct
+        .as_deref()
+        .is_none_or(|c| !c.contains("truecolor") && !c.contains("24bit"))
+    {
+        std::env::set_var("COLORTERM", "truecolor");
+    }
+    let mut result = load_theme(preferred);
+    if no_color {
+        std::env::set_var("NO_COLOR", "1");
+        result.theme.no_color = true;
+    }
+    match saved_ct {
+        Some(v) => std::env::set_var("COLORTERM", v),
+        None => std::env::remove_var("COLORTERM"),
+    }
+    result
+}
 pub use time::{format_clock, format_day_separator, format_relative, ClockFormat};
 
 /// Draw one full frame from the view model (chat list, thread, composer,
 /// status bar, overlays). Must be a pure function of `vm` and the frame area.
 pub fn draw(frame: &mut Frame, vm: &ViewModel) {
     let area = frame.area();
-    let theme = theme::Theme::detect();
+    let theme = theme::Theme::current();
     let offset_secs = Local::now().offset().local_minus_utc();
+
+    paint::fill_bg(frame, area, theme);
 
     let composer_h = if vm.thread.is_some() && area.width >= layout::MIN_COLS {
         composer_rows(vm, composer_area_width(area, vm.focus))
@@ -53,6 +87,14 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) {
 
     if let Some(list) = ui_layout.list {
         chat_list::draw_chat_list(frame, vm, list, &ui_layout, theme, offset_secs);
+    }
+
+    if let Some(div) = ui_layout.divider {
+        paint::fill_rect(
+            frame,
+            div,
+            ratatui::style::Style::default().bg(theme.border_color),
+        );
     }
 
     if let Some(thread_area) = ui_layout.thread {
@@ -81,6 +123,8 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) {
     if vm.overlay.is_some() {
         overlays::draw_overlays(frame, vm, area, theme);
     }
+
+    effects::draw_toast(frame, vm, area, theme);
 }
 
 /// Geometry of the thread pane for scroll handling. `app` calls this each
@@ -113,8 +157,10 @@ pub fn thread_metrics(vm: &ViewModel, area: Rect) -> ThreadMetrics {
         return ThreadMetrics::default();
     };
 
-    let inner_w = thread_rect.width.saturating_sub(2);
-    let inner_h = thread_rect.height.saturating_sub(2).saturating_sub(1);
+    let inner_w = thread_rect.width;
+    let inner_h = thread_rect
+        .height
+        .saturating_sub(thread::THREAD_HEADER_ROWS);
     let offset_secs = Local::now().offset().local_minus_utc();
     let ctx =
         thread_layout::ThreadLayoutCtx::new(thread, inner_w, vm.unicode, vm.now_ms, offset_secs);
@@ -143,7 +189,9 @@ fn composer_area_width(area: Rect, _focus: crate::viewmodel::Focus) -> u16 {
         area.width
     } else {
         let list_w = layout::list_width(area.width);
-        area.width.saturating_sub(list_w)
+        area.width
+            .saturating_sub(list_w)
+            .saturating_sub(layout::DIVIDER_COLS)
     }
 }
 
@@ -161,18 +209,45 @@ fn draw_too_small(frame: &mut Frame, area: Rect, theme: &Theme) {
 }
 
 fn draw_empty_thread(frame: &mut Frame, area: Rect, vm: &ViewModel, theme: &Theme) {
-    let focused = vm.focus == crate::viewmodel::Focus::Thread && vm.overlay.is_none();
-    let border_style = if focused {
-        theme.style_accent()
-    } else {
-        theme.style_dim_focus()
+    paint::fill_rect(frame, area, ratatui::style::Style::default().bg(theme.bg));
+
+    let header_h = thread::THREAD_HEADER_ROWS.min(area.height);
+    let title_h = 1u16.min(header_h);
+    let title = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: title_h,
     };
-    let block = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .border_style(border_style)
-        .title(" Select a chat ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let p = Paragraph::new("Press Enter to open a conversation.").style(theme.style_muted());
+    paint::fill_rect(frame, title, theme.style_header());
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            " Conversation",
+            theme.style_title(),
+        ))),
+        title,
+    );
+    if header_h >= 2 {
+        let rule = Rect {
+            x: area.x,
+            y: area.y.saturating_add(1),
+            width: area.width,
+            height: 1,
+        };
+        paint::fill_rect(
+            frame,
+            rule,
+            ratatui::style::Style::default().bg(theme.border_color),
+        );
+    }
+
+    let inner = Rect {
+        x: area.x,
+        y: area.y.saturating_add(header_h),
+        width: area.width,
+        height: area.height.saturating_sub(header_h),
+    };
+    let _focused = vm.focus == crate::viewmodel::Focus::Thread && vm.overlay.is_none();
+    let p = Paragraph::new("Select a chat and press Enter to open.").style(theme.style_muted());
     frame.render_widget(p, inner);
 }

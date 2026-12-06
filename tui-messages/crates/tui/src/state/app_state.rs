@@ -1,4 +1,4 @@
-use tm_client::SyncStatus;
+use tm_client::{NoiseFilterMode, SyncStatus};
 
 use crate::viewmodel::Focus;
 
@@ -16,6 +16,8 @@ pub struct AppState {
     pub list_cursor: usize,
     pub chat_filter: String,
     pub filter_active: bool,
+    /// Hide / only-show short-code OTP & bank chats in the list.
+    pub noise_filter: NoiseFilterMode,
     pub open_chat_guid: Option<String>,
     pub scroll_from_bottom: usize,
     pub composer_text: String,
@@ -36,6 +38,7 @@ impl Default for AppState {
             list_cursor: 0,
             chat_filter: String::new(),
             filter_active: false,
+            noise_filter: NoiseFilterMode::default(),
             open_chat_guid: None,
             scroll_from_bottom: 0,
             composer_text: String::new(),

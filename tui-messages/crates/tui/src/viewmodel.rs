@@ -28,6 +28,8 @@ pub struct ViewModel {
     pub toast: Option<String>,
     /// Terminal can show unicode box/emoji glyphs; false = ASCII fallbacks.
     pub unicode: bool,
+    /// When set, status bar shows the active noise filter (e.g. `Noise:hide`).
+    pub noise_filter_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -109,6 +111,20 @@ pub struct Bubble {
     pub status: BubbleStatus,
     pub edited: bool,
     pub retracted: bool,
+    /// Aggregated tapbacks under the bubble (display-only).
+    pub reactions: Vec<ReactionChip>,
+    /// Attachment ids for open (`o`); empty when none.
+    pub attachment_ids: Vec<String>,
+    /// First attachment label for display (`Image: foo.jpg`), if any.
+    pub attachment_label: Option<String>,
+}
+
+/// One reaction kind with a count (e.g. thumbs-up × 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionChip {
+    pub kind: String,
+    pub glyph: String,
+    pub count: u32,
 }
 
 /// Delivery status shown under/inside an outgoing bubble.

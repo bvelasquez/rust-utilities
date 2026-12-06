@@ -3,6 +3,8 @@
 use serde::Serialize;
 use tm_client::{data_dir, Config};
 
+use crate::ui::bootstrap_theme;
+
 use super::common::{env_active, fail, print_json, print_text, CliError};
 
 #[derive(Debug, Serialize)]
@@ -32,6 +34,21 @@ pub(crate) struct ConfigReport {
     pub token_cmd: Option<String>,
     /// [`Config::redacted`] output, which masks the token.
     pub redacted: Option<String>,
+    /// Theme name from config (`theme` key / `TM_THEME`).
+    pub theme: Option<String>,
+    /// Layout density percent from config (`ui_scale` / `TM_UI_SCALE`).
+    pub ui_scale: u8,
+    /// Terminal font size in points (`font_size` / `TM_FONT_SIZE`), if set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+    /// Chat-list noise filter (`all` / `hide` / `only`).
+    pub noise_filter: String,
+    /// Resolved theme after load (built-in or file).
+    pub theme_active: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_path: Option<String>,
 }
 
 pub async fn run(json_mode: bool) -> anyhow::Result<()> {
@@ -60,33 +77,53 @@ pub(crate) fn load_report() -> Result<ConfigReport, CliError> {
     };
     let data = data_dir();
     Ok(match cfg {
-        Some(cfg) => ConfigReport {
-            path: path.display().to_string(),
-            data_dir: data.display().to_string(),
-            configured: true,
-            token_present: cfg.token.as_ref().is_some_and(|t| !t.is_empty())
-                || cfg.token_cmd.is_some(),
-            token_cmd: cfg.token_cmd.clone(),
-            server_url: Some(cfg.server_url.clone()),
-            server_id: cfg.server_id.clone(),
-            server_name: cfg.server_name.clone(),
-            device_name: cfg.device_name.clone(),
-            redacted: Some(cfg.redacted()),
-            env,
-        },
-        None => ConfigReport {
-            path: path.display().to_string(),
-            data_dir: data.display().to_string(),
-            configured: false,
-            env,
-            server_url: None,
-            server_id: None,
-            server_name: None,
-            device_name: None,
-            token_present: false,
-            token_cmd: None,
-            redacted: None,
-        },
+        Some(cfg) => {
+            let loaded = bootstrap_theme(cfg.theme.as_deref());
+            ConfigReport {
+                path: path.display().to_string(),
+                data_dir: data.display().to_string(),
+                configured: true,
+                token_present: cfg.token.as_ref().is_some_and(|t| !t.is_empty())
+                    || cfg.token_cmd.is_some(),
+                token_cmd: cfg.token_cmd.clone(),
+                server_url: Some(cfg.server_url.clone()),
+                server_id: cfg.server_id.clone(),
+                server_name: cfg.server_name.clone(),
+                device_name: cfg.device_name.clone(),
+                redacted: Some(cfg.redacted()),
+                theme: cfg.theme.clone(),
+                ui_scale: cfg.ui_scale,
+                font_size: cfg.font_size,
+                noise_filter: cfg.noise_filter.as_str().to_string(),
+                theme_active: loaded.theme.name,
+                theme_warning: loaded.warning,
+                theme_path: loaded.theme.path.map(|p| p.display().to_string()),
+                env,
+            }
+        }
+        None => {
+            let loaded = bootstrap_theme(None);
+            ConfigReport {
+                path: path.display().to_string(),
+                data_dir: data.display().to_string(),
+                configured: false,
+                env,
+                server_url: None,
+                server_id: None,
+                server_name: None,
+                device_name: None,
+                token_present: false,
+                token_cmd: None,
+                redacted: None,
+                theme: None,
+                ui_scale: tm_client::default_ui_scale(),
+                font_size: None,
+                noise_filter: tm_client::NoiseFilterMode::default().as_str().to_string(),
+                theme_active: loaded.theme.name,
+                theme_warning: loaded.warning,
+                theme_path: loaded.theme.path.map(|p| p.display().to_string()),
+            }
+        }
     })
 }
 
@@ -106,6 +143,19 @@ fn format_report(report: &ConfigReport) -> String {
         lines.push(redacted.clone());
     } else {
         lines.push("not configured; run `tm connect`".to_string());
+    }
+    lines.push(format!(
+        "theme: {} (active: {})",
+        report.theme.as_deref().unwrap_or("default"),
+        report.theme_active
+    ));
+    lines.push(format!("ui_scale: {}%", report.ui_scale));
+    if let Some(pt) = report.font_size {
+        lines.push(format!("font_size: {pt}pt"));
+    }
+    lines.push(format!("noise_filter: {}", report.noise_filter));
+    if let Some(w) = &report.theme_warning {
+        lines.push(format!("theme warning: {w}"));
     }
     lines.join("\n")
 }

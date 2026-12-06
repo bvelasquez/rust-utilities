@@ -42,6 +42,10 @@ impl Client {
 
     fn authed(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         req = req.header(CONTENT_TYPE, "application/json");
+        self.with_bearer(req)
+    }
+
+    fn with_bearer(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(ref token) = self.token {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -178,6 +182,79 @@ impl Client {
         self.decode(resp).await
     }
 
+    /// Download an attachment by id into a temp file; returns the local path.
+    pub async fn download_attachment(&self, id: &str) -> Result<std::path::PathBuf> {
+        let encoded = urlencoding_path_segment(id);
+        let url = self.v1(&format!("attachments/{encoded}"))?;
+        let req = self
+            .with_bearer(self.http.get(url))
+            .timeout(std::time::Duration::from_secs(120));
+        let resp = req.send().await.map_err(map_reqwest)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.map_err(map_reqwest)?;
+            return Err(self.api_error(status, &bytes));
+        }
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        let name = content_disposition_filename(&headers).unwrap_or_else(|| {
+            let safe: String = id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            format!("tm-{safe}")
+        });
+        let path = std::env::temp_dir().join(format!("tm-att-{name}"));
+        std::fs::write(&path, &bytes)
+            .map_err(|e| ClientError::Network(format!("write attachment: {e}")))?;
+        Ok(path)
+    }
+
+    /// Upload a local file to the Mac staging area; returns staging `id`.
+    pub async fn upload_attachment(&self, path: &std::path::Path) -> Result<String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| ClientError::Network(format!("read file: {e}")))?;
+        if bytes.len() > tm_proto::MAX_ATTACHMENT_BYTES {
+            return Err(ClientError::Network("file too large (max 25 MiB)".into()));
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "upload.bin".into());
+        let url = self.v1("attachments")?;
+        let req = self
+            .with_bearer(self.http.post(url))
+            .header("x-filename", &name)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .timeout(std::time::Duration::from_secs(120))
+            .body(bytes);
+        let resp = req.send().await.map_err(map_reqwest)?;
+        #[derive(serde::Deserialize)]
+        struct Uploaded {
+            id: String,
+        }
+        let uploaded: Uploaded = self.decode(resp).await?;
+        Ok(uploaded.id)
+    }
+
+    /// Upload then enqueue a file send to an existing chat.
+    pub async fn upload_and_send_file(
+        &self,
+        chat_guid: &str,
+        path: &std::path::Path,
+    ) -> Result<OutboxItem> {
+        let attachment_id = self.upload_attachment(path).await?;
+        let client_id = uuid_v4_simple();
+        let body = SendRequest {
+            client_id,
+            chat_guid: Some(chat_guid.to_string()),
+            to: None,
+            text: String::new(),
+            attachment_id: Some(attachment_id),
+        };
+        self.send(&body).await
+    }
+
     pub async fn send(&self, body: &SendRequest) -> Result<OutboxItem> {
         let url = self.v1("messages")?;
         let req = self.authed(self.http.post(url).json(body));
@@ -267,6 +344,30 @@ fn urlencoding_path_segment(s: &str) -> String {
         }
     }
     out
+}
+
+fn uuid_v4_simple() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("tm-att-{nanos:x}")
+}
+
+fn content_disposition_filename(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = headers.get(reqwest::header::CONTENT_DISPOSITION)?.to_str().ok()?;
+    // attachment; filename="foo.jpg"
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("filename=") {
+            let name = rest.trim().trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {

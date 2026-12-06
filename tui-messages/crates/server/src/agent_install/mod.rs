@@ -71,6 +71,8 @@ pub fn ensure_app_bundle_metadata(app: &Path) -> io::Result<()> {
 \t<string>13.0</string>\n\
 \t<key>NSHighResolutionCapable</key>\n\
 \t<true/>\n\
+\t<key>NSAppleEventsUsageDescription</key>\n\
+\t<string>tmd sends iMessage/SMS via Messages.app.</string>\n\
 </dict>\n\
 </plist>\n";
     fs::write(&info, plist)?;

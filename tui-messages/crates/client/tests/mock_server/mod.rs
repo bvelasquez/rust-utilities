@@ -448,6 +448,7 @@ async fn send_message(
         state,
         message_guid: None,
         error,
+        attachment_path: None,
         created_ms: 1,
         updated_ms: 2,
     };

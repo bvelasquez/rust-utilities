@@ -1,6 +1,6 @@
 //! UI integration tests with `TestBackend`.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -16,6 +16,14 @@ use super::demo::sample_view_model;
 use super::{composer_rows, draw, thread_metrics};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+static COLOR_SETUP: Once = Once::new();
+
+fn prepare_truecolor_for_draw() {
+    COLOR_SETUP.call_once(|| {
+        std::env::remove_var("NO_COLOR");
+        std::env::set_var("COLORTERM", "truecolor");
+    });
+}
 
 fn buffer_text(buf: &Buffer) -> String {
     let area = buf.area;
@@ -31,6 +39,7 @@ fn buffer_text(buf: &Buffer) -> String {
 }
 
 fn render_vm(vm: &ViewModel, w: u16, h: u16) -> Buffer {
+    prepare_truecolor_for_draw();
     let backend = TestBackend::new(w, h);
     let mut term = Terminal::new(backend).expect("terminal");
     term.draw(|f| draw(f, vm)).expect("draw");
@@ -90,7 +99,9 @@ fn narrow_single_pane_thread() {
 fn terminal_too_small() {
     let vm = sample_view_model();
     let text = buffer_text(&render_vm(&vm, 10, 4));
-    assert!(text.contains("Too small") || text.contains("small"));
+    assert!(
+        text.contains("Terminal too small") || text.contains("Too small") || text.contains("small")
+    );
 }
 
 #[test]
@@ -241,6 +252,9 @@ fn wrapping_emoji_cjk() {
                 status: BubbleStatus::None,
                 edited: false,
                 retracted: false,
+                    reactions: vec![],
+                    attachment_ids: vec![],
+                    attachment_label: None,
             })],
             scroll_from_bottom: 0,
             has_older: false,
@@ -256,11 +270,13 @@ fn wrapping_emoji_cjk() {
 
 #[test]
 fn no_color_env_does_not_panic() {
-    let _guard = ENV_LOCK.lock().ok();
+    let _guard = ENV_LOCK.lock().expect("env lock");
     let prev = std::env::var("NO_COLOR").ok();
     std::env::set_var("NO_COLOR", "1");
     let vm = sample_view_model();
-    let _ = render_vm(&vm, 100, 24);
+    let backend = TestBackend::new(100, 24);
+    let mut term = Terminal::new(backend).expect("terminal");
+    let _ = term.draw(|f| draw(f, &vm));
     match prev {
         Some(v) => std::env::set_var("NO_COLOR", v),
         None => std::env::remove_var("NO_COLOR"),
@@ -311,6 +327,9 @@ fn perf_five_thousand_bubbles_under_250ms() {
             },
             edited: false,
             retracted: false,
+                    reactions: vec![],
+                    attachment_ids: vec![],
+                    attachment_label: None,
         }));
     }
     let vm = ViewModel {
@@ -354,6 +373,9 @@ fn performance_guard_single_draw() {
             status: BubbleStatus::Sent,
             edited: false,
             retracted: false,
+                    reactions: vec![],
+                    attachment_ids: vec![],
+                    attachment_label: None,
         }));
     }
     let vm = ViewModel {

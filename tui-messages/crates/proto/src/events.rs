@@ -46,6 +46,9 @@ pub struct OutboxItem {
     /// Human-readable failure reason when `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Absolute path on the Mac for a staged outbound file (server-only; clients may omit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_path: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -150,6 +153,7 @@ mod tests {
                     state: OutboxState::Confirmed,
                     message_guid: Some("M".into()),
                     error: None,
+                    attachment_path: None,
                     created_ms: 1,
                     updated_ms: 2,
                 },

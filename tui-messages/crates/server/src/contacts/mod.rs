@@ -47,25 +47,89 @@ fn addressbook_dbs() -> Vec<PathBuf> {
     v.into_iter().filter(|p| p.exists()).collect()
 }
 
+fn nonempty(s: &Option<String>) -> bool {
+    s.as_ref().is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Rank a contact card so duplicate handles keep the best label.
+/// Full first+last beats a lone first name like "Macros" / "Spawnpoint".
+fn name_quality(
+    first: &Option<String>,
+    last: &Option<String>,
+    org: &Option<String>,
+    nick: &Option<String>,
+) -> i32 {
+    let has_f = nonempty(first);
+    let has_l = nonempty(last);
+    let has_o = nonempty(org);
+    let has_n = nonempty(nick);
+    let mut score = 0;
+    if has_f {
+        score += 3;
+    }
+    if has_l {
+        score += 3;
+    }
+    if has_f && has_l {
+        score += 4; // strongly prefer "Marcus Velasquez" over "Macros"
+    }
+    if has_n && !has_f && !has_l {
+        score += 1;
+    }
+    if has_o && !has_f && !has_l {
+        score += 0;
+    }
+    score
+}
+
 fn display_name(
     first: Option<String>,
     last: Option<String>,
     org: Option<String>,
     nick: Option<String>,
 ) -> Option<String> {
-    let full = [first, last]
+    let full = [first.as_ref(), last.as_ref()]
         .into_iter()
         .flatten()
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if !full.trim().is_empty() {
+    if !full.is_empty() {
         return Some(full);
     }
     if let Some(o) = org.filter(|s| !s.trim().is_empty()) {
-        return Some(o);
+        return Some(o.trim().to_string());
     }
     nick.filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+}
+
+fn prefer_name(
+    map: &mut HashMap<String, (i32, String)>,
+    key: String,
+    first: &Option<String>,
+    last: &Option<String>,
+    org: &Option<String>,
+    nick: &Option<String>,
+) {
+    let Some(name) = display_name(first.clone(), last.clone(), org.clone(), nick.clone()) else {
+        return;
+    };
+    let score = name_quality(first, last, org, nick);
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert((score, name));
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            let (old_score, old_name) = e.get();
+            let better = score > *old_score
+                || (score == *old_score && name.len() > old_name.len());
+            if better {
+                e.insert((score, name));
+            }
+        }
+    }
 }
 
 const PHONES: &str = "SELECT p.ZFULLNUMBER, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZATION, r.ZNICKNAME
@@ -74,7 +138,7 @@ const EMAILS: &str = "SELECT e.ZADDRESS, r.ZFIRSTNAME, r.ZLASTNAME, r.ZORGANIZAT
  FROM ZABCDEMAILADDRESS e JOIN ZABCDRECORD r ON r.Z_PK = e.ZOWNER WHERE e.ZADDRESS IS NOT NULL";
 
 fn load_map_from_disk() -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut ranked: HashMap<String, (i32, String)> = HashMap::new();
     for path in addressbook_dbs() {
         let Ok(conn) = Connection::open_with_flags(
             &path,
@@ -110,13 +174,13 @@ fn load_map_from_disk() -> HashMap<String, String> {
                 } else {
                     normalize_phone(&key)
                 };
-                if let (Some(k), Some(name)) = (k, display_name(f, l, o, n)) {
-                    map.entry(k).or_insert(name);
+                if let Some(k) = k {
+                    prefer_name(&mut ranked, k, &f, &l, &o, &n);
                 }
             }
         }
     }
-    map
+    ranked.into_iter().map(|(k, (_score, name))| (k, name)).collect()
 }
 
 /// Thread-safe contacts map; never panics on load failure.
@@ -241,6 +305,52 @@ mod tests {
         m.insert("+15551234567".into(), "Alex".into());
         let c = ContactsMap::from_map(m);
         assert_eq!(c.name_for("+15551234567").as_deref(), Some("Alex"));
+    }
+
+    #[test]
+    fn prefer_full_name_over_stub() {
+        let mut ranked = HashMap::new();
+        // Stub card first (real AddressBook duplicate: "Macros" / "Spawnpoint").
+        prefer_name(
+            &mut ranked,
+            "+15598245675".into(),
+            &Some("Macros".into()),
+            &None,
+            &None,
+            &None,
+        );
+        prefer_name(
+            &mut ranked,
+            "+15598245675".into(),
+            &Some("Marcus".into()),
+            &Some("Velasquez".into()),
+            &None,
+            &None,
+        );
+        prefer_name(
+            &mut ranked,
+            "+15597797854".into(),
+            &Some("Spawnpoint".into()),
+            &None,
+            &None,
+            &None,
+        );
+        prefer_name(
+            &mut ranked,
+            "+15597797854".into(),
+            &Some("Nora".into()),
+            &Some("Velasquez".into()),
+            &None,
+            &None,
+        );
+        assert_eq!(
+            ranked.get("+15598245675").map(|(_, n)| n.as_str()),
+            Some("Marcus Velasquez")
+        );
+        assert_eq!(
+            ranked.get("+15597797854").map(|(_, n)| n.as_str()),
+            Some("Nora Velasquez")
+        );
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub fn sample_view_model() -> ViewModel {
                     status: BubbleStatus::None,
                     edited: false,
                     retracted: false,
+                    reactions: vec![],
+                    attachment_ids: vec![],
+                    attachment_label: None,
                 }),
                 ThreadItem::Bubble(Bubble {
                     key: "m2".into(),
@@ -57,6 +60,9 @@ pub fn sample_view_model() -> ViewModel {
                     status: BubbleStatus::Read,
                     edited: false,
                     retracted: false,
+                    reactions: vec![],
+                    attachment_ids: vec![],
+                    attachment_label: None,
                 }),
                 ThreadItem::System {
                     text: "Alex reacted with 👍".into(),
@@ -72,6 +78,9 @@ pub fn sample_view_model() -> ViewModel {
                     },
                     edited: true,
                     retracted: false,
+                    reactions: vec![],
+                    attachment_ids: vec![],
+                    attachment_label: None,
                 }),
             ],
             scroll_from_bottom: 0,
@@ -89,5 +98,6 @@ pub fn sample_view_model() -> ViewModel {
         now_ms: now,
         toast: None,
         unicode: true,
+        noise_filter_label: Some("Noise:hide".into()),
     }
 }

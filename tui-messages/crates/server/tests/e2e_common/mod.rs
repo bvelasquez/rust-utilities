@@ -169,6 +169,8 @@ async fn build_harness(fail_posts: usize, advertise_ready: bool) -> Harness {
         send,
         health: None,
         version: "0.1.0-e2e",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
     };
     let mut app = router(state);
     if advertise_ready {
@@ -555,6 +557,8 @@ pub async fn mem_router(store: Arc<MemStore>) -> (String, AuthStore, ServerGuard
         send,
         health: None,
         version: "0.1.0-e2e",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
     };
     let app = router(state).layer(axum::middleware::from_fn(advertise_ready_info));
     let (base, server) = bind(app).await;

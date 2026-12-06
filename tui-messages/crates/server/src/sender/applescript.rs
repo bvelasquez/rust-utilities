@@ -26,6 +26,27 @@ pub const SEND_TO_BUDDY: &str = r#"on run {handleId, bodyText}
 	return "ok"
 end run"#;
 
+/// Send a file to an existing chat (spike: `spike/send_file.applescript`).
+pub const SEND_FILE_TO_CHAT: &str = r#"on run {chatGuid, filePath}
+	tell application "Messages"
+		set targetChat to chat id chatGuid
+		set theFile to POSIX file filePath
+		send theFile to targetChat
+	end tell
+	return "ok"
+end run"#;
+
+/// Send a file to a new 1:1 by handle on the iMessage service.
+pub const SEND_FILE_TO_BUDDY: &str = r#"on run {handleId, filePath}
+	tell application "Messages"
+		set svc to 1st service whose service type = iMessage
+		set p to participant handleId of svc
+		set theFile to POSIX file filePath
+		send theFile to p
+	end tell
+	return "ok"
+end run"#;
+
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
 
@@ -36,6 +57,13 @@ pub(crate) fn script_args(target: &SendTarget, text: &str) -> (&'static str, Vec
     match target {
         SendTarget::Chat(guid) => (SEND_TO_CHAT, vec![guid.clone(), text.to_string()]),
         SendTarget::Handle(handle) => (SEND_TO_BUDDY, vec![handle.clone(), text.to_string()]),
+    }
+}
+
+pub(crate) fn script_args_file(target: &SendTarget, path: &str) -> (&'static str, Vec<String>) {
+    match target {
+        SendTarget::Chat(guid) => (SEND_FILE_TO_CHAT, vec![guid.clone(), path.to_string()]),
+        SendTarget::Handle(handle) => (SEND_FILE_TO_BUDDY, vec![handle.clone(), path.to_string()]),
     }
 }
 

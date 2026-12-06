@@ -78,6 +78,7 @@ pub(crate) async fn perform(args: &SendArgs, opts: SendOpts) -> Result<SendOutco
         chat_guid,
         to,
         text,
+        attachment_id: None,
     };
     if let Err(err) = request.validate() {
         return Err(CliError::error(err.error.message));

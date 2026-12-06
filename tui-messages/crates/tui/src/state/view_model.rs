@@ -7,7 +7,7 @@ use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
     Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, NewMessageView, Overlay,
-    ThreadItem, ThreadView, ViewModel,
+    ReactionChip, ThreadItem, ThreadView, ViewModel,
 };
 
 pub fn build_view_model(
@@ -17,14 +17,11 @@ pub fn build_view_model(
     utc_offset_secs: i32,
     unicode: bool,
 ) -> ViewModel {
-    let filter = state.chat_filter.trim().to_lowercase();
     let mut chats: Vec<ChatRow> = data
         .chats
         .iter()
         .filter(|c| {
-            filter.is_empty()
-                || c.name.to_lowercase().contains(&filter)
-                || c.guid.to_lowercase().contains(&filter)
+            super::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
         })
         .map(chat_row)
         .collect();
@@ -78,6 +75,10 @@ pub fn build_view_model(
         selected_chat,
         thread,
         composer,
+        noise_filter_label: state
+            .noise_filter
+            .status_label()
+            .map(str::to_owned),
         focus: state.focus,
         overlay,
         now_ms,
@@ -199,6 +200,9 @@ fn build_thread(
             status: pending_status(p),
             edited: false,
             retracted: false,
+            reactions: vec![],
+            attachment_ids: vec![],
+            attachment_label: None,
         }));
     }
 
@@ -258,8 +262,13 @@ fn local_day_bucket(sent_ms: i64, offset_secs: i32) -> i64 {
 }
 
 fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String) -> Bubble {
+    let attachment_label = attachment_display_label(msg);
     let text = if msg.retracted {
         "[message unsent]".into()
+    } else if msg.text.trim().is_empty() {
+        attachment_label
+            .clone()
+            .unwrap_or_else(|| msg.display_text())
     } else {
         msg.display_text()
     };
@@ -277,6 +286,55 @@ fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String)
         status,
         edited: msg.edited_ms.is_some(),
         retracted: msg.retracted,
+        reactions: aggregate_reactions(&msg.reactions),
+        attachment_ids: msg.attachments.iter().map(|a| a.id.clone()).collect(),
+        attachment_label,
+    }
+}
+
+fn attachment_display_label(msg: &Message) -> Option<String> {
+    let a = msg.attachments.first()?;
+    let name = a
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("file");
+    let mime = a.mime.as_deref().unwrap_or("");
+    if mime.starts_with("image/") {
+        Some(format!("[Image: {name}]"))
+    } else {
+        Some(format!("[File: {name}]"))
+    }
+}
+
+fn aggregate_reactions(reactions: &[tm_proto::Reaction]) -> Vec<ReactionChip> {
+    use std::collections::BTreeMap;
+    let mut map: BTreeMap<String, (String, u32)> = BTreeMap::new();
+    for r in reactions {
+        let glyph = reaction_glyph(&r.kind, r.emoji.as_deref());
+        let key = if r.kind == "emoji" {
+            format!("emoji:{}", r.emoji.as_deref().unwrap_or(""))
+        } else {
+            r.kind.clone()
+        };
+        let entry = map.entry(key).or_insert_with(|| (glyph, 0));
+        entry.1 += 1;
+    }
+    map.into_iter()
+        .map(|(kind, (glyph, count))| ReactionChip { kind, glyph, count })
+        .collect()
+}
+
+fn reaction_glyph(kind: &str, emoji: Option<&str>) -> String {
+    match kind {
+        "love" => "❤️".into(),
+        "like" => "👍".into(),
+        "dislike" => "👎".into(),
+        "laugh" => "😂".into(),
+        "emphasis" => "‼️".into(),
+        "question" => "❓".into(),
+        "emoji" => emoji.unwrap_or("🙂").to_string(),
+        other => other.to_string(),
     }
 }
 

@@ -151,6 +151,8 @@ async fn sync_retention_reset() {
         send,
         health: None,
         version: "test",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
     };
     let mut app = tm_server::api::router(state);
     let token = {
@@ -347,6 +349,8 @@ async fn sync_long_poll_sees_append_during_subscribe() {
         send,
         health: None,
         version: "0.1.0-test",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
     });
     let code = auth.create_pairing_code().unwrap();
     let pair_body = serde_json::json!({

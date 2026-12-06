@@ -3,34 +3,35 @@
 Read and send your Mac’s iMessage/SMS history from any machine over HTTP.
 `tmd` runs on the Mac (reads `chat.db`, sends via Messages); `tm` is the TUI and agent CLI.
 
-**Mac:** `make install` then `tmd setup`. **Client:** `tm connect '<link>'` then `tm`.
+**Mac:** `make install` then `tmd setup`. **Client:** `tm connect '<link>'` then `tm`.  
+**Linux client (beast):** after code changes, `make update-beast`.
 
 ## Quick start
 
 ### Mac (server)
 
 ```bash
-make install          # release build → ~/.local/bin/tmd and ~/.local/bin/tm
-tmd setup             # copy binary, LaunchAgent, permissions, pairing link
+make install          # release build → ~/.local/bin/{tmd,tm}
+tmd setup             # /Applications/tmd.app + LaunchAgent + permissions + pairing link
 ```
 
 `make install` runs `cargo build --release` and installs `tmd` and `tm` to `~/.local/bin`.
 
 `tmd setup` (default, with LaunchAgent):
 
-1. Copies the running `tmd` binary to `~/.local/bin/tmd` (ad-hoc codesign on macOS).
+1. Installs `/Applications/tmd.app` (stable Full Disk Access target) and a `~/.local/bin/tmd` shim; codesign prefers Developer ID / Apple Development so FDA survives updates (falls back to ad-hoc).
 2. Plans bind addresses: always `127.0.0.1`; plus Tailscale IPv4 when Tailscale is up; optionally `0.0.0.0` with `--lan` (prompts unless `--yes` or no Tailscale).
 3. With `--tailscale-serve`, runs `tailscale serve --bg --https=443 http://127.0.0.1:<port>` (pairing links use `tms://` on port 443).
 4. Writes `~/Library/LaunchAgents/com.tui-messages.tmd.plist` and `launchctl bootstrap` (unless `--no-agent`).
 5. Waits up to 20s for `GET /v1/info` on localhost.
-6. Polls `~/Library/Application Support/tmd/health.json` for ingest (Full Disk Access) and automation (Messages) for up to 180s; opens System Settings panes and Finder-reveals `~/.local/bin/tmd` when needed.
+6. Polls `~/Library/Application Support/tmd/health.json` for ingest (Full Disk Access) and automation (Messages) for up to 180s; opens System Settings panes when needed.
 7. Prints a `tm connect '…'` link and QR (single-use pairing code, 10 minutes).
 
-**You must allow (per binary path):**
+**You must allow (grant the `.app`, not a build-tree binary):**
 
 | Permission | Where | Why |
 |---|---|---|
-| Full Disk Access | System Settings → Privacy → **Full Disk Access** → `~/.local/bin/tmd` | Read `~/Library/Messages/chat.db` |
+| Full Disk Access | System Settings → Privacy → **Full Disk Access** → `/Applications/tmd.app` | Read `~/Library/Messages/chat.db` |
 | Automation | Privacy → **Automation** → `tmd` → **Messages** | Send via AppleScript |
 | Contacts (optional) | Privacy → **Contacts** | Resolve phone numbers to names |
 
@@ -58,7 +59,11 @@ Tailscale is the recommended path: setup binds loopback plus your Tailscale IP a
 
 ## TUI key bindings
 
-Focus cycle (Tab): Chat list → Thread → Composer → Chat list. `Ctrl-D` quits.
+Focus cycle (Tab): Chat list → Thread → Composer → Chat list. Quit with `q` (list/thread), `Ctrl-D`, or `Ctrl-C` (confirm if the composer has text).
+
+Mouse: click a chat to open it, click the thread/composer to focus, scroll the list or thread.
+
+**Font size:** `+` / `-` in the list or thread (or `Ctrl-+` / `Ctrl--` anywhere) changes the **terminal font** in kitty (via remote control) or iTerm2, and saves `font_size` in `~/.config/tm/config.toml` (override with `TM_FONT_SIZE`). Kitty needs `allow_remote_control` + `listen_on` (socket-only is fine). Optional layout density remains as `ui_scale` / `TM_UI_SCALE` if you edit config by hand.
 
 | Keys | Chat list | Thread | Composer |
 |---|---|---|---|
@@ -68,16 +73,39 @@ Focus cycle (Tab): Chat list → Thread → Composer → Chat list. `Ctrl-D` qui
 | `/` | filter chats | — | — |
 | `n` | new message overlay | — | — |
 | `Ctrl-k` | quick switcher | — | — |
-| `?` | help overlay | — | — |
-| `q` | quit | — | — |
+| `?` | help overlay | help overlay | — |
+| `q` | quit | quit | — (types `q`; use `Ctrl-D`) |
+| `+` / `-` | font larger / smaller | font larger / smaller | use `Ctrl-+` / `Ctrl--` |
+| `R` / `Ctrl-R` / `F5` | refresh sync | refresh sync | `Ctrl-R` / `F5` |
 | `Tab` | → thread (if chat open) | → composer or list | → list |
 | `Esc` | exit filter | cycle focus | → thread |
 | `PgUp`/`PgDn`, `Home`/`End` | — | scroll | — |
 | `r` | — | retry last failed send | — |
 | `Enter` + Shift/Alt/Ctrl | — | — | newline |
+| `Ctrl-D` | quit | quit | quit |
 | `Ctrl-C` | quit (confirm if typing in composer) | quit | quit |
 
 Overlays: `↑`/`↓`, `Ctrl-p`/`Ctrl-n`, type to filter, `Enter` to confirm, `Esc` to close.
+
+## Themes
+
+The TUI ships with a Telegram-inspired look. Built-ins:
+
+| Name | Notes |
+|---|---|
+| `telegram-dark` | Default |
+| `telegram-light` | Light surfaces |
+| `high-contrast` | Plain borders, compact density |
+
+**Select a theme**
+
+- `~/.config/tm/config.toml`: `theme = "telegram-light"`
+- Env: `TM_THEME=high-contrast` (wins over config when set)
+- Drop a full override at `~/.config/tm/theme.yaml`, or named files under `~/.config/tm/themes/<name>.yaml`
+
+See [docs/theme.example.yaml](docs/theme.example.yaml) for the schema (colors, `border`, `density`, `bubble_max_width_pct`, `list_width_pct`, `reduced_motion`). Invalid YAML falls back to `telegram-dark` with a warning. `NO_COLOR=1` strips colors to modifiers only. `TM_REDUCED_MOTION=1` (or `reduced_motion: true` in YAML) keeps chrome static.
+
+`tm config --json` reports `theme`, `theme_active`, and `theme_path`.
 
 ## Agent CLI (`tm`)
 
@@ -132,8 +160,9 @@ Global `tmd --json` where supported.
 
 ## v1 limitations
 
-- Text-focused: `kind: attachment` → `[Attachment]`; `kind: app` → `[App message]`; metadata only, no download.
-- No tapback UI, read receipts sync, typing, or mark-as-read over the API.
+- Attachments: download via `GET /v1/attachments/{id}`; in the TUI press `o` to open (Preview). Send a file by typing a path in the composer and pressing `Ctrl-A`.
+- Tapbacks/reactions are folded onto parent messages and shown under bubbles (display-only; no send).
+- No read-receipts sync, typing indicators, or mark-as-read over the API.
 - Tested on **macOS 26**; chat GUIDs are `any;…` form.
 - Mac must stay awake and logged in; daemon reads live `chat.db` (WAL).
 

@@ -120,8 +120,12 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
         return;
     };
 
-    let text = item.text.clone();
-    let send_result = sender.send(&target, &text).await;
+    let send_result = if let Some(ref path) = item.attachment_path {
+        let p = std::path::PathBuf::from(path);
+        sender.send_file(&target, &p).await
+    } else {
+        sender.send(&target, &item.text).await
+    };
     match send_result {
         Ok(()) => {
             let store_ok = Arc::clone(&store);

@@ -1,15 +1,19 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::viewmodel::{Focus, ThreadView, ViewModel};
 
 use super::layout::UiLayout;
+use super::paint::fill_rect;
 use super::theme::Theme;
 use super::thread_layout::{ThreadLayoutCtx, ThreadLineKind};
+
+/// Title row + hairline under the header.
+pub const THREAD_HEADER_ROWS: u16 = 2;
 
 pub fn draw_thread(
     frame: &mut Frame,
@@ -20,49 +24,29 @@ pub fn draw_thread(
     theme: &Theme,
     offset_secs: i32,
 ) {
-    let focused = vm.focus == Focus::Thread && vm.overlay.is_none();
-    let border_style = if focused {
-        theme.style_accent()
-    } else {
-        theme.style_dim_focus()
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(
-            format!(" {} ", thread.title),
-            theme.style_text().add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.width == 0 || inner.height == 0 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
 
-    let header_h = 1u16.min(inner.height);
+    fill_rect(frame, area, ratatui::style::Style::default().bg(theme.bg));
+
+    let header_h = THREAD_HEADER_ROWS.min(area.height);
     let header_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
+        x: area.x,
+        y: area.y,
+        width: area.width,
         height: header_h,
     };
     let body_area = Rect {
-        x: inner.x,
-        y: inner.y.saturating_add(header_h),
-        width: inner.width,
-        height: inner.height.saturating_sub(header_h),
+        x: area.x,
+        y: area.y.saturating_add(header_h),
+        width: area.width,
+        height: area.height.saturating_sub(header_h),
     };
 
-    let subtitle = truncate_end(&thread.subtitle, inner.width);
-    let header = Paragraph::new(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(subtitle, theme.style_muted()),
-    ]));
-    frame.render_widget(header, header_area);
+    draw_thread_header(frame, thread, header_area, theme);
 
-    if body_area.height == 0 {
+    if body_area.height == 0 || body_area.width == 0 {
         return;
     }
 
@@ -83,6 +67,54 @@ pub fn draw_thread(
 
     let p = Paragraph::new(lines);
     frame.render_widget(p, body_area);
+
+    let _focused = vm.focus == Focus::Thread && vm.overlay.is_none();
+}
+
+fn draw_thread_header(frame: &mut Frame, thread: &ThreadView, area: Rect, theme: &Theme) {
+    if area.height == 0 {
+        return;
+    }
+
+    let title_h = 1u16.min(area.height);
+    let title_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: title_h,
+    };
+    fill_rect(frame, title_area, theme.style_header());
+
+    let subtitle = truncate_end(
+        &thread.subtitle,
+        area.width.saturating_sub(thread.title.len() as u16 + 6),
+    );
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(thread.title.clone(), theme.style_title()),
+    ];
+    if !subtitle.is_empty() {
+        spans.push(Span::styled(
+            format!("  ·  {subtitle}"),
+            theme.style_muted(),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), title_area);
+
+    if area.height < 2 {
+        return;
+    }
+    let rule = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: 1,
+    };
+    fill_rect(
+        frame,
+        rule,
+        ratatui::style::Style::default().bg(theme.border_color),
+    );
 }
 
 pub(crate) fn render_thread_line_styled(
@@ -95,10 +127,11 @@ pub(crate) fn render_thread_line_styled(
         ThreadLineKind::HintOlder | ThreadLineKind::HintLoading => {
             center_line(&row.text, w, theme.style_muted())
         }
-        ThreadLineKind::DaySeparator => center_line(&row.text, w, theme.style_muted()),
+        ThreadLineKind::DaySeparator => day_pill_line(&row.text, w, theme),
         ThreadLineKind::System => center_line(&row.text, w, theme.style_muted()),
+        ThreadLineKind::Gap => Line::from(""),
         ThreadLineKind::SenderLabel => Line::from(vec![
-            Span::raw(" "),
+            Span::raw(" ".repeat(theme.bubble_side_gutter() as usize + 1)),
             Span::styled(
                 row.text.clone(),
                 theme.style_muted().add_modifier(Modifier::BOLD),
@@ -113,23 +146,43 @@ pub(crate) fn render_thread_line_styled(
                 theme.style_incoming_bubble()
             };
             if is_from_me {
-                align_right(&row.text, w, style)
+                align_right(&row.text, w, style, theme)
             } else {
-                align_left(&row.text, w, style)
+                align_left(&row.text, w, style, theme)
             }
         }
-        ThreadLineKind::BubbleTime => {
-            Line::from(Span::styled(row.text.clone(), theme.style_muted()))
-        }
-        ThreadLineKind::BubbleStatus => {
+        ThreadLineKind::BubbleTime { is_from_me } => meta_line(
+            &row.text,
+            w,
+            is_from_me,
+            theme.style_muted().add_modifier(Modifier::DIM),
+            theme,
+        ),
+        ThreadLineKind::BubbleStatus { is_from_me } => {
             let style = if row.text.contains("Failed") {
                 theme.style_err()
+            } else if row.text.contains("sending") {
+                theme.style_warn()
             } else {
-                theme.style_muted()
+                theme.style_muted().add_modifier(Modifier::DIM)
             };
-            Line::from(Span::styled(row.text.clone(), style))
+            meta_line(&row.text, w, is_from_me, style, theme)
+        }
+        ThreadLineKind::BubbleReactions { is_from_me } => {
+            meta_line(
+                &row.text,
+                w,
+                is_from_me,
+                theme.style_muted().add_modifier(Modifier::DIM),
+                theme,
+            )
         }
     }
+}
+
+fn day_pill_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
+    let pill = format!(" {text} ");
+    center_line(&pill, width, theme.style_day_pill())
 }
 
 fn center_line(text: &str, width: usize, style: Style) -> Line<'static> {
@@ -147,25 +200,72 @@ fn center_line(text: &str, width: usize, style: Style) -> Line<'static> {
     ])
 }
 
-fn align_left(text: &str, width: usize, style: Style) -> Line<'static> {
-    let bubble = format!(" {} ", text);
-    if bubble.width() > width {
-        return Line::from(Span::styled(truncate_end(&bubble, width as u16), style));
+fn align_left(text: &str, width: usize, style: Style, theme: &Theme) -> Line<'static> {
+    let gutter = theme.bubble_side_gutter() as usize;
+    let bubble = bubble_padding(text, theme);
+    let bw = bubble.width();
+    if gutter + bw > width {
+        return Line::from(vec![
+            Span::raw(" ".repeat(gutter.min(width))),
+            Span::styled(
+                truncate_end(&bubble, width.saturating_sub(gutter) as u16),
+                style,
+            ),
+        ]);
     }
-    Line::from(Span::styled(bubble, style))
+    Line::from(vec![
+        Span::raw(" ".repeat(gutter)),
+        Span::styled(bubble, style),
+    ])
 }
 
-fn align_right(text: &str, width: usize, style: Style) -> Line<'static> {
-    let bubble = format!(" {} ", text);
+fn align_right(text: &str, width: usize, style: Style, theme: &Theme) -> Line<'static> {
+    let gutter = theme.bubble_side_gutter() as usize;
+    let bubble = bubble_padding(text, theme);
     let bw = bubble.width();
-    if bw >= width {
+    if bw + gutter >= width {
         return Line::from(Span::styled(truncate_end(&bubble, width as u16), style));
     }
-    let pad = width - bw;
+    let pad = width - bw - gutter;
     Line::from(vec![
         Span::raw(" ".repeat(pad)),
         Span::styled(bubble, style),
+        Span::raw(" ".repeat(gutter)),
     ])
+}
+
+fn meta_line(
+    text: &str,
+    width: usize,
+    is_from_me: bool,
+    style: Style,
+    theme: &Theme,
+) -> Line<'static> {
+    let gutter = theme.bubble_side_gutter() as usize;
+    let inner = theme.bubble_inner_pad() as usize;
+    if is_from_me {
+        let tw = text.width();
+        if tw + gutter >= width {
+            return Line::from(Span::styled(truncate_end(text, width as u16), style));
+        }
+        let pad = width - tw - gutter;
+        Line::from(vec![
+            Span::raw(" ".repeat(pad)),
+            Span::styled(text.to_string(), style),
+            Span::raw(" ".repeat(gutter)),
+        ])
+    } else {
+        let lead = gutter + inner;
+        Line::from(vec![
+            Span::raw(" ".repeat(lead.min(width))),
+            Span::styled(truncate_end(text, width.saturating_sub(lead) as u16), style),
+        ])
+    }
+}
+
+fn bubble_padding(text: &str, theme: &Theme) -> String {
+    let pad = " ".repeat(theme.bubble_inner_pad() as usize);
+    format!("{pad}{text}{pad}")
 }
 
 fn truncate_end(text: &str, max: u16) -> String {

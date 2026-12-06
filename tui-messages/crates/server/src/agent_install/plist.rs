@@ -117,7 +117,10 @@ mod tests {
         assert!(xml.contains('\t'), "plist should indent with real tabs");
         assert!(xml.starts_with("<?xml"));
         // Minimal well-formedness: balanced dict/plist tags, no backslash noise.
-        assert_eq!(xml.matches("<dict>").count(), xml.matches("</dict>").count());
+        assert_eq!(
+            xml.matches("<dict>").count(),
+            xml.matches("</dict>").count()
+        );
         assert!(xml.contains("</plist>"));
     }
 }

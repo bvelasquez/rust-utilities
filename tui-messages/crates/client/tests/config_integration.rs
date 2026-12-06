@@ -22,6 +22,10 @@ fn load_save_and_redact() {
         server_id: Some("srv".into()),
         server_name: None,
         device_name: None,
+        theme: None,
+        ui_scale: 125,
+        font_size: None,
+        noise_filter: tm_client::NoiseFilterMode::default(),
     };
     cfg.save().unwrap();
     let loaded = Config::load().unwrap().unwrap();
@@ -71,6 +75,10 @@ fn resolve_token_cmd() {
         server_id: None,
         server_name: None,
         device_name: None,
+        theme: None,
+        ui_scale: 125,
+        font_size: None,
+        noise_filter: tm_client::NoiseFilterMode::default(),
     };
     assert_eq!(cfg.resolve_token().unwrap(), "tm_from_cmd");
 }

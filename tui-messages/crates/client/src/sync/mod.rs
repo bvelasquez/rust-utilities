@@ -68,6 +68,7 @@ impl SyncEngine {
     pub fn spawn(client: Client, cache: Arc<Mutex<Cache>>, opts: SyncOpts) -> SyncHandle {
         let (updates_tx, updates_rx) = mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
         let status = Arc::new(Mutex::new(SyncStatus::Connecting));
 
         let status_clone = Arc::clone(&status);
@@ -81,6 +82,7 @@ impl SyncEngine {
                 opts,
                 updates_tx,
                 shutdown_rx,
+                refresh_rx,
                 status_clone,
             )
             .await;
@@ -91,6 +93,7 @@ impl SyncEngine {
             client,
             cache,
             shutdown: shutdown_tx,
+            refresh: refresh_tx,
             status,
         }
     }
@@ -101,6 +104,7 @@ pub struct SyncHandle {
     client: Client,
     cache: Arc<Mutex<Cache>>,
     shutdown: watch::Sender<bool>,
+    refresh: watch::Sender<u64>,
     status: Arc<Mutex<SyncStatus>>,
 }
 
@@ -120,6 +124,12 @@ impl SyncHandle {
 
     pub fn shutdown(&self) {
         let _ = self.shutdown.send(true);
+    }
+
+    /// Ask the sync loop to drop any long-poll and pull immediately (`wait=0`).
+    pub fn request_refresh(&self) {
+        let next = self.refresh.borrow().wrapping_add(1);
+        let _ = self.refresh.send(next);
     }
 
     pub async fn load_older(&self, chat_guid: &str) -> Result<usize> {
@@ -145,6 +155,20 @@ impl SyncHandle {
         }
         Ok(count)
     }
+
+    /// Pull the newest page of messages for a chat (manual refresh helper).
+    pub async fn refresh_messages(&self, chat_guid: &str) -> Result<usize> {
+        let page = self.client.messages(chat_guid, 50, None).await?;
+        let count = page.messages.len();
+        if count > 0 {
+            let mut cache = self
+                .cache
+                .lock()
+                .map_err(|_| ClientError::Cache("cache lock poisoned".into()))?;
+            cache.store_messages(chat_guid, &page.messages)?;
+        }
+        Ok(count)
+    }
 }
 
 async fn run_loop(
@@ -153,11 +177,14 @@ async fn run_loop(
     opts: SyncOpts,
     updates_tx: mpsc::UnboundedSender<SyncUpdate>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut refresh_rx: watch::Receiver<u64>,
     status: Arc<Mutex<SyncStatus>>,
 ) {
     let _ = send_status(&updates_tx, &status, SyncStatus::Connecting);
     let mut attempt: u32 = 0;
     let mut protocol_checked = false;
+    // First pull should not sit in a 25s long-poll while the UI says Connecting.
+    let mut force_immediate = true;
 
     'outer: loop {
         if *shutdown_rx.borrow() {
@@ -220,14 +247,39 @@ async fn run_loop(
             }
         };
 
+        let wait = if force_immediate {
+            force_immediate = false;
+            0
+        } else {
+            opts.wait_secs
+        };
+
         let query = SyncQuery {
             cursor,
             epoch,
-            wait: Some(opts.wait_secs),
+            wait: Some(wait),
             limit: None,
         };
 
-        match client.sync(&query).await {
+        let sync_fut = client.sync(&query);
+        tokio::pin!(sync_fut);
+
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break 'outer;
+                }
+                continue 'outer;
+            }
+            _ = refresh_rx.changed() => {
+                force_immediate = true;
+                continue 'outer;
+            }
+            result = &mut sync_fut => result,
+        };
+
+        match outcome {
             Ok(resp) => {
                 if resp.reset {
                     if let Err(e) = handle_reset(&client, &cache, &resp, &updates_tx).await {
@@ -273,6 +325,7 @@ async fn run_loop(
                 );
 
                 if resp.has_more {
+                    force_immediate = true;
                     continue;
                 }
             }

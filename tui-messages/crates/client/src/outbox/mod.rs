@@ -175,6 +175,7 @@ async fn post_with_retry(
                 SendTarget::Chat(_) => None,
             },
             text: text.to_string(),
+            attachment_id: None,
         };
 
         match client.send(&req).await {

@@ -1,7 +1,9 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -14,6 +16,7 @@ pub fn init_terminal() -> anyhow::Result<()> {
     let mut stdout = io::stdout();
     stdout.execute(EnterAlternateScreen)?;
     let _ = stdout.execute(EnableBracketedPaste);
+    let _ = stdout.execute(EnableMouseCapture);
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -23,6 +26,7 @@ pub fn restore_terminal() -> anyhow::Result<()> {
         return Ok(());
     }
     let mut stdout = io::stdout();
+    let _ = stdout.execute(DisableMouseCapture);
     let _ = stdout.execute(DisableBracketedPaste);
     let _ = stdout.execute(LeaveAlternateScreen);
     disable_raw_mode()?;

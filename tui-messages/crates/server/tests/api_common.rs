@@ -39,6 +39,8 @@ pub fn setup() -> TestApi {
         send: send.clone(),
         health: None,
         version: "0.1.0-test",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
     };
     TestApi {
         app: router(state),

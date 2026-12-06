@@ -17,12 +17,15 @@ use tracing::{debug, info, warn};
 use crate::chatdb::map::{compute_chat_from_messages, map_message, unread_for_chat, ChatBuilder};
 use crate::chatdb::reader::MessageRef;
 use crate::chatdb::reader::{ChatDb, ChatFingerprint, GlobalFingerprint, MessageFingerprint};
+use crate::chatdb::tapback::{apply_tapback_row, is_tapback, tapback_target};
 use crate::config::default_chat_db_path;
 use crate::contacts::ContactsMap;
 use crate::reconcile::{claim, confirm, expire_unconfirmed_sent};
 use crate::store::Store;
 
 const WATERMARK_KEY: &str = "ingest.watermark";
+/// One-shot: fold historical tapbacks onto parents already in the store.
+const REACTIONS_BACKFILL_KEY: &str = "ingest.reactions_backfill_v1";
 const BATCH: usize = 2000;
 const CONTACTS_TTL: Duration = Duration::from_secs(300);
 const OPEN_RETRY: Duration = Duration::from_secs(5);
@@ -99,6 +102,8 @@ pub struct Ingestor {
     messages_ingested: u64,
     chat_rowid_to_guid: HashMap<i64, String>,
     builders_reloaded_this_sync: bool,
+    /// After startup (or a contacts map change), push resolved names into the store once.
+    contacts_names_pushed: bool,
 }
 
 impl Ingestor {
@@ -126,6 +131,7 @@ impl Ingestor {
             messages_ingested: 0,
             chat_rowid_to_guid: HashMap::new(),
             builders_reloaded_this_sync: false,
+            contacts_names_pushed: false,
         })
     }
 
@@ -167,10 +173,31 @@ impl Ingestor {
     pub fn sync_once(&mut self) -> anyhow::Result<SyncStats> {
         self.builders_reloaded_this_sync = false;
         let mut stats = SyncStats::default();
+
+        // Contact-name repair does not need chat.db — keep titles correct even
+        // when Full Disk Access is missing/temporarily revoked.
+        if self.opts.load_contacts && !self.contacts_names_pushed {
+            let _ = self.contacts.reload_if_stale(CONTACTS_TTL);
+            match self.refresh_contact_names_in_store() {
+                Ok(n) => {
+                    stats.upserted_chats += u64::from(n);
+                    self.contacts_names_pushed = true;
+                }
+                Err(e) => {
+                    warn!(error = %e, "contact name refresh failed");
+                }
+            }
+        }
+
         let db = self.open_db()?;
 
         if self.opts.load_contacts && self.contacts.reload_if_stale(CONTACTS_TTL) {
+            self.contacts_names_pushed = false;
             stats.upserted_chats += self.refresh_chats_for_contacts(&db)? as u64;
+            let _ = self.refresh_contact_names_in_store().map(|n| {
+                stats.upserted_chats += u64::from(n);
+            });
+            self.contacts_names_pushed = true;
         }
 
         let max_rowid = db.max_rowid()?;
@@ -192,6 +219,8 @@ impl Ingestor {
             // load) would never learn about the new rows. A fresh epoch forces
             // it to resnapshot the complete store.
             self.store.bump_epoch()?;
+            // Fresh scan already folded tapbacks in map_rows — skip one-shot backfill.
+            let _ = self.store.meta_set(REACTIONS_BACKFILL_KEY, "1");
             self.build_fp_map(&db)?;
             self.load_chat_fps(&db)?;
             return Ok(stats);
@@ -205,6 +234,17 @@ impl Ingestor {
         }
         if self.chat_builders.is_empty() {
             self.reload_chat_builders(&db)?;
+        }
+
+        // Existing installs ingested before reaction folding — backfill once.
+        stats.updated_messages += self.backfill_reactions_if_needed(&db)?;
+
+        // Ensure store chat titles match the best AddressBook names (duplicate
+        // cards like "Macros"/"Spawnpoint" vs "Marcus/Nora Velasquez").
+        if self.opts.load_contacts && !self.contacts_names_pushed && !self.chat_builders.is_empty()
+        {
+            stats.upserted_chats += self.refresh_chats_for_contacts(&db)? as u64;
+            self.contacts_names_pushed = true;
         }
 
         stats += self.ingest_new(&db)?;
@@ -345,14 +385,107 @@ impl Ingestor {
         db: &ChatDb,
         rows: &[crate::chatdb::RawMessageRow],
     ) -> anyhow::Result<Vec<Message>> {
-        let mut out = Vec::new();
+        let mut by_guid: HashMap<String, Message> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut tapbacks = Vec::new();
         for row in rows {
+            if is_tapback(row.associated_message_type) {
+                tapbacks.push(row);
+                continue;
+            }
             let atts = db.attachments_for_message(row.rowid)?;
             if let Some(msg) = map_message(row, &atts, &self.contacts) {
-                out.push(msg);
+                order.push(msg.guid.clone());
+                by_guid.insert(msg.guid.clone(), msg);
             }
         }
-        Ok(out)
+        for row in tapbacks {
+            let Some(target) = tapback_target(row) else {
+                continue;
+            };
+            if let Some(parent) = by_guid.get_mut(&target) {
+                apply_tapback_row(parent, row, &self.contacts);
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|g| by_guid.remove(&g))
+            .collect())
+    }
+
+    /// Apply all historical tapbacks onto store parents (once per install).
+    fn backfill_reactions_if_needed(&mut self, db: &ChatDb) -> anyhow::Result<u64> {
+        if self.store.meta_get(REACTIONS_BACKFILL_KEY)?.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let started = Instant::now();
+        let rows = db.tapback_rows()?;
+        let mut by_target: HashMap<String, Vec<&crate::chatdb::RawMessageRow>> = HashMap::new();
+        for row in &rows {
+            let Some(target) = tapback_target(row) else {
+                continue;
+            };
+            by_target.entry(target).or_default().push(row);
+        }
+        let mut changes: Vec<EventData> = Vec::new();
+        let mut updated = 0u64;
+        for (target, taps) in by_target {
+            let Some(mut parent) = self.store.get_message(&target)? else {
+                continue;
+            };
+            parent.reactions.clear();
+            for row in taps {
+                apply_tapback_row(&mut parent, row, &self.contacts);
+            }
+            changes.push(EventData::MessageUpsert { message: parent });
+            updated += 1;
+            if changes.len() >= BATCH {
+                self.store.append(std::mem::take(&mut changes))?;
+            }
+        }
+        if !changes.is_empty() {
+            self.store.append(changes)?;
+        }
+        // Force clients to resnapshot so bubbles pick up reactions.
+        if updated > 0 {
+            self.store.bump_epoch()?;
+        }
+        self.store.meta_set(REACTIONS_BACKFILL_KEY, "1")?;
+        info!(
+            parents = updated,
+            tapbacks = rows.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "reactions backfill complete"
+        );
+        Ok(updated)
+    }
+
+    /// Fold a tapback onto its parent (store or chat.db) and return the updated parent.
+    fn fold_tapback(
+        &self,
+        db: &ChatDb,
+        row: &crate::chatdb::RawMessageRow,
+    ) -> anyhow::Result<Option<Message>> {
+        let Some(target) = tapback_target(row) else {
+            return Ok(None);
+        };
+        let mut parent = if let Some(stored) = self.store.get_message(&target)? {
+            stored
+        } else if let Some(raw) = db.message_by_guid(&target)? {
+            let atts = db.attachments_for_message(raw.rowid)?;
+            match map_message(&raw, &atts, &self.contacts) {
+                Some(m) => m,
+                None => return Ok(None),
+            }
+        } else {
+            return Ok(None);
+        };
+        if apply_tapback_row(&mut parent, row, &self.contacts) {
+            Ok(Some(parent))
+        } else {
+            // Removal with no matching reaction, or no-op — still upsert so clients converge.
+            Ok(Some(parent))
+        }
     }
 
     fn ingest_new(&mut self, db: &ChatDb) -> anyhow::Result<SyncStats> {
@@ -398,9 +531,15 @@ impl Ingestor {
         let mut message_changes: Vec<EventData> = Vec::new();
         let mut confirm_queue: Vec<(String, Message)> = Vec::new();
         let mut fp_updates: Vec<(String, FpEntry)> = Vec::new();
+        let mut pending_tapbacks: Vec<&crate::chatdb::RawMessageRow> = Vec::new();
 
+        // Pass 1: emit normal messages so tapback parents exist in the store.
         for (chat_guid, chat_rows) in &by_chat {
             for row in chat_rows {
+                if is_tapback(row.associated_message_type) {
+                    pending_tapbacks.push(row);
+                    continue;
+                }
                 let atts = db.attachments_for_message(row.rowid)?;
                 let Some(mut msg) = map_message(row, &atts, &self.contacts) else {
                     continue;
@@ -424,6 +563,16 @@ impl Ingestor {
                     fp: MessageFingerprint::from_row(row),
                 };
                 fp_updates.push((msg.guid.clone(), entry));
+            }
+        }
+        if !message_changes.is_empty() {
+            self.store.append(std::mem::take(&mut message_changes))?;
+        }
+        // Pass 2: fold tapbacks onto parents.
+        for row in pending_tapbacks {
+            if let Some(parent) = self.fold_tapback(db, row)? {
+                message_changes.push(EventData::MessageUpsert { message: parent });
+                stats.updated_messages += 1;
             }
         }
 
@@ -461,6 +610,23 @@ impl Ingestor {
                 Some(old) => {
                     let rows = db.messages_by_rowids(&[*rowid])?;
                     let Some(row) = rows.first() else { continue };
+                    if is_tapback(row.associated_message_type) {
+                        if let Some(parent) = self.fold_tapback(db, row)? {
+                            touched_chats.insert(parent.chat_guid.clone());
+                            need_builder.push(parent.chat_guid.clone());
+                            message_changes.push(EventData::MessageUpsert { message: parent });
+                            stats.updated_messages += 1;
+                        }
+                        self.fp_by_guid.insert(
+                            guid.clone(),
+                            FpEntry {
+                                rowid: *rowid,
+                                chat_guid: old.chat_guid.clone(),
+                                fp: fp.clone(),
+                            },
+                        );
+                        continue;
+                    }
                     let atts = db.attachments_for_message(*rowid)?;
                     let Some(mut msg) = map_message(row, &atts, &self.contacts) else {
                         continue;
@@ -499,6 +665,23 @@ impl Ingestor {
                 None => {
                     let rows = db.messages_by_rowids(&[*rowid])?;
                     let Some(row) = rows.first() else { continue };
+                    if is_tapback(row.associated_message_type) {
+                        if let Some(parent) = self.fold_tapback(db, row)? {
+                            touched_chats.insert(parent.chat_guid.clone());
+                            need_builder.push(parent.chat_guid.clone());
+                            message_changes.push(EventData::MessageUpsert { message: parent });
+                            stats.updated_messages += 1;
+                        }
+                        self.fp_by_guid.insert(
+                            guid.clone(),
+                            FpEntry {
+                                rowid: *rowid,
+                                chat_guid: row.chat_guid.clone(),
+                                fp: fp.clone(),
+                            },
+                        );
+                        continue;
+                    }
                     let atts = db.attachments_for_message(*rowid)?;
                     let Some(mut msg) = map_message(row, &atts, &self.contacts) else {
                         continue;
@@ -621,11 +804,19 @@ impl Ingestor {
                 _ => {
                     let rows = db.messages_by_rowids(&[rowid])?;
                     let Some(row) = rows.first() else { continue };
-                    let atts = db.attachments_for_message(rowid)?;
-                    if let Some(msg) = map_message(row, &atts, &self.contacts) {
-                        changes.push(EventData::MessageUpsert { message: msg });
-                        stats.updated_messages += 1;
-                        touched_chats.insert(chat_guid.clone());
+                    if is_tapback(row.associated_message_type) {
+                        if let Some(parent) = self.fold_tapback(db, row)? {
+                            touched_chats.insert(parent.chat_guid.clone());
+                            changes.push(EventData::MessageUpsert { message: parent });
+                            stats.updated_messages += 1;
+                        }
+                    } else {
+                        let atts = db.attachments_for_message(rowid)?;
+                        if let Some(msg) = map_message(row, &atts, &self.contacts) {
+                            changes.push(EventData::MessageUpsert { message: msg });
+                            stats.updated_messages += 1;
+                            touched_chats.insert(chat_guid.clone());
+                        }
                     }
                     self.fp_by_guid.insert(
                         guid,
@@ -644,11 +835,19 @@ impl Ingestor {
                 if let Some((rowid, chat_guid)) = live.get(guid) {
                     if let Ok(rows) = db.messages_by_rowids(&[*rowid]) {
                         if let Some(row) = rows.first() {
-                            let atts = db.attachments_for_message(*rowid)?;
-                            if let Some(msg) = map_message(row, &atts, &self.contacts) {
-                                changes.push(EventData::MessageUpsert { message: msg });
-                                stats.new_messages += 1;
-                                touched_chats.insert(chat_guid.clone());
+                            if is_tapback(row.associated_message_type) {
+                                if let Some(parent) = self.fold_tapback(db, row)? {
+                                    touched_chats.insert(parent.chat_guid.clone());
+                                    changes.push(EventData::MessageUpsert { message: parent });
+                                    stats.updated_messages += 1;
+                                }
+                            } else {
+                                let atts = db.attachments_for_message(*rowid)?;
+                                if let Some(msg) = map_message(row, &atts, &self.contacts) {
+                                    changes.push(EventData::MessageUpsert { message: msg });
+                                    stats.new_messages += 1;
+                                    touched_chats.insert(chat_guid.clone());
+                                }
                             }
                         }
                     }
@@ -699,6 +898,69 @@ impl Ingestor {
         let msgs = self.map_rows(db, &rows)?;
         let unread = unread_for_chat(&rows.iter().collect::<Vec<_>>());
         Ok(compute_chat_from_messages(builder, &msgs, unread))
+    }
+
+    /// Update chat titles/participant names from AddressBook using the store only
+    /// (no `chat.db`). Used on startup and when FDA is unavailable.
+    fn refresh_contact_names_in_store(&mut self) -> anyhow::Result<u32> {
+        use tm_proto::ChatKind;
+
+        let (chats, _) = self.store.list_chats(None, 10_000)?;
+        let mut changes = Vec::new();
+        let mut n = 0u32;
+        for mut chat in chats {
+            let mut changed = false;
+            for p in &mut chat.participants {
+                let resolved = self.contacts.name_for(&p.handle);
+                if p.name != resolved {
+                    p.name = resolved;
+                    changed = true;
+                }
+            }
+            let new_name = match chat.kind {
+                ChatKind::Direct => chat
+                    .participants
+                    .first()
+                    .map(|p| p.label().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| chat.name.clone()),
+                ChatKind::Group => {
+                    if let Some(ref gn) = chat.group_name {
+                        if !gn.trim().is_empty() {
+                            gn.clone()
+                        } else {
+                            let labels: Vec<&str> =
+                                chat.participants.iter().map(|p| p.label()).collect();
+                            if labels.is_empty() {
+                                chat.name.clone()
+                            } else if labels.len() <= 3 {
+                                labels.join(", ")
+                            } else {
+                                format!(
+                                    "{}, +{}",
+                                    labels[..3].join(", "),
+                                    labels.len().saturating_sub(3)
+                                )
+                            }
+                        }
+                    } else {
+                        chat.name.clone()
+                    }
+                }
+            };
+            if chat.name != new_name {
+                chat.name = new_name;
+                changed = true;
+            }
+            if changed {
+                changes.push(EventData::ChatUpsert { chat });
+                n += 1;
+            }
+        }
+        if !changes.is_empty() {
+            self.store.append(changes)?;
+        }
+        Ok(n)
     }
 
     fn refresh_chats_for_contacts(&mut self, db: &ChatDb) -> anyhow::Result<u32> {
@@ -889,8 +1151,56 @@ mod tests {
         let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
         let stats = ing.sync_once().unwrap();
         assert_eq!(store.head_seq().unwrap(), 0);
-        assert_eq!(stats.new_messages, 24); // 25 rows minus tapback (skipped)
+        assert_eq!(stats.new_messages, 24); // 25 rows minus tapback (folded onto parent)
         assert_eq!(stats.upserted_chats, 3);
+        let parent = store
+            .get_message(&_seed.tapback_target_guid)
+            .unwrap()
+            .expect("tapback target");
+        assert!(
+            parent.reactions.iter().any(|r| r.kind == "like"),
+            "expected like tapback on parent, got {:?}",
+            parent.reactions
+        );
+        assert!(store.get_message(&_seed.tapback_guid).unwrap().is_none());
+    }
+
+    #[test]
+    fn reactions_backfill_repairs_existing_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        let seed = seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
+        ing.sync_once().unwrap();
+        let parent = store
+            .get_message(&seed.tapback_target_guid)
+            .unwrap()
+            .unwrap();
+        assert!(parent.reactions.iter().any(|r| r.kind == "like"));
+
+        // Simulate a pre-feature cache: reactions missing, backfill flag cleared.
+        let mut wiped = parent.clone();
+        wiped.reactions.clear();
+        store
+            .append(vec![EventData::MessageUpsert { message: wiped }])
+            .unwrap();
+        store.meta_set(REACTIONS_BACKFILL_KEY, "0").unwrap();
+
+        ing.sync_once().unwrap();
+        let restored = store
+            .get_message(&seed.tapback_target_guid)
+            .unwrap()
+            .unwrap();
+        assert!(
+            restored.reactions.iter().any(|r| r.kind == "like"),
+            "backfill should restore like reaction"
+        );
+        assert_eq!(
+            store.meta_get(REACTIONS_BACKFILL_KEY).unwrap().as_deref(),
+            Some("1")
+        );
     }
 
     #[test]
@@ -970,6 +1280,7 @@ mod tests {
             state: OutboxState::Sending,
             message_guid: None,
             error: None,
+            attachment_path: None,
             created_ms: seed.base_ms,
             updated_ms: seed.base_ms + 500,
         };
@@ -1126,11 +1437,12 @@ mod tests {
         let before = store.get_chat(&seed.dm_chat_guid).unwrap().unwrap();
         assert!(before.last_message.is_some());
 
+        let target = seed.message_guids[1].clone();
         fixture.add_message(
             &MsgSpec::default()
                 .chat_rowid(seed.dm_chat_rowid)
                 .associated_message_type(2000)
-                .associated_message_guid(Some(&seed.message_guids[1]))
+                .associated_message_guid(Some(&format!("p:0/{target}")))
                 .text("")
                 .date_ms(seed.base_ms + 40_000_000),
         );
@@ -1138,6 +1450,11 @@ mod tests {
         let after = store.get_chat(&seed.dm_chat_guid).unwrap().unwrap();
         assert_eq!(after.last_message, before.last_message);
         assert_eq!(after.last_activity_ms, before.last_activity_ms);
+        let parent = store.get_message(&target).unwrap().unwrap();
+        assert!(
+            parent.reactions.iter().any(|r| r.kind == "love"),
+            "expected love reaction after incremental tapback"
+        );
     }
 
     #[test]
@@ -1237,6 +1554,7 @@ mod tests {
             state: OutboxState::Sent,
             message_guid: None,
             error: None,
+            attachment_path: None,
             created_ms: seed.base_ms + 60_000,
             updated_ms: seed.base_ms + 60_500,
         };
