@@ -71,7 +71,7 @@ Tailscale is the recommended path: setup binds loopback plus your Tailscale IP a
 
 Focus cycle (Tab): Chat list → Thread → Composer → Chat list. Quit with `q` (list/thread), `Ctrl-D`, or `Ctrl-C` (confirm if the composer has text).
 
-Mouse: click a chat to open it, click the thread/composer to focus, scroll the list or thread.
+Mouse: click a chat to open it; click a bubble to select; **double-click** or **right-click** a bubble to copy (2FA code when present); **middle-click** pastes into the composer; scroll the list/thread. For arbitrary text selection, **Shift-drag** (kitty/iTerm) uses the terminal’s native clipboard.
 
 **Font size:** `+` / `-` in the list or thread (or `Ctrl-+` / `Ctrl--` anywhere) changes the **terminal font** in kitty (via remote control) or iTerm2, and saves `font_size` in `~/.config/tm/config.toml` (override with `TM_FONT_SIZE`). Kitty needs `allow_remote_control` + `listen_on` (socket-only is fine). Optional layout density remains as `ui_scale` / `TM_UI_SCALE` if you edit config by hand.
 

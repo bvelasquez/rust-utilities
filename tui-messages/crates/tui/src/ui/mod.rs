@@ -31,7 +31,7 @@ use ratatui::Frame;
 
 use crate::viewmodel::ViewModel;
 
-pub use hit::{hit_test, HitTarget};
+pub use hit::{hit_test, sel_from_bottom_for_item, HitTarget};
 pub use theme::{
     active_theme_info, load_theme, set_ui_scale, ui_scale, zoom_in, zoom_out, Theme,
     ThemeLoadResult,

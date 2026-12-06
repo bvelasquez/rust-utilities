@@ -207,6 +207,8 @@ async fn handle_mouse_event(
     if !matches!(
         me.kind,
         MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Down(MouseButton::Right)
+            | MouseEventKind::Down(MouseButton::Middle)
             | MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
     ) {
@@ -239,6 +241,29 @@ async fn handle_mouse_event(
     let mut changed = false;
 
     match me.kind {
+        // Middle-click → paste into composer (replaces broken terminal middle-paste
+        // while mouse reporting is on).
+        MouseEventKind::Down(MouseButton::Middle) => {
+            actions.push(Action::PasteClipboard);
+        }
+        // Right-click a bubble → select + copy (OTP-aware).
+        MouseEventKind::Down(MouseButton::Right) => match hit {
+            ui::HitTarget::ThreadMessage { item_index } => {
+                if let Some(ref thread) = vm.thread {
+                    if let Some(sel) = ui::sel_from_bottom_for_item(thread, item_index) {
+                        state.thread_sel_from_bottom = sel;
+                        state.focus = Focus::Thread;
+                        actions.push(Action::CopySelectedMessage);
+                        changed = true;
+                    }
+                }
+            }
+            ui::HitTarget::ThreadBody => {
+                state.focus = Focus::Thread;
+                actions.push(Action::CopySelectedMessage);
+            }
+            _ => {}
+        },
         MouseEventKind::Down(MouseButton::Left) => match hit {
             ui::HitTarget::ListRow { index } => {
                 if index < filtered.len() {
@@ -248,6 +273,23 @@ async fn handle_mouse_event(
                     state.focus = Focus::Composer;
                     changed = true;
                 }
+            }
+            ui::HitTarget::ThreadMessage { item_index } => {
+                let now = now_ms();
+                let double = state.last_click_item == Some(item_index)
+                    && now.saturating_sub(state.last_click_ms) <= 450;
+                if let Some(ref thread) = vm.thread {
+                    if let Some(sel) = ui::sel_from_bottom_for_item(thread, item_index) {
+                        state.thread_sel_from_bottom = sel;
+                    }
+                }
+                state.focus = Focus::Thread;
+                state.last_click_ms = now;
+                state.last_click_item = Some(item_index);
+                if double {
+                    actions.push(Action::CopySelectedMessage);
+                }
+                changed = true;
             }
             ui::HitTarget::ThreadBody => {
                 if state.focus != Focus::Thread {
@@ -275,7 +317,7 @@ async fn handle_mouse_event(
                     changed = true;
                 }
             }
-            ui::HitTarget::ThreadBody => {
+            ui::HitTarget::ThreadBody | ui::HitTarget::ThreadMessage { .. } => {
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
                 changed = true;
             }
@@ -294,7 +336,7 @@ async fn handle_mouse_event(
                     }
                 }
             }
-            ui::HitTarget::ThreadBody => {
+            ui::HitTarget::ThreadBody | ui::HitTarget::ThreadMessage { .. } => {
                 let prev = state.scroll_from_bottom;
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
                 changed = state.scroll_from_bottom != prev;
@@ -808,8 +850,9 @@ fn forward_event(evt: &Event) -> bool {
     match evt {
         Event::Mouse(me) => matches!(
             me.kind,
-            MouseEventKind::Down(_)
-                | MouseEventKind::Up(_)
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::Down(MouseButton::Right)
+                | MouseEventKind::Down(MouseButton::Middle)
                 | MouseEventKind::ScrollUp
                 | MouseEventKind::ScrollDown
                 | MouseEventKind::ScrollLeft

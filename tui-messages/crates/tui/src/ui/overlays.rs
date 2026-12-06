@@ -173,8 +173,9 @@ Chat list: j/k g/G Enter / f noise n ^K ? q  R refresh  +/- font
 Thread: j/k select msg  y/c copy (2FA code if present)  Y full text
         PgUp/PgDn scroll  o open file  r retry  R refresh  Tab Esc
 Composer: Enter send  Shift-Enter newline  ^V paste  ^T attach path  Esc
-Copy: works over SSH via terminal clipboard (OSC 52) · Ctrl-Shift-C
-Paste: Ctrl/Cmd-V or terminal paste (Ctrl-Shift-V)
+Copy: y/c · double-click bubble · right-click bubble · Ctrl-Shift-C
+Paste: middle-click · Ctrl/Cmd-V · terminal paste (Ctrl-Shift-V)
+Native select: Shift-drag (kitty/iTerm) bypasses mouse capture
 Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
 Noise: f cycles All → Hide → Only (2FA/bank short-codes; saved)
 Attachments: o opens selected/newest file · path + Ctrl-T to send";

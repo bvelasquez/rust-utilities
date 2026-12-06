@@ -30,6 +30,9 @@ pub struct AppState {
     pub loading_older: bool,
     pub quit_armed: bool,
     pub draft_to: Option<String>,
+    /// For double-click → copy on a thread bubble.
+    pub last_click_ms: i64,
+    pub last_click_item: Option<usize>,
 }
 
 impl Default for AppState {
@@ -52,6 +55,8 @@ impl Default for AppState {
             loading_older: false,
             quit_armed: false,
             draft_to: None,
+            last_click_ms: 0,
+            last_click_item: None,
         }
     }
 }
