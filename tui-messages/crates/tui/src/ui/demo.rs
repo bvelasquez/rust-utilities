@@ -84,6 +84,7 @@ pub fn sample_view_model() -> ViewModel {
                 }),
             ],
             scroll_from_bottom: 0,
+            selected_item_index: None,
             has_older: true,
             loading_older: false,
         }),

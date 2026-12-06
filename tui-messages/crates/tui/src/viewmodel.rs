@@ -84,6 +84,8 @@ pub struct ThreadView {
     pub scroll_from_bottom: usize,
     pub has_older: bool,
     pub loading_older: bool,
+    /// Index into `items` of the selected bubble (for yank / highlight).
+    pub selected_item_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

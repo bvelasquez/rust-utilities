@@ -44,7 +44,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
         && (ctrl || super_key)
         && state.overlay.is_none()
     {
-        return vec![Action::CopyNewestMessage];
+        return vec![Action::CopySelectedMessage];
     }
 
     // Font size + refresh work even in composer.
@@ -198,12 +198,14 @@ fn handle_filter_keys(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
 
 fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
     let mut actions = Vec::new();
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
+        // j/k select among messages (copy target). PgUp/PgDn still line-scroll.
         KeyCode::Char('j') | KeyCode::Down => {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(1);
+            actions.push(Action::NudgeThreadSelection { delta: 1 });
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(1);
+            actions.push(Action::NudgeThreadSelection { delta: -1 });
         }
         KeyCode::PageDown => {
             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(10);
@@ -213,9 +215,12 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         }
         KeyCode::Home => {
             state.scroll_from_bottom = usize::MAX / 2;
+            state.thread_sel_from_bottom = usize::MAX / 4;
+            actions.push(Action::NudgeThreadSelection { delta: 0 });
         }
         KeyCode::End => {
             state.scroll_from_bottom = 0;
+            state.thread_sel_from_bottom = 0;
         }
         KeyCode::Tab | KeyCode::Esc => {
             cycle_focus(state);
@@ -243,8 +248,15 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         KeyCode::Char('o') => {
             actions.push(Action::OpenAttachment);
         }
+        KeyCode::Char('y') if shift => {
+            actions.push(Action::CopySelectedMessageFull);
+        }
         KeyCode::Char('y') => {
-            actions.push(Action::CopyNewestMessage);
+            actions.push(Action::CopySelectedMessage);
+        }
+        KeyCode::Char('c') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // `c` = copy code / message (same as y smart yank).
+            actions.push(Action::CopySelectedMessage);
         }
         _ => {}
     }
@@ -332,7 +344,7 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
             composer_edit::clear_line(&mut state.composer_text, &mut state.composer_cursor)
         }
         KeyCode::Char('y') if ctrl => {
-            actions.push(Action::CopyNewestMessage);
+            actions.push(Action::CopySelectedMessage);
         }
         KeyCode::Char('j') if shift || alt || ctrl => {
             composer_edit::insert_newline(&mut state.composer_text, &mut state.composer_cursor)

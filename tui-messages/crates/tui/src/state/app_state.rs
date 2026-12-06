@@ -20,6 +20,8 @@ pub struct AppState {
     pub noise_filter: NoiseFilterMode,
     pub open_chat_guid: Option<String>,
     pub scroll_from_bottom: usize,
+    /// Selected bubble in the open thread: 0 = newest message, 1 = one older, …
+    pub thread_sel_from_bottom: usize,
     pub composer_text: String,
     pub composer_cursor: usize,
     pub overlay: Option<OverlayState>,
@@ -41,6 +43,7 @@ impl Default for AppState {
             noise_filter: NoiseFilterMode::default(),
             open_chat_guid: None,
             scroll_from_bottom: 0,
+            thread_sel_from_bottom: 0,
             composer_text: String::new(),
             composer_cursor: 0,
             overlay: None,

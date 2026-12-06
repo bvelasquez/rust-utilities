@@ -108,7 +108,7 @@ fn context_hints(focus: Focus, overlay: bool) -> String {
     }
     match focus {
         Focus::ChatList => "j/k · / · f noise · R refresh · ? · q".into(),
-        Focus::Thread => "j/k · R refresh · Tab · q".into(),
-        Focus::Composer => "Enter send · ^A attach · Esc · ^R · ^D".into(),
+        Focus::Thread => "j/k select · y copy · o open · Tab · q".into(),
+        Focus::Composer => "Enter send · ^T attach · ^V paste · Esc · ^D".into(),
     }
 }

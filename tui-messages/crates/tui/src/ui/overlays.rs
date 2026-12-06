@@ -170,15 +170,14 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
 
     let text = "\
 Chat list: j/k g/G Enter / f noise n ^K ? q  R refresh  +/- font
-Thread: j/k PgUp/PgDn Tab Esc r retry  y copy  o open file  R refresh
+Thread: j/k select msg  y/c copy (2FA code if present)  Y full text
+        PgUp/PgDn scroll  o open file  r retry  R refresh  Tab Esc
 Composer: Enter send  Shift-Enter newline  ^V paste  ^T attach path  Esc
-Copy/paste: y or Ctrl-Shift-C copy · Ctrl/Cmd-V paste (bracketed paste too)
+Copy: works over SSH via terminal clipboard (OSC 52) · Ctrl-Shift-C
+Paste: Ctrl/Cmd-V or terminal paste (Ctrl-Shift-V)
 Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
-Overlays: type  ↑↓  Enter  Esc
-Font: +/- changes kitty/iTerm size (saved as font_size)
 Noise: f cycles All → Hide → Only (2FA/bank short-codes; saved)
-Reactions: shown under bubbles (display-only)
-Attachments: o opens newest file · type/paste path then Ctrl-T to send";
+Attachments: o opens selected/newest file · path + Ctrl-T to send";
     frame.render_widget(
         Paragraph::new(text)
             .style(theme.style_text().bg(theme.surface))

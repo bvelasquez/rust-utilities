@@ -108,6 +108,12 @@ fn looks_like_otp_or_bank(text: &str) -> bool {
     false
 }
 
+/// Public helper for yank/copy: does this body look like an OTP / 2FA SMS?
+pub fn text_looks_like_otp(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    OTP_KEYWORDS.iter().any(|k| lower.contains(k)) || has_strong_otp_cue(text)
+}
+
 fn has_strong_otp_cue(text: &str) -> bool {
     let lower = text.to_lowercase();
     STRONG_OTP.iter().any(|k| lower.contains(k))

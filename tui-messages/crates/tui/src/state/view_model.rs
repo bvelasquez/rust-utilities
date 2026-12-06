@@ -44,6 +44,7 @@ pub fn build_view_model(
             &data.open_messages,
             &data.pending,
             state.scroll_from_bottom,
+            state.thread_sel_from_bottom,
             data.has_older,
             data.loading_older,
             utc_offset_secs,
@@ -138,6 +139,7 @@ fn build_thread(
     messages: &[Message],
     pending: &[tm_client::PendingMessage],
     scroll: usize,
+    sel_from_bottom: usize,
     has_older: bool,
     loading_older: bool,
     utc_offset_secs: i32,
@@ -206,6 +208,19 @@ fn build_thread(
         }));
     }
 
+    let bubble_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| matches!(it, ThreadItem::Bubble(_)).then_some(i))
+        .collect();
+    let selected_item_index = if bubble_indices.is_empty() {
+        None
+    } else {
+        let idx_from_end = sel_from_bottom.min(bubble_indices.len().saturating_sub(1));
+        // bubble_indices is oldest→newest; from_bottom 0 = last entry.
+        Some(bubble_indices[bubble_indices.len() - 1 - idx_from_end])
+    };
+
     ThreadView {
         chat_guid: chat.guid.clone(),
         title: chat.name.clone(),
@@ -215,6 +230,7 @@ fn build_thread(
         scroll_from_bottom: scroll,
         has_older,
         loading_older,
+        selected_item_index,
     }
 }
 
@@ -465,7 +481,7 @@ mod tests {
             state: "sending".into(),
             error: None,
         }];
-        let thread = build_thread(&chat, &[m], &pending, 0, false, false, 0);
+        let thread = build_thread(&chat, &[m], &pending, 0, 0, false, false, 0);
         let keys: Vec<_> = thread
             .items
             .iter()
@@ -485,7 +501,7 @@ mod tests {
             msg("b", false, 86_400_000 + 1000, "d1b"),
             msg("c", false, 2 * 86_400_000, "d2"),
         ];
-        let thread = build_thread(&chat, &msgs, &[], 0, false, false, 0);
+        let thread = build_thread(&chat, &msgs, &[], 0, 0, false, false, 0);
         let sep_count = thread
             .items
             .iter()
@@ -504,7 +520,7 @@ mod tests {
             state: "failed".into(),
             error: Some("offline".into()),
         }];
-        let thread = build_thread(&chat, &[], &pending, 0, false, false, 0);
+        let thread = build_thread(&chat, &[], &pending, 0, 0, false, false, 0);
         let b = thread
             .items
             .iter()

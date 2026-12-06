@@ -58,10 +58,12 @@ pub fn draw_thread(
     let start = total.saturating_sub(viewport + scroll);
     let end = total.saturating_sub(scroll);
 
+    let selected = thread.selected_item_index;
     let visible = ctx.slice_lines(start, end);
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(visible.len());
     for row in visible {
-        let line = render_thread_line_styled(&row, body_area.width, theme);
+        let is_sel = selected == Some(row.item_index);
+        let line = render_thread_line_styled(&row, body_area.width, theme, is_sel);
         lines.push(line);
     }
 
@@ -121,6 +123,7 @@ pub(crate) fn render_thread_line_styled(
     row: &super::thread_layout::ThreadLine,
     width: u16,
     theme: &Theme,
+    selected: bool,
 ) -> Line<'static> {
     let w = width as usize;
     match row.kind {
@@ -138,13 +141,19 @@ pub(crate) fn render_thread_line_styled(
             ),
         ]),
         ThreadLineKind::BubbleLine { is_from_me, .. } => {
-            let style = if row.text == "Message retracted" {
+            let mut style = if row.text == "Message retracted" {
                 theme.style_muted().add_modifier(Modifier::ITALIC)
             } else if is_from_me {
                 theme.style_outgoing_bubble()
             } else {
                 theme.style_incoming_bubble()
             };
+            if selected {
+                style = style
+                    .add_modifier(Modifier::BOLD)
+                    .bg(theme.accent)
+                    .fg(theme.accent_fg);
+            }
             if is_from_me {
                 align_right(&row.text, w, style, theme)
             } else {

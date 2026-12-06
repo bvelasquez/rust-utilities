@@ -341,6 +341,7 @@ async fn execute_actions(
                 state.open_chat_guid = Some(guid.clone());
                 state.draft_to = None;
                 state.scroll_from_bottom = 0;
+                state.thread_sel_from_bottom = 0;
                 state.loading_older = false;
                 maybe_prefetch_history(bridge, &guid).await;
             }
@@ -373,8 +374,14 @@ async fn execute_actions(
             Action::AttachFile(path) => {
                 send_attachment_file(state, bridge, path).await;
             }
-            Action::CopyNewestMessage => {
-                copy_newest_message(state, bridge);
+            Action::CopySelectedMessage => {
+                copy_selected_message(state, bridge, true);
+            }
+            Action::CopySelectedMessageFull => {
+                copy_selected_message(state, bridge, false);
+            }
+            Action::NudgeThreadSelection { delta } => {
+                nudge_thread_selection(state, bridge, delta);
             }
             Action::PasteClipboard => {
                 paste_clipboard(state);
@@ -549,9 +556,18 @@ async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
             state.toast = Some(("No messages".into(), now_ms() + TOAST_MS));
             return;
         };
-        msgs.iter()
+        // Prefer the selected message's attachment, else newest with one.
+        let from_end = state.thread_sel_from_bottom;
+        let selected = msgs
+            .iter()
             .rev()
-            .find_map(|m| m.attachments.first().map(|a| a.id.clone()))
+            .nth(from_end)
+            .and_then(|m| m.attachments.first().map(|a| a.id.clone()));
+        selected.or_else(|| {
+            msgs.iter()
+                .rev()
+                .find_map(|m| m.attachments.first().map(|a| a.id.clone()))
+        })
     };
     let Some(id) = att_id else {
         state.toast = Some(("No attachment in this chat".into(), now_ms() + TOAST_MS));
@@ -579,7 +595,36 @@ async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
     }
 }
 
-fn copy_newest_message(state: &mut AppState, bridge: &Bridge) {
+fn nudge_thread_selection(state: &mut AppState, bridge: &Bridge, delta: i32) {
+    let Some(chat) = state.open_chat_guid.clone() else {
+        return;
+    };
+    let count = {
+        let Ok(guard) = bridge.cache.lock() else {
+            return;
+        };
+        guard.messages(&chat, 200, None).map(|m| m.len()).unwrap_or(0)
+    };
+    if count == 0 {
+        state.thread_sel_from_bottom = 0;
+        return;
+    }
+    let max = count.saturating_sub(1);
+    if delta == 0 {
+        state.thread_sel_from_bottom = state.thread_sel_from_bottom.min(max);
+    } else if delta > 0 {
+        state.thread_sel_from_bottom = (state.thread_sel_from_bottom + delta as usize).min(max);
+    } else {
+        state.thread_sel_from_bottom = state
+            .thread_sel_from_bottom
+            .saturating_sub((-delta) as usize);
+    }
+    // Keep the selected bubble near the bottom of the viewport.
+    // Rough: ~4 lines per bubble; clamp later by draw metrics.
+    state.scroll_from_bottom = state.thread_sel_from_bottom.saturating_mul(4);
+}
+
+fn copy_selected_message(state: &mut AppState, bridge: &Bridge, prefer_otp: bool) {
     let Some(chat) = state.open_chat_guid.clone() else {
         state.toast = Some(("Open a chat to copy".into(), now_ms() + TOAST_MS));
         return;
@@ -589,36 +634,55 @@ fn copy_newest_message(state: &mut AppState, bridge: &Bridge) {
             state.toast = Some(("Cache locked".into(), now_ms() + TOAST_MS));
             return;
         };
-        let Ok(msgs) = guard.messages(&chat, 80, None) else {
+        let Ok(msgs) = guard.messages(&chat, 200, None) else {
             state.toast = Some(("No messages".into(), now_ms() + TOAST_MS));
             return;
         };
-        msgs.iter().rev().find_map(|m| {
-            let t = m.text.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
-            m.attachments.first().map(|a| {
-                a.name
-                    .clone()
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| a.id.clone())
+        if msgs.is_empty() {
+            None
+        } else {
+            let idx = state.thread_sel_from_bottom.min(msgs.len() - 1);
+            msgs.iter().rev().nth(idx).map(|m| {
+                let t = m.text.trim();
+                if !t.is_empty() {
+                    t.to_string()
+                } else {
+                    m.attachments
+                        .first()
+                        .and_then(|a| a.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "[attachment]".into())
+                }
             })
-        })
+        }
     };
     let Some(text) = text else {
         state.toast = Some(("Nothing to copy".into(), now_ms() + TOAST_MS));
         return;
     };
-    match crate::clipboard::copy_text(&text) {
+    let (yank, is_code) = if prefer_otp {
+        crate::clipboard::yank_message_text(&text)
+    } else {
+        (text.trim().to_string(), false)
+    };
+    if yank.is_empty() {
+        state.toast = Some(("Nothing to copy".into(), now_ms() + TOAST_MS));
+        return;
+    }
+    match crate::clipboard::copy_text(&yank) {
         Ok(()) => {
-            let preview = if text.chars().count() > 40 {
-                let short: String = text.chars().take(37).collect();
+            let preview = if yank.chars().count() > 40 {
+                let short: String = yank.chars().take(37).collect();
                 format!("{short}…")
             } else {
-                text
+                yank
             };
-            state.toast = Some((format!("Copied: {preview}"), now_ms() + TOAST_MS));
+            let msg = if is_code {
+                format!("Copied code {preview}")
+            } else {
+                format!("Copied: {preview}")
+            };
+            state.toast = Some((msg, now_ms() + TOAST_MS));
         }
         Err(e) => {
             state.toast = Some((e, now_ms() + TOAST_MS));

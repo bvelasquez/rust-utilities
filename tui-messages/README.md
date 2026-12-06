@@ -91,7 +91,9 @@ Mouse: click a chat to open it, click the thread/composer to focus, scroll the l
 | `Esc` | exit filter | cycle focus | → thread |
 | `PgUp`/`PgDn`, `Home`/`End` | — | scroll | — |
 | `r` | — | retry last failed send | — |
-| `y` / `Ctrl-Shift-C` | — | copy newest message | `Ctrl-Y` copies |
+| `j` / `k` | move list | **select** message (highlight) | — |
+| `y` / `c` / `Ctrl-Shift-C` | — | copy selection (2FA **code** if present) | `Ctrl-Y` copies |
+| `Y` | — | copy full selected message text | — |
 | `Ctrl/Cmd-V` | paste → composer | paste → composer | paste into composer |
 | `o` | — | open newest attachment | — |
 | `Ctrl-T` | — | — | send composer text as file path |
