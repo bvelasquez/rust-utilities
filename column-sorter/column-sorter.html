@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Column sorter</title>
+<style>
+  :root {
+    --ink: #1c2430;
+    --mut: #5b6b7b;
+    --line: #dde4ec;
+    --bg: #f4f6f9;
+    --card: #fff;
+    --blue: #2c5d8f;
+    --soft: #eef3f8;
+    --ok: #2f8f5b;
+    --warn: #b4891f;
+    --bad: #c0523c;
+    --inbox: #f0f3f7;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    color: var(--ink);
+    background: var(--bg);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 18px; }
+  h1 { font-size: 22px; margin: 0 0 2px; letter-spacing: -.01em; }
+  .sub { color: var(--mut); font-size: 13px; margin: 0 0 14px; }
+  .toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+  }
+  .toolbar label { font-size: 12px; color: var(--mut); font-weight: 650; }
+  .toolbar select, .toolbar input[type=text] {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 9px;
+    font: inherit;
+    font-size: 13px;
+    background: #fff;
+  }
+  .toolbar select { min-width: 180px; }
+  .toolbar input[type=text] { min-width: 160px; }
+  .btn {
+    border: 1px solid var(--line);
+    background: #fff;
+    border-radius: 8px;
+    padding: 6px 11px;
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .btn:hover { background: var(--soft); }
+  .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+  .btn.primary:hover { filter: brightness(1.05); }
+  .btn.danger { color: var(--bad); border-color: #e8c0b8; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .spacer { flex: 1; min-width: 8px; }
+  .hint { font-size: 12px; color: var(--mut); width: 100%; margin: 2px 0 0; }
+
+  .board-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+    margin: 0 0 12px;
+  }
+  .board-meta input.title {
+    flex: 1;
+    min-width: 200px;
+    font-size: 18px;
+    font-weight: 700;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 4px 8px;
+    background: transparent;
+  }
+  .board-meta input.title:hover,
+  .board-meta input.title:focus {
+    border-color: var(--line);
+    background: #fff;
+    outline: none;
+  }
+  .col-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  .board {
+    display: grid;
+    gap: 10px;
+    align-items: start;
+  }
+  .board.cols-2 { grid-template-columns: minmax(180px, 1fr) repeat(2, minmax(0, 1.2fr)); }
+  .board.cols-3 { grid-template-columns: minmax(180px, 1fr) repeat(3, minmax(0, 1.15fr)); }
+  .board.cols-4 { grid-template-columns: minmax(160px, .9fr) repeat(4, minmax(0, 1fr)); }
+
+  .col {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    min-height: 320px;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 1px 2px rgba(20, 26, 35, .04);
+  }
+  .col.inbox { background: var(--inbox); }
+  .col-head {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    padding: 10px 10px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .col-head input {
+    flex: 1;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 3px 6px;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    background: transparent;
+    min-width: 0;
+  }
+  .col-head input:hover,
+  .col-head input:focus {
+    border-color: var(--line);
+    background: #fff;
+    outline: none;
+  }
+  .col-head .count {
+    font-size: 11px;
+    color: var(--mut);
+    font-variant-numeric: tabular-nums;
+    background: var(--soft);
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-weight: 650;
+  }
+  .col.inbox .col-head input { pointer-events: none; }
+  .list {
+    flex: 1;
+    padding: 8px;
+    min-height: 120px;
+  }
+  .list.drag-over {
+    outline: 2px dashed var(--blue);
+    outline-offset: -4px;
+    background: #e8f0f8;
+    border-radius: 8px;
+  }
+  .item {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px;
+    margin: 0 0 7px;
+    cursor: grab;
+    transition: box-shadow .12s, opacity .12s;
+  }
+  .item:active { cursor: grabbing; }
+  .item.dragging { opacity: .45; }
+  .item .text {
+    width: 100%;
+    border: none;
+    background: transparent;
+    font: inherit;
+    font-size: 13px;
+    resize: vertical;
+    min-height: 36px;
+    padding: 0;
+    color: var(--ink);
+  }
+  .item .text:focus { outline: none; }
+  .item .note {
+    width: 100%;
+    border: none;
+    border-top: 1px dashed var(--line);
+    background: transparent;
+    font: inherit;
+    font-size: 11.5px;
+    color: var(--mut);
+    resize: vertical;
+    min-height: 0;
+    margin-top: 4px;
+    padding: 4px 0 0;
+  }
+  .item .note:focus { outline: none; }
+  .item .note:placeholder-shown { border-top-color: transparent; }
+  .item .mv {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 6px;
+    align-items: center;
+  }
+  .item .mv button,
+  .item .mv select {
+    font-size: 11px;
+    padding: 2px 7px;
+    border: 1px solid var(--line);
+    background: #fff;
+    border-radius: 6px;
+    cursor: pointer;
+    color: var(--ink);
+  }
+  .item .mv select { max-width: 110px; padding: 2px 4px; }
+  .item .mv .del { color: var(--bad); margin-left: auto; }
+
+  .add-row {
+    display: flex;
+    gap: 6px;
+    padding: 0 8px 10px;
+  }
+  .add-row input {
+    flex: 1;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 9px;
+    font: inherit;
+    font-size: 13px;
+  }
+  .add-row button { white-space: nowrap; }
+
+  .empty {
+    color: var(--mut);
+    font-size: 12px;
+    text-align: center;
+    padding: 18px 8px;
+    border: 1px dashed var(--line);
+    border-radius: 8px;
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 16px;
+    right: 16px;
+    background: var(--ink);
+    color: #fff;
+    padding: 8px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .2s;
+    z-index: 50;
+  }
+  .toast.show { opacity: 1; }
+
+  @media (max-width: 900px) {
+    .board.cols-2,
+    .board.cols-3,
+    .board.cols-4 {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  @media print {
+    .toolbar, .add-row, .item .mv, .col-controls, .hint, .toast { display: none !important; }
+    body { background: #fff; }
+    .wrap { max-width: none; padding: 0; }
+    .board { display: flex !important; flex-wrap: wrap; gap: 12px; }
+    .col {
+      flex: 1 1 28%;
+      min-height: 0;
+      break-inside: avoid;
+      box-shadow: none;
+    }
+    .item { break-inside: avoid; cursor: default; }
+    .board-meta input.title { border: none; font-size: 20px; }
+    .col-head input { border: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Column sorter</h1>
+  <p class="sub">Two-to-four column card-sort. Create named boards, drop items into columns, rank by order (top = higher priority). Data stays in this browser unless you export.</p>
+
+  <div class="toolbar">
+    <label for="boardSelect">Board</label>
+    <select id="boardSelect" aria-label="Select board"></select>
+    <button type="button" class="btn primary" id="newBoardBtn">New board</button>
+    <button type="button" class="btn" id="dupBoardBtn">Duplicate</button>
+    <button type="button" class="btn danger" id="delBoardBtn">Delete board</button>
+    <span class="spacer"></span>
+    <button type="button" class="btn" id="exportBtn">Export JSON</button>
+    <button type="button" class="btn" id="importBtn">Import JSON</button>
+    <button type="button" class="btn" id="printBtn">Print</button>
+    <input type="file" id="importFile" accept="application/json,.json" hidden>
+    <p class="hint">Drag cards between piles, or use ↑ ↓ and Move. Within a column, higher = more important. Columns: 2–4, renameable.</p>
+  </div>
+
+  <div class="board-meta">
+    <input class="title" id="boardTitle" type="text" aria-label="Board title" placeholder="Board name">
+    <div class="col-controls">
+      <label for="colCount" style="font-size:12px;color:var(--mut);font-weight:650">Columns</label>
+      <select id="colCount" aria-label="Number of columns">
+        <option value="2">2</option>
+        <option value="3" selected>3</option>
+        <option value="4">4</option>
+      </select>
+      <button type="button" class="btn" id="presetWant">Preset: Want / Maybe / Don't</button>
+      <button type="button" class="btn" id="presetBound">Preset: Hard / Soft / Prefer</button>
+    </div>
+  </div>
+
+  <div id="board" class="board cols-3" aria-live="polite"></div>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+(function () {
+  const STORAGE_KEY = "column-sorter-v1";
+
+  const uid = () =>
+    (crypto.randomUUID && crypto.randomUUID()) ||
+    "id-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 9);
+
+  const DEFAULT_COLS = [
+    { id: "c1", title: "Want" },
+    { id: "c2", title: "Maybe" },
+    { id: "c3", title: "Don't want" },
+  ];
+
+  function emptyItems(columns) {
+    const map = {};
+    columns.forEach((c) => { map[c.id] = []; });
+    return map;
+  }
+
+  function newBoard(title) {
+    const columns = DEFAULT_COLS.map((c) => ({ id: uid(), title: c.title }));
+    return {
+      id: uid(),
+      title: title || "Untitled board",
+      columns,
+      inbox: [],
+      itemsByColumn: emptyItems(columns),
+      updatedAt: Date.now(),
+    };
+  }
+
+  function defaultState() {
+    const b = newBoard("Untitled board");
+    return { version: 1, activeBoardId: b.id, boards: [b] };
+  }
+
+  let state = load();
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      const parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.boards) || !parsed.boards.length) return defaultState();
+      return parsed;
+    } catch {
+      return defaultState();
+    }
+  }
+
+  function save() {
+    const board = activeBoard();
+    if (board) board.updatedAt = Date.now();
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  }
+
+  function activeBoard() {
+    return state.boards.find((b) => b.id === state.activeBoardId) || state.boards[0];
+  }
+
+  function toast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 1800);
+  }
+
+  function ensureColumnLists(board) {
+    const map = board.itemsByColumn || {};
+    board.columns.forEach((c) => {
+      if (!Array.isArray(map[c.id])) map[c.id] = [];
+    });
+    Object.keys(map).forEach((id) => {
+      if (!board.columns.some((c) => c.id === id)) delete map[id];
+    });
+    board.itemsByColumn = map;
+    if (!Array.isArray(board.inbox)) board.inbox = [];
+  }
+
+  function findItem(board, itemId) {
+    const inboxIdx = board.inbox.findIndex((i) => i.id === itemId);
+    if (inboxIdx >= 0) return { zone: "inbox", list: board.inbox, index: inboxIdx, colId: null };
+    for (const col of board.columns) {
+      const list = board.itemsByColumn[col.id] || [];
+      const index = list.findIndex((i) => i.id === itemId);
+      if (index >= 0) return { zone: "col", list, index, colId: col.id };
+    }
+    return null;
+  }
+
+  function removeItem(board, itemId) {
+    const found = findItem(board, itemId);
+    if (!found) return null;
+    const [item] = found.list.splice(found.index, 1);
+    return item;
+  }
+
+  function listForZone(board, zone, colId) {
+    if (zone === "inbox") return board.inbox;
+    return board.itemsByColumn[colId];
+  }
+
+  function moveItem(board, itemId, targetZone, targetColId, targetIndex) {
+    const item = removeItem(board, itemId);
+    if (!item) return;
+    const list = listForZone(board, targetZone, targetColId);
+    if (!list) return;
+    const idx = Math.max(0, Math.min(targetIndex == null ? list.length : targetIndex, list.length));
+    list.splice(idx, 0, item);
+  }
+
+  function setColumnCount(board, n) {
+    n = Math.max(2, Math.min(4, n));
+    ensureColumnLists(board);
+    while (board.columns.length < n) {
+      const col = { id: uid(), title: "Column " + (board.columns.length + 1) };
+      board.columns.push(col);
+      board.itemsByColumn[col.id] = [];
+    }
+    while (board.columns.length > n) {
+      const removed = board.columns.pop();
+      const leftover = board.itemsByColumn[removed.id] || [];
+      board.inbox.push(...leftover);
+      delete board.itemsByColumn[removed.id];
+    }
+  }
+
+  function applyPreset(board, titles) {
+    ensureColumnLists(board);
+    const n = titles.length;
+    setColumnCount(board, n);
+    board.columns.forEach((c, i) => { c.title = titles[i]; });
+  }
+
+  // ——— Render ———
+  const boardEl = document.getElementById("board");
+  const boardSelect = document.getElementById("boardSelect");
+  const boardTitle = document.getElementById("boardTitle");
+  const colCount = document.getElementById("colCount");
+
+  function renderBoardSelect() {
+    const active = activeBoard();
+    boardSelect.innerHTML = state.boards
+      .map((b) => `<option value="${b.id}"${b.id === active.id ? " selected" : ""}>${escapeHtml(b.title)}</option>`)
+      .join("");
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function zoneOptions(board, currentZone, currentColId) {
+    const opts = [`<option value="inbox"${currentZone === "inbox" ? " selected" : ""}>Unsorted</option>`];
+    board.columns.forEach((c) => {
+      const sel = currentZone === "col" && currentColId === c.id ? " selected" : "";
+      opts.push(`<option value="col:${c.id}"${sel}>${escapeHtml(c.title)}</option>`);
+    });
+    return opts.join("");
+  }
+
+  function renderItem(board, item, zone, colId) {
+    const div = document.createElement("div");
+    div.className = "item";
+    div.draggable = true;
+    div.dataset.id = item.id;
+    div.dataset.zone = zone;
+    if (colId) div.dataset.colId = colId;
+
+    const text = document.createElement("textarea");
+    text.className = "text";
+    text.rows = 2;
+    text.value = item.text || "";
+    text.placeholder = "Item…";
+    text.addEventListener("input", () => {
+      item.text = text.value;
+      save();
+    });
+    text.addEventListener("mousedown", (e) => e.stopPropagation());
+    text.addEventListener("focus", () => { div.draggable = false; });
+    text.addEventListener("blur", () => { div.draggable = true; });
+
+    const note = document.createElement("textarea");
+    note.className = "note";
+    note.rows = 1;
+    note.value = item.note || "";
+    note.placeholder = "Note (optional)";
+    note.addEventListener("input", () => {
+      item.note = note.value;
+      save();
+      if (note.value) note.rows = Math.min(4, note.value.split("\n").length + 1);
+    });
+    note.addEventListener("mousedown", (e) => e.stopPropagation());
+    note.addEventListener("focus", () => { div.draggable = false; });
+    note.addEventListener("blur", () => { div.draggable = true; });
+
+    const mv = document.createElement("div");
+    mv.className = "mv";
+    mv.innerHTML = `
+      <button type="button" data-act="up" title="Move up">↑</button>
+      <button type="button" data-act="down" title="Move down">↓</button>
+      <select data-act="move" aria-label="Move to">${zoneOptions(board, zone, colId)}</select>
+      <button type="button" class="del" data-act="del" title="Delete">Delete</button>
+    `;
+    mv.addEventListener("mousedown", (e) => e.stopPropagation());
+    mv.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-act]");
+      if (!btn || btn.tagName === "SELECT") return;
+      const act = btn.dataset.act;
+      if (act === "up") {
+        const found = findItem(board, item.id);
+        if (found && found.index > 0) {
+          found.list.splice(found.index, 1);
+          found.list.splice(found.index - 1, 0, item);
+          save(); render();
+        }
+      } else if (act === "down") {
+        const found = findItem(board, item.id);
+        if (found && found.index < found.list.length - 1) {
+          found.list.splice(found.index, 1);
+          found.list.splice(found.index + 1, 0, item);
+          save(); render();
+        }
+      } else if (act === "del") {
+        if (!confirm("Delete this item?")) return;
+        removeItem(board, item.id);
+        save(); render();
+      }
+    });
+    mv.querySelector("select").addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (val === "inbox") moveItem(board, item.id, "inbox", null, null);
+      else {
+        const id = val.slice(4);
+        moveItem(board, item.id, "col", id, null);
+      }
+      save(); render();
+    });
+
+    div.appendChild(text);
+    div.appendChild(note);
+    div.appendChild(mv);
+
+    div.addEventListener("dragstart", (e) => {
+      div.classList.add("dragging");
+      e.dataTransfer.setData("text/plain", item.id);
+      e.dataTransfer.effectAllowed = "move";
+      window._dragItemId = item.id;
+    });
+    div.addEventListener("dragend", () => {
+      div.classList.remove("dragging");
+      window._dragItemId = null;
+      boardEl.querySelectorAll(".list.drag-over").forEach((el) => el.classList.remove("drag-over"));
+    });
+
+    return div;
+  }
+
+  function bindListDrop(listEl, board, zone, colId) {
+    listEl.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      listEl.classList.add("drag-over");
+    });
+    listEl.addEventListener("dragleave", (e) => {
+      if (!listEl.contains(e.relatedTarget)) listEl.classList.remove("drag-over");
+    });
+    listEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      listEl.classList.remove("drag-over");
+      const itemId = e.dataTransfer.getData("text/plain") || window._dragItemId;
+      if (!itemId) return;
+
+      const after = [...listEl.querySelectorAll(".item")].find((el) => {
+        const rect = el.getBoundingClientRect();
+        return e.clientY < rect.top + rect.height / 2;
+      });
+      let targetIndex;
+      if (after) {
+        const afterId = after.dataset.id;
+        const list = listForZone(board, zone, colId);
+        targetIndex = list.findIndex((i) => i.id === afterId);
+        const found = findItem(board, itemId);
+        if (found && found.list === list && found.index < targetIndex) targetIndex -= 1;
+      } else {
+        targetIndex = listForZone(board, zone, colId).length;
+        const found = findItem(board, itemId);
+        if (found && found.zone === zone && found.colId === colId) targetIndex = found.list.length - 1;
+      }
+      moveItem(board, itemId, zone, colId, targetIndex);
+      save();
+      render();
+    });
+  }
+
+  function renderColumn(board, zone, col, indexLabel) {
+    const colEl = document.createElement("div");
+    colEl.className = "col" + (zone === "inbox" ? " inbox" : "");
+
+    const head = document.createElement("div");
+    head.className = "col-head";
+    const titleInput = document.createElement("input");
+    titleInput.type = "text";
+    titleInput.value = zone === "inbox" ? "Unsorted" : col.title;
+    titleInput.readOnly = zone === "inbox";
+    titleInput.setAttribute("aria-label", zone === "inbox" ? "Unsorted" : "Column title");
+    if (zone !== "inbox") {
+      titleInput.addEventListener("input", () => {
+        col.title = titleInput.value;
+        save();
+        renderBoardSelect();
+        // refresh move dropdowns without full re-render of text focus: full render ok on blur
+      });
+      titleInput.addEventListener("change", () => { save(); render(); });
+    }
+    const count = document.createElement("span");
+    count.className = "count";
+    const items = zone === "inbox" ? board.inbox : (board.itemsByColumn[col.id] || []);
+    count.textContent = String(items.length);
+    head.appendChild(titleInput);
+    head.appendChild(count);
+    colEl.appendChild(head);
+
+    const list = document.createElement("div");
+    list.className = "list";
+    list.dataset.zone = zone;
+    if (col) list.dataset.colId = col.id;
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = zone === "inbox" ? "Add items here, then sort into columns" : "Drop items here";
+      list.appendChild(empty);
+    }
+    items.forEach((item) => list.appendChild(renderItem(board, item, zone, col ? col.id : null)));
+    bindListDrop(list, board, zone, col ? col.id : null);
+    colEl.appendChild(list);
+
+    if (zone === "inbox") {
+      const add = document.createElement("div");
+      add.className = "add-row";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.placeholder = "New item…";
+      input.setAttribute("aria-label", "New unsorted item");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn primary";
+      btn.textContent = "Add";
+      const addItem = () => {
+        const text = input.value.trim();
+        if (!text) return;
+        board.inbox.push({ id: uid(), text, note: "" });
+        input.value = "";
+        save();
+        render();
+        const next = boardEl.querySelector(".add-row input");
+        if (next) next.focus();
+      };
+      btn.addEventListener("click", addItem);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); addItem(); }
+      });
+      add.appendChild(input);
+      add.appendChild(btn);
+      colEl.appendChild(add);
+    }
+
+    return colEl;
+  }
+
+  function render() {
+    const board = activeBoard();
+    if (!board) return;
+    ensureColumnLists(board);
+    renderBoardSelect();
+    boardTitle.value = board.title;
+    colCount.value = String(board.columns.length);
+    boardEl.className = "board cols-" + board.columns.length;
+    boardEl.innerHTML = "";
+    boardEl.appendChild(renderColumn(board, "inbox", { id: null, title: "Unsorted" }));
+    board.columns.forEach((c) => boardEl.appendChild(renderColumn(board, "col", c)));
+  }
+
+  // ——— Controls ———
+  boardSelect.addEventListener("change", () => {
+    state.activeBoardId = boardSelect.value;
+    save();
+    render();
+  });
+
+  boardTitle.addEventListener("input", () => {
+    const board = activeBoard();
+    board.title = boardTitle.value || "Untitled board";
+    save();
+    renderBoardSelect();
+  });
+
+  colCount.addEventListener("change", () => {
+    const board = activeBoard();
+    setColumnCount(board, Number(colCount.value));
+    save();
+    render();
+  });
+
+  document.getElementById("newBoardBtn").addEventListener("click", () => {
+    const title = prompt("Name for the new board:", "New board");
+    if (title == null) return;
+    const b = newBoard(title.trim() || "Untitled board");
+    state.boards.push(b);
+    state.activeBoardId = b.id;
+    save();
+    render();
+    toast("Board created");
+  });
+
+  document.getElementById("dupBoardBtn").addEventListener("click", () => {
+    const src = activeBoard();
+    const copy = JSON.parse(JSON.stringify(src));
+    copy.id = uid();
+    copy.title = src.title + " (copy)";
+    copy.updatedAt = Date.now();
+    // new ids for columns + remaps
+    const idMap = {};
+    copy.columns = src.columns.map((c) => {
+      const nid = uid();
+      idMap[c.id] = nid;
+      return { id: nid, title: c.title };
+    });
+    copy.itemsByColumn = {};
+    src.columns.forEach((c) => {
+      copy.itemsByColumn[idMap[c.id]] = (src.itemsByColumn[c.id] || []).map((it) => ({
+        id: uid(),
+        text: it.text,
+        note: it.note || "",
+      }));
+    });
+    copy.inbox = (src.inbox || []).map((it) => ({ id: uid(), text: it.text, note: it.note || "" }));
+    state.boards.push(copy);
+    state.activeBoardId = copy.id;
+    save();
+    render();
+    toast("Board duplicated");
+  });
+
+  document.getElementById("delBoardBtn").addEventListener("click", () => {
+    if (state.boards.length <= 1) {
+      toast("Keep at least one board");
+      return;
+    }
+    const board = activeBoard();
+    if (!confirm(`Delete board “${board.title}”?`)) return;
+    state.boards = state.boards.filter((b) => b.id !== board.id);
+    state.activeBoardId = state.boards[0].id;
+    save();
+    render();
+    toast("Board deleted");
+  });
+
+  document.getElementById("presetWant").addEventListener("click", () => {
+    applyPreset(activeBoard(), ["Want", "Maybe", "Don't want"]);
+    save();
+    render();
+  });
+
+  document.getElementById("presetBound").addEventListener("click", () => {
+    applyPreset(activeBoard(), ["Hard boundary", "Soft boundary", "Preference"]);
+    save();
+    render();
+  });
+
+  document.getElementById("exportBtn").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "column-sorter-export-" + new Date().toISOString().slice(0, 10) + ".json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    toast("Exported");
+  });
+
+  document.getElementById("importBtn").addEventListener("click", () => {
+    document.getElementById("importFile").click();
+  });
+
+  document.getElementById("importFile").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || !Array.isArray(parsed.boards) || !parsed.boards.length) {
+        alert("Invalid file: expected boards array.");
+        return;
+      }
+      if (!confirm("Replace all boards in this browser with the imported file?")) return;
+      state = {
+        version: 1,
+        activeBoardId: parsed.activeBoardId || parsed.boards[0].id,
+        boards: parsed.boards,
+      };
+      if (!state.boards.some((b) => b.id === state.activeBoardId)) {
+        state.activeBoardId = state.boards[0].id;
+      }
+      save();
+      render();
+      toast("Imported");
+    } catch (err) {
+      alert("Could not import: " + (err && err.message ? err.message : String(err)));
+    }
+  });
+
+  document.getElementById("printBtn").addEventListener("click", () => window.print());
+
+  render();
+})();
+</script>
+</body>
+</html>
