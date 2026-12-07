@@ -16,6 +16,7 @@ pub struct OverlayChoice {
 #[derive(Debug, Clone, Default)]
 pub struct KeyContext {
     pub chat_count: usize,
+    pub filtered_guids: Vec<String>,
     pub overlay_choices: Vec<OverlayChoice>,
     pub failed_client_ids: Vec<String>,
 }
@@ -151,16 +152,20 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
         }
         (_, KeyCode::Char('j') | KeyCode::Down) => {
             move_list(state, 1, ctx.chat_count);
+            push_open_chat(&mut actions, state, ctx);
         }
         (_, KeyCode::Char('k') | KeyCode::Up) => {
             move_list(state, -1, ctx.chat_count);
+            push_open_chat(&mut actions, state, ctx);
         }
         (_, KeyCode::Char('g')) => {
             state.list_cursor = 0;
+            push_open_chat(&mut actions, state, ctx);
         }
         (_, KeyCode::Char('G')) => {
             if ctx.chat_count > 0 {
                 state.list_cursor = ctx.chat_count - 1;
+                push_open_chat(&mut actions, state, ctx);
             }
         }
         (_, KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right) => {
@@ -496,6 +501,16 @@ fn ctx_first_failed(ctx: &KeyContext) -> Option<String> {
 pub fn apply_paste(state: &mut AppState, paste: &str) {
     if state.focus == Focus::Composer {
         composer_edit::insert_paste(&mut state.composer_text, &mut state.composer_cursor, paste);
+    }
+}
+
+/// Sync `selected_chat_guid` from `list_cursor` and `filtered_guids`, then
+/// push an `OpenChat` action so the thread view follows selection immediately.
+fn push_open_chat(actions: &mut Vec<Action>, state: &mut AppState, ctx: &KeyContext) {
+    let idx = state.list_cursor;
+    if let Some(guid) = ctx.filtered_guids.get(idx) {
+        state.selected_chat_guid = Some(guid.clone());
+        actions.push(Action::OpenChat(guid.clone()));
     }
 }
 

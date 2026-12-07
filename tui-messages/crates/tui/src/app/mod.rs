@@ -500,13 +500,15 @@ fn build_snapshot(bridge: &Bridge, state: &AppState) -> anyhow::Result<DataSnaps
 }
 
 fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
-    let chat_count = data
+    let filtered_guids: Vec<String> = data
         .chats
         .iter()
         .filter(|c| {
             crate::state::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
         })
-        .count();
+        .map(|c| c.guid.clone())
+        .collect();
+    let chat_count = filtered_guids.len();
 
     let overlay_choices = match &state.overlay {
         Some(OverlayState::QuickSwitcher { query, .. }) => overlay_choices_from_picker(
@@ -527,6 +529,7 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
 
     KeyContext {
         chat_count,
+        filtered_guids,
         overlay_choices,
         failed_client_ids,
     }
