@@ -96,7 +96,7 @@ Mouse: click a chat to open it; click a bubble to select; **double-click** or **
 | `Y` | — | copy full selected message text | — |
 | `Ctrl/Cmd-V` | paste → composer | paste → composer | paste into composer |
 | `o` | — | open newest attachment | — |
-| `Ctrl-T` | — | — | send composer text as file path |
+| `Ctrl-T` | send composer text as file path (any focus) | send composer text as file path (any focus) | send composer text as file path |
 | `Enter` + Shift/Alt/Ctrl | — | — | newline |
 | `Ctrl-D` | quit | quit | quit |
 | `Ctrl-C` | quit (confirm if typing in composer) | quit | quit |

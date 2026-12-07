@@ -64,6 +64,20 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
         return handle_overlay_key(state, key, ctx);
     }
 
+    // Ctrl-T: attach composer text as a local file path. Works from any focus,
+    // so you don't have to be sitting in the composer to attach a file.
+    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+        let path = state.composer_text.trim().to_string();
+        if !path.is_empty() {
+            state.composer_text.clear();
+            state.composer_cursor = 0;
+            return vec![Action::AttachFile(path)];
+        }
+        return vec![Action::ShowToast(
+            "Type a file path in the composer, then press Ctrl-T".into(),
+        )];
+    }
+
     match state.focus {
         Focus::ChatList => handle_chat_list(state, key, ctx),
         Focus::Thread => handle_thread(state, key, ctx),
@@ -269,17 +283,6 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-    // Ctrl-T: send composer text as a local file path (attachments).
-    // Ctrl-A stays beginning-of-line (was previously overloaded for attach).
-    if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
-        let path = state.composer_text.trim().to_string();
-        if !path.is_empty() {
-            state.composer_text.clear();
-            state.composer_cursor = 0;
-            actions.push(Action::AttachFile(path));
-        }
-        return actions;
-    }
 
     match key.code {
         KeyCode::Enter if !(shift || alt || ctrl) => {
@@ -627,5 +630,34 @@ mod tests {
             &KeyContext::default(),
         );
         assert!(acts.iter().any(|a| matches!(a, Action::Refresh)));
+    }
+
+    #[test]
+    fn ctrl_t_attaches_from_any_focus() {
+        let ctrl_t = || KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+
+        // Composer focus, path in composer text -> attach.
+        let mut st = AppState::default();
+        st.open_chat_guid = Some("c1".into());
+        st.focus = Focus::Composer;
+        st.composer_text = "/tmp/a.pdf".into();
+        let acts = handle_key(&mut st, ctrl_t(), &KeyContext::default());
+        assert!(acts.iter().any(|a| matches!(a, Action::AttachFile(p) if p == "/tmp/a.pdf")));
+        assert!(st.composer_text.is_empty());
+
+        // Works even when focus is Thread (not just Composer).
+        let mut st = AppState::default();
+        st.open_chat_guid = Some("c1".into());
+        st.focus = Focus::Thread;
+        st.composer_text = "/tmp/a.pdf".into();
+        let acts = handle_key(&mut st, ctrl_t(), &KeyContext::default());
+        assert!(acts.iter().any(|a| matches!(a, Action::AttachFile(p) if p == "/tmp/a.pdf")));
+
+        // Empty composer -> explanatory toast, not silence.
+        let mut st = AppState::default();
+        st.focus = Focus::Thread;
+        let acts = handle_key(&mut st, ctrl_t(), &KeyContext::default());
+        assert!(acts.iter().any(|a| matches!(a, Action::ShowToast(_))));
+        assert!(!acts.iter().any(|a| matches!(a, Action::AttachFile(_))));
     }
 }
