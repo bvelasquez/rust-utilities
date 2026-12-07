@@ -114,6 +114,30 @@ pub fn text_looks_like_otp(text: &str) -> bool {
     OTP_KEYWORDS.iter().any(|k| lower.contains(k)) || has_strong_otp_cue(text)
 }
 
+/// A message body that is *just* a short numeric/alphanumeric code (no
+/// surrounding prose). Used for per-message filtering in thread view.
+///
+/// "94543" → true, "Your code is 94543" → false (keywords already catch it).
+pub fn is_code_only_body(text: &str) -> bool {
+    let t = text.trim();
+    if t.len() < 3 || t.len() > 16 {
+        return false;
+    }
+    // Pure digit codes 4-10 (most 2FA / bank codes).
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return (4..=10).contains(&t.len());
+    }
+    // Short alphanumeric tokens with a digit inside (ABC123).
+    if t.len() <= 12
+        && t.chars().all(|c| c.is_ascii_alphanumeric())
+        && t.chars().any(|c| c.is_ascii_digit())
+        && t.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    false
+}
+
 fn has_strong_otp_cue(text: &str) -> bool {
     let lower = text.to_lowercase();
     STRONG_OTP.iter().any(|k| lower.contains(k))
@@ -251,5 +275,34 @@ mod tests {
         assert!(chat_passes_filters(&friend, "bob", NoiseFilterMode::Hide));
         assert!(!chat_passes_filters(&otp, "bob", NoiseFilterMode::Hide));
         assert!(chat_passes_filters(&otp, "334", NoiseFilterMode::Only));
+    }
+
+    /// "94543" (all digits, 5 chars) should be detected as a short-code handle.
+    #[test]
+    fn five_digit_short_code_94543() {
+        let c = direct("94543", "94543", None);
+        assert!(is_noise_chat(&c));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only));
+        // Also with + prefix.
+        let c2 = direct("+194543", "94543", None);
+        assert!(is_noise_chat(&c2));
+    }
+
+    #[test]
+    fn code_only_body() {
+        // Pure digit codes.
+        assert!(is_code_only_body("94543"));
+        assert!(is_code_only_body("123456"));
+        assert!(is_code_only_body("482913"));
+        // Alphanumeric codes.
+        assert!(is_code_only_body("ABC123"));
+        assert!(is_code_only_body("TX101"));
+        // Not code bodies.
+        assert!(!is_code_only_body("Your code is 94543"));
+        assert!(!is_code_only_body("Hey, here's the code: 123456"));
+        assert!(!is_code_only_body("hi"));
+        assert!(!is_code_only_body(""));          // too short
+        assert!(!is_code_only_body("00000000000")); // 11 digits, too long
     }
 }

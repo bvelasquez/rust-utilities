@@ -48,6 +48,7 @@ pub fn build_view_model(
             data.has_older,
             data.loading_older,
             utc_offset_secs,
+            state.noise_filter,
         ))
     });
 
@@ -143,6 +144,7 @@ fn build_thread(
     has_older: bool,
     loading_older: bool,
     utc_offset_secs: i32,
+    noise_filter: tm_client::NoiseFilterMode,
 ) -> ThreadView {
     let confirmed_client_ids: std::collections::HashSet<_> = messages
         .iter()
@@ -179,6 +181,15 @@ fn build_thread(
             last_incoming_sender = None;
             None
         };
+
+        // Message-level noise filter: skip messages whose body is just a code
+        // (pure digits, short alphanumeric token) when the noise filter is Hide.
+        if noise_filter == tm_client::NoiseFilterMode::Hide
+            && super::noise::is_code_only_body(&msg.text)
+        {
+            last_incoming_sender = None;
+            continue;
+        }
 
         let key = msg.client_id.clone().unwrap_or_else(|| msg.guid.clone());
         items.push(ThreadItem::Bubble(bubble_from_message(
@@ -481,7 +492,7 @@ mod tests {
             state: "sending".into(),
             error: None,
         }];
-        let thread = build_thread(&chat, &[m], &pending, 0, 0, false, false, 0);
+        let thread = build_thread(&chat, &[m], &pending, 0, 0, false, false, 0, tm_client::NoiseFilterMode::All);
         let keys: Vec<_> = thread
             .items
             .iter()
@@ -501,7 +512,7 @@ mod tests {
             msg("b", false, 86_400_000 + 1000, "d1b"),
             msg("c", false, 2 * 86_400_000, "d2"),
         ];
-        let thread = build_thread(&chat, &msgs, &[], 0, 0, false, false, 0);
+        let thread = build_thread(&chat, &msgs, &[], 0, 0, false, false, 0, tm_client::NoiseFilterMode::All);
         let sep_count = thread
             .items
             .iter()
@@ -520,7 +531,7 @@ mod tests {
             state: "failed".into(),
             error: Some("offline".into()),
         }];
-        let thread = build_thread(&chat, &[], &pending, 0, 0, false, false, 0);
+        let thread = build_thread(&chat, &[], &pending, 0, 0, false, false, 0, tm_client::NoiseFilterMode::All);
         let b = thread
             .items
             .iter()
