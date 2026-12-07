@@ -1,6 +1,11 @@
 # Copy to your user config via: soki-ci config init
 # macOS: ~/Library/Application Support/com.soki-ci.soki-ci/projects.yaml
 # Linux: ~/.config/soki-ci/projects.yaml
+#
+# iOS TestFlight / App Store lanes require macOS (Xcode + the Apple Distribution
+# identity). On a Linux host, point those targets at a remote Mac runner instead
+# of a local pnpm/npm script — see docs/remote-ios.md for the `mac-testflight`
+# helper and the one-time Mac keychain setup.
 
 version: 1
 
@@ -120,6 +125,34 @@ projects:
         runner: { kind: pnpm_script, script: deploy:functions }
       testflight:
         runner: { kind: pnpm_script, script: mobile:testflight }
+
+  - id: burnchart
+    name: BurnChart
+    path: "${projects_dir}/burnchart"
+    package_manager: npm
+    group: Firebase Apps
+    tags: [web, firebase]
+    description: Startup burn chart / runway planner (Firebase burndown-chart-ai)
+    targets:
+      hosting:
+        label: Firebase Hosting (frontend)
+        runner: { kind: npm_script, script: deploy:frontend }
+      functions:
+        label: Firebase Functions
+        runner: { kind: npm_script, script: deploy:functions }
+      firestore:
+        label: Firestore rules + indexes
+        runner: { kind: npm_script, script: deploy:firestore }
+      storage:
+        label: Storage rules
+        runner: { kind: npm_script, script: deploy:storage }
+      both:
+        label: Hosting + Functions
+        runner: { kind: npm_script, script: deploy:both }
+      all:
+        label: "DANGER: Deploy everything (hosting, functions, firestore, storage)"
+        danger: true
+        runner: { kind: npm_script, script: deploy:all }
 
   # Rust / Makefile deploys — runner kind `make` (see flatland3/Makefile)
   - id: flatland3
