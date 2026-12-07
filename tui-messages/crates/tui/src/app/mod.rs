@@ -319,6 +319,7 @@ async fn handle_mouse_event(
             }
             ui::HitTarget::ThreadBody | ui::HitTarget::ThreadMessage { .. } => {
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
+                state.thread_sel_from_bottom = state.thread_sel_from_bottom.saturating_add(3);
                 changed = true;
             }
             ui::HitTarget::Composer | ui::HitTarget::Status | ui::HitTarget::Outside => {}
@@ -340,6 +341,9 @@ async fn handle_mouse_event(
                 let prev = state.scroll_from_bottom;
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
                 changed = state.scroll_from_bottom != prev;
+                if changed {
+                    state.thread_sel_from_bottom = state.thread_sel_from_bottom.saturating_sub(3);
+                }
             }
             ui::HitTarget::Composer | ui::HitTarget::Status | ui::HitTarget::Outside => {}
         },
