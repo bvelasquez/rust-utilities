@@ -43,6 +43,7 @@ futures-util = { workspace = true }
 tokio-util = { workspace = true }
 async-stream = { workspace = true }
 subtle = { workspace = true }
+fuzzy-matcher = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

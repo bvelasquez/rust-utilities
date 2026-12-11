@@ -16,9 +16,13 @@ Enter              send (composer)
 Shift+Enter        new line in composer
 Attach / drop      attach a file to the open chat
 Ctrl+V             paste text, or attach a screenshot from the clipboard
-/                  focus search
+/                  focus chat-list filter
+Ctrl+F             search messages (server, fuzzy)
 f                  favorite the selection
-a                  analyze the open chat
+F                  open facts for the open chat
+n                  cycle noise filter (all / hide / only)
+a                  toggle AI strip (analyze when turning on)
+1–3                fill AI reply suggestion
 Ctrl-G             critique the draft
 Ctrl-K             quick switcher
 y                  copy the selected message
@@ -63,11 +67,83 @@ pub fn show_overlays(
                     .color(theme.muted),
             );
         }),
+        OverlayState::MessageSearch => modal_card(ctx, "Search messages", theme, |ui| {
+            draw_message_search(ui, state, theme, &mut actions);
+        }),
     };
     if dismiss {
         state.overlay = None;
     }
     actions
+}
+
+fn draw_message_search(
+    ui: &mut Ui,
+    state: &mut AppState,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let search = &mut state.message_search;
+    let resp = ui.add(
+        TextEdit::singleline(&mut search.query)
+            .id(egui::Id::new("message-search-query"))
+            .hint_text("Find in messages…")
+            .desired_width(f32::INFINITY),
+    );
+    if !resp.has_focus() && !search.loading && search.results.is_empty() {
+        resp.request_focus();
+    }
+
+    ui.add_space(6.0);
+    if search.loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new("Searching…").color(theme.muted));
+        });
+    } else if let Some(err) = search.error.as_deref() {
+        ui.label(RichText::new(err).color(theme.err));
+    } else if search.query.trim().is_empty() {
+        ui.label(
+            RichText::new("Type a phrase, then wait — results come from your Mac.")
+                .color(theme.muted),
+        );
+    } else if search.results.is_empty() {
+        ui.label(RichText::new("No matches").color(theme.muted));
+    } else {
+        let selected = search.selected.min(search.results.len().saturating_sub(1));
+        search.selected = selected;
+        let results = search.results.clone();
+        ScrollArea::vertical()
+            .id_salt("message-search-hits")
+            .max_height(360.0)
+            .show(ui, |ui| {
+                for (i, hit) in results.iter().enumerate() {
+                    let title = if hit.chat_title.is_empty() {
+                        hit.chat_guid.clone()
+                    } else {
+                        hit.chat_title.clone()
+                    };
+                    let response = data_row(ui, ("search-hit", i), i == selected, theme, |ui| {
+                        ui.label(RichText::new(one_line(&title, 40)).strong().color(theme.text));
+                        ui.label(
+                            RichText::new(one_line(&hit.snippet, 72))
+                                .size(12.5)
+                                .color(theme.muted),
+                        );
+                    });
+                    if response.clicked() {
+                        state.message_search.selected = i;
+                        actions.push(Action::OpenSearchHit {
+                            chat_guid: hit.chat_guid.clone(),
+                            message_guid: hit.message_guid.clone(),
+                        });
+                        state.overlay = None;
+                        state.focus = tm_shell::Focus::Thread;
+                    }
+                }
+            });
+    }
+    keybind_footer(ui, "Enter / click opens · Esc closes", theme);
 }
 
 fn draw_draft(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {

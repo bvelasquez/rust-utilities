@@ -82,6 +82,29 @@ pub struct MessagesPage {
     pub next_before: Option<String>,
 }
 
+/// One hit from `GET /v1/search?q=`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub chat_guid: String,
+    pub message_guid: String,
+    pub sent_ms: i64,
+    /// Chat display name when known.
+    #[serde(default)]
+    pub chat_title: String,
+    /// Short excerpt of the matching message body.
+    pub snippet: String,
+    /// Rank score (higher is better); clients may ignore.
+    #[serde(default)]
+    pub score: i64,
+}
+
+/// `GET /v1/search?q=&limit=` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub query: String,
+    pub hits: Vec<SearchHit>,
+}
+
 /// Query string of `GET /v1/sync`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncQuery {

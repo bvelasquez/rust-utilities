@@ -1,15 +1,17 @@
 //! Heuristics for “noise” chats: 2FA / OTP / bank short-code SMS.
 
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
 use tm_client::NoiseFilterMode;
 use tm_proto::model::ChatKind;
 use tm_proto::Chat;
 
 /// Whether a chat should appear given the text filter and noise mode.
+///
+/// Text filter is Skim-fuzzy over name, participants, guid, and last-message preview.
 pub fn chat_passes_filters(chat: &Chat, text_filter: &str, mode: NoiseFilterMode) -> bool {
-    let text = text_filter.trim().to_lowercase();
-    let text_ok = text.is_empty()
-        || chat.name.to_lowercase().contains(&text)
-        || chat.guid.to_lowercase().contains(&text);
+    let text = text_filter.trim();
+    let text_ok = text.is_empty() || chat_matches_query(chat, text);
     if !text_ok {
         return false;
     }
@@ -19,6 +21,31 @@ pub fn chat_passes_filters(chat: &Chat, text_filter: &str, mode: NoiseFilterMode
         NoiseFilterMode::Hide => !noise,
         NoiseFilterMode::Only => noise,
     }
+}
+
+fn chat_matches_query(chat: &Chat, query: &str) -> bool {
+    let preview = chat
+        .last_message
+        .as_ref()
+        .map(|m| m.text.as_str())
+        .unwrap_or("");
+    let participants = chat
+        .participants
+        .iter()
+        .map(|p| p.label())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let haystack = format!(
+        "{} {} {} {}",
+        chat.name, participants, chat.guid, preview
+    );
+    // Prefer fuzzy; also accept plain substring so short numeric queries still work.
+    let q_lower = query.to_lowercase();
+    if haystack.to_lowercase().contains(&q_lower) {
+        return true;
+    }
+    let matcher = SkimMatcherV2::default();
+    matcher.fuzzy_match(&haystack, query).is_some()
 }
 
 /// Direct chats that look like short-code OTP / bank alert threads.
@@ -275,6 +302,25 @@ mod tests {
         assert!(chat_passes_filters(&friend, "bob", NoiseFilterMode::Hide));
         assert!(!chat_passes_filters(&otp, "bob", NoiseFilterMode::Hide));
         assert!(chat_passes_filters(&otp, "334", NoiseFilterMode::Only));
+    }
+
+    #[test]
+    fn text_filter_matches_preview() {
+        let friend = direct(
+            "+15551234567",
+            "Alex",
+            Some("Want to grab lunch tomorrow?"),
+        );
+        assert!(chat_passes_filters(
+            &friend,
+            "lunch",
+            NoiseFilterMode::All
+        ));
+        assert!(!chat_passes_filters(
+            &friend,
+            "zzzz-nope",
+            NoiseFilterMode::All
+        ));
     }
 
     /// "94543" (all digits, 5 chars) should be detected as a short-code handle.

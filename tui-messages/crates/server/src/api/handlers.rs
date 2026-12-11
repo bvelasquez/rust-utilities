@@ -18,7 +18,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use tm_proto::{
     capabilities, ChatsPage, DevicesResponse, Info, MessagesPage, OutboxItem, OutboxState,
-    PairRequest, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
+    PairRequest, SearchPage, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
 };
 use tokio_util::io::ReaderStream;
 
@@ -84,6 +84,7 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
             capabilities::SYNC_LONGPOLL.into(),
             capabilities::PAIRING.into(),
             capabilities::ATTACHMENTS.into(),
+            capabilities::SEARCH.into(),
         ];
         info.epoch = Some(epoch);
         info.head = Some(head);
@@ -517,6 +518,33 @@ pub async fn reserved_not_implemented() -> ApiErrorResponse {
 
 pub async fn mark_read_not_implemented() -> ApiErrorResponse {
     not_implemented()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// `GET /v1/search?q=&limit=` — fuzzy/substring message search across chats.
+pub async fn get_search(
+    State(state): State<ApiState>,
+    q: Result<Query<SearchQuery>, QueryRejection>,
+) -> Result<Json<SearchPage>, ApiErrorResponse> {
+    let Query(q) = q.map_err(|_| bad_request("invalid query"))?;
+    ensure_ready(&state).await?;
+    let query = q.q.unwrap_or_default();
+    let limit = super::search::clamp_limit(q.limit);
+    let store = Arc::clone(&state.store);
+    let q_for_search = query.clone();
+    let hits =
+        store_call(store, move |s| {
+            super::search::search_store(s.as_ref(), &q_for_search, limit)
+        })
+        .await?;
+    Ok(Json(SearchPage { query, hits }))
 }
 
 /// Response for `POST /v1/attachments` (staging upload).

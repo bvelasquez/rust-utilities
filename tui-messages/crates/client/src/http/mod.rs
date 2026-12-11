@@ -4,7 +4,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client as HttpClient, StatusCode};
 use tm_proto::{
     ApiError, ChatsPage, DevicesResponse, Info, MessagesPage, PairRequest, PairResponse,
-    SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
+    SearchPage, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
 };
 use tm_proto::{ErrorCode, OutboxItem};
 use url::Url;
@@ -156,6 +156,22 @@ impl Client {
             }
         }
         let req = self.authed(self.http.get(url));
+        let resp = req.send().await.map_err(map_reqwest)?;
+        self.decode(resp).await
+    }
+
+    /// `GET /v1/search?q=&limit=` — fuzzy/substring message search on the server.
+    pub async fn search(&self, query: &str, limit: u32) -> Result<SearchPage> {
+        let mut url = self.v1("search")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("q", query);
+            q.append_pair("limit", &limit.to_string());
+        }
+        // Search may scan a large corpus.
+        let req = self
+            .authed(self.http.get(url))
+            .timeout(std::time::Duration::from_secs(60));
         let resp = req.send().await.map_err(map_reqwest)?;
         self.decode(resp).await
     }

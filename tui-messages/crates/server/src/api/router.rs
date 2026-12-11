@@ -49,7 +49,7 @@ pub fn router(state: ApiState) -> Router {
             axum::routing::post(handlers::post_attachment),
         )
         .route("/v1/attachments/{id}", get(handlers::get_attachment))
-        .route("/v1/search", get(handlers::reserved_not_implemented))
+        .route("/v1/search", get(handlers::get_search))
         .route(
             "/v1/chats/{guid}/read",
             post(handlers::mark_read_not_implemented),

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use tm_client::{NoiseFilterMode, SyncStatus};
+use tm_proto::SearchHit;
 
 use crate::ai::AiSession;
 use crate::media::ImageCache;
@@ -14,6 +15,19 @@ pub enum OverlayState {
     Facts { selected: usize },
     /// Pre-send draft critique (Ctrl-G); content lives on `AppState.ai.draft_review`.
     DraftReview,
+    /// Server-backed message search (Ctrl-F); hits live on `AppState.message_search`.
+    MessageSearch,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MessageSearchState {
+    pub query: String,
+    pub selected: usize,
+    pub results: Vec<SearchHit>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Bumped on each request so stale responses are ignored.
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +64,10 @@ pub struct AppState {
     /// Client-local "I've seen this chat through activity X". Server `mark_read`
     /// is not implemented; unread badges clear here until newer activity arrives.
     pub viewed_activity_ms: HashMap<String, i64>,
+    /// Ctrl-F message search overlay state.
+    pub message_search: MessageSearchState,
+    /// After opening a search hit, keep loading older until this guid is selected.
+    pub pending_select_message_guid: Option<String>,
 }
 
 impl Default for AppState {
@@ -79,6 +97,8 @@ impl Default for AppState {
             ai_request_pending: false,
             images: ImageCache::default(),
             viewed_activity_ms: HashMap::new(),
+            message_search: MessageSearchState::default(),
+            pending_select_message_guid: None,
         }
     }
 }

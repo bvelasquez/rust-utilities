@@ -500,7 +500,10 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
     let selected = match overlay {
         OverlayState::QuickSwitcher { selected, .. }
         | OverlayState::NewMessage { selected, .. } => *selected,
-        OverlayState::Help | OverlayState::Facts { .. } | OverlayState::DraftReview => {
+        OverlayState::Help
+        | OverlayState::Facts { .. }
+        | OverlayState::DraftReview
+        | OverlayState::MessageSearch => {
             state.overlay = None;
             return actions;
         }
@@ -562,7 +565,7 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
                 *selected = selected.saturating_add(1);
             }
         }
-        OverlayState::Help | OverlayState::DraftReview => {}
+        OverlayState::Help | OverlayState::DraftReview | OverlayState::MessageSearch => {}
     }
 }
 

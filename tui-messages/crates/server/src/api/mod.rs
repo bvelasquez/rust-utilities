@@ -4,6 +4,7 @@ mod error;
 mod handlers;
 mod middleware;
 mod router;
+mod search;
 pub mod serve;
 mod state;
 mod util;

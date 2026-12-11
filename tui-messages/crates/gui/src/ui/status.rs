@@ -4,33 +4,44 @@ use tm_shell::{ConnectionStatus, ViewModel};
 
 use crate::theme::Theme;
 
-use super::helpers::keybind_footer;
-
 pub fn show_status(ui: &mut Ui, vm: &ViewModel, theme: &Theme) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let (label, color) = connection_label(&vm.connection, vm.now_ms, theme);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-        ui.painter().circle_filled(rect.center(), 4.0, color);
-        ui.label(RichText::new(label).size(12.5).color(theme.text).strong());
-        if let Some(noise) = vm.noise_filter_label.as_deref() {
-            ui.label(RichText::new(noise).size(11.0).color(theme.muted));
-        }
-        if vm.ai_configured {
-            let ai = if vm.ai_strip.is_some() {
-                "AI on"
-            } else {
-                "AI off"
-            };
-            ui.label(RichText::new(ai).size(11.0).color(theme.accent));
-        }
-        if let Some(toast) = vm.toast.as_deref() {
-            ui.label(RichText::new(toast).size(12.5).color(theme.warn).strong());
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            keybind_footer(ui, "j/k · Enter send · Shift+Enter newline · ? help", theme);
-        });
-    });
+    // Fill the panel and center the strip both horizontally and vertically.
+    let size = ui.available_size();
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (label, color) = connection_label(&vm.connection, vm.now_ms, theme);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, color);
+                ui.label(RichText::new(label).size(12.5).color(theme.text).strong());
+                if let Some(noise) = vm.noise_filter_label.as_deref() {
+                    ui.label(RichText::new(noise).size(11.0).color(theme.muted));
+                }
+                if vm.ai_configured {
+                    let ai = if vm.ai_strip.is_some() {
+                        "AI on"
+                    } else {
+                        "AI off"
+                    };
+                    ui.label(RichText::new(ai).size(11.0).color(theme.accent));
+                }
+                if let Some(toast) = vm.toast.as_deref() {
+                    ui.label(RichText::new(toast).size(12.5).color(theme.warn).strong());
+                }
+                ui.label(RichText::new("·").size(11.0).color(theme.muted));
+                ui.label(
+                    RichText::new(
+                        "j/k · Enter send · Ctrl+F search · a AI · n noise · ? help",
+                    )
+                    .size(11.0)
+                    .color(theme.muted),
+                );
+            });
+        },
+    );
 }
 
 fn connection_label(

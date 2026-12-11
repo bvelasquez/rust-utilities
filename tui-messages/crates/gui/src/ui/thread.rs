@@ -9,7 +9,7 @@ use crate::persist::GuiLayout;
 use crate::theme::Theme;
 use crate::time::{format_clock, format_day};
 
-use super::helpers::{ghost_button, hairline};
+use super::helpers::{hairline, tool_button, tool_button_colored};
 use super::one_line;
 
 #[allow(clippy::too_many_arguments)]
@@ -194,36 +194,38 @@ fn header(
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if ghost_button(ui, "?", theme)
-                .on_hover_text("Help")
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if tool_button(ui, "?", theme)
+                .on_hover_text("Help (? )")
                 .clicked()
             {
                 state.overlay = Some(tm_shell::OverlayState::Help);
             }
-            if ghost_button(ui, "Facts", theme)
-                .on_hover_text("Saved facts for this chat")
+            if tool_button(ui, "Facts", theme)
+                .on_hover_text("Saved facts for this chat (F)")
                 .clicked()
             {
                 state.overlay = Some(tm_shell::OverlayState::Facts { selected: 0 });
             }
-            if ghost_button(ui, "AI", theme)
-                .on_hover_text("Analyze this chat")
+            let ai_on = state.ai.strip_visible;
+            let ai_label = if ai_on { "AI" } else { "AI off" };
+            let ai_hint = if ai_on {
+                "Hide AI strip (a)"
+            } else {
+                "Show AI strip and analyze (a)"
+            };
+            if tool_button_colored(ui, ai_label, theme.accent, theme, ai_on)
+                .on_hover_text(ai_hint)
                 .clicked()
             {
-                actions.push(Action::RequestAiAnalysis);
+                actions.extend(toggle_ai_strip(state));
             }
             let guid = state.open_chat_guid.clone();
             let starred = guid.as_deref().is_some_and(|g| state.is_favorite(g));
             let star = if starred { "★" } else { "☆" };
             let star_color = if starred { theme.favorite } else { theme.muted };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(star).color(star_color))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
-                )
-                .on_hover_text("Favorite")
+            if tool_button_colored(ui, star, star_color, theme, starred)
+                .on_hover_text("Favorite (f)")
                 .clicked()
             {
                 if let Some(guid) = guid {
@@ -236,6 +238,24 @@ fn header(
             }
         });
     });
+}
+
+/// Toggle AI strip visibility (TUI `a` parity). Turning on requests analysis.
+pub fn toggle_ai_strip(state: &mut AppState) -> Vec<Action> {
+    state.ai.strip_visible = !state.ai.strip_visible;
+    let msg = if state.ai.strip_visible {
+        "AI strip on"
+    } else {
+        "AI strip off"
+    };
+    let mut actions = vec![
+        Action::PersistAiStripVisible,
+        Action::ShowToast(msg.into()),
+    ];
+    if state.ai.strip_visible {
+        actions.push(Action::RequestAiAnalysis);
+    }
+    actions
 }
 
 fn bubble_radius(from_me: bool) -> CornerRadius {

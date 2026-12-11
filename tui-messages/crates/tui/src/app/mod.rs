@@ -610,6 +610,12 @@ async fn execute_actions(
             Action::CopySelectedFact => {
                 copy_selected_fact(state);
             }
+            Action::OpenSearchHit { .. } => {
+                state.toast = Some((
+                    "Message search is available in tm-gui (Ctrl+F)".into(),
+                    now_ms() + TOAST_MS,
+                ));
+            }
         }
     }
     Ok(if quit {

@@ -9,7 +9,7 @@ mod snapshot;
 mod view_model;
 
 pub use actions::Action;
-pub use app_state::{AppState, OverlayState};
+pub use app_state::{AppState, MessageSearchState, OverlayState};
 pub use snapshot::DataSnapshot;
 pub use view_model::{
     build_view_model, build_view_model_with_ai, selected_image_for_graphics,

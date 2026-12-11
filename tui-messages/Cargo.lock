@@ -5416,6 +5416,7 @@ dependencies = [
  "clap",
  "dirs",
  "futures-util",
+ "fuzzy-matcher",
  "hex",
  "http-body-util",
  "libc",

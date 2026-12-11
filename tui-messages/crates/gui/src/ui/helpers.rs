@@ -150,11 +150,32 @@ pub fn keybind_footer(ui: &mut Ui, hints: &str, theme: &Theme) {
     ui.label(RichText::new(hints).size(11.0).color(theme.muted));
 }
 
-pub fn ghost_button(ui: &mut Ui, label: &str, theme: &Theme) -> egui::Response {
+/// Header / secondary control that reads as a real button (stroke + fill).
+pub fn tool_button(ui: &mut Ui, label: &str, theme: &Theme) -> egui::Response {
+    tool_button_colored(ui, label, theme.muted, theme, false)
+}
+
+/// Like [`tool_button`], with an active (accent-tinted) state.
+pub fn tool_button_colored(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    theme: &Theme,
+    active: bool,
+) -> egui::Response {
+    let fill = if active { theme.selected } else { theme.surface };
+    let stroke = if active {
+        Stroke::new(1.0_f32, theme.accent)
+    } else {
+        Stroke::new(1.0_f32, theme.hairline)
+    };
+    let text = if active { theme.text } else { color };
     ui.add(
-        egui::Button::new(RichText::new(label).color(theme.muted))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(8)),
+        egui::Button::new(RichText::new(label).size(12.5).color(text))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 26.0)),
     )
 }
+

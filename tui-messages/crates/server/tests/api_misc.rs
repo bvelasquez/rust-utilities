@@ -17,7 +17,22 @@ use tm_server::testutil::mem_store::MemStore;
 async fn reserved_endpoints_501() {
     let mut test = setup();
     let token = pair_device(&mut test, "c", None).await;
-    for uri in ["/v1/search?q=hi", "/v1/chats/foo/read"] {
+    // Message search is implemented; empty/missing corpus still returns 200.
+    let resp = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .uri("/v1/search?q=hi")
+            .header(auth_header(&token).0, auth_header(&token).1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK, "search");
+    let v = json_value(resp).await;
+    assert_eq!(v["query"], "hi");
+    assert!(v["hits"].as_array().unwrap().is_empty());
+
+    for uri in ["/v1/chats/foo/read"] {
         let mut b = Request::builder()
             .uri(uri)
             .header(auth_header(&token).0, auth_header(&token).1);

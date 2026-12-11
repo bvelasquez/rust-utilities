@@ -20,13 +20,20 @@ use crate::ui::{self, queue_send};
 const TOAST_MS: i64 = 4_000;
 const MIN_MESSAGES: usize = 40;
 const AI_DEBOUNCE: Duration = Duration::from_millis(1_200);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 const REPAINT_IDLE: Duration = Duration::from_millis(500);
 
 enum Inbox {
     Sync(SyncUpdate),
     Ai(AiResultMsg),
     Image(ImageResultMsg),
+    Search(SearchResultMsg),
     Toast(String),
+}
+
+struct SearchResultMsg {
+    generation: u64,
+    result: Result<tm_proto::SearchPage, String>,
 }
 
 struct AiResultMsg {
@@ -60,6 +67,10 @@ pub struct GuiApp {
     textures: HashMap<String, egui::TextureHandle>,
     layout: GuiLayout,
     ai_debounce: Option<(String, Instant)>,
+    /// Query text + when it last changed (debounce clock).
+    search_debounce: Option<(String, Instant)>,
+    /// Last query we actually dispatched to the server.
+    search_fired_query: Option<String>,
     load_older_at: Option<Instant>,
     focus_filter: bool,
     focus_composer: bool,
@@ -117,6 +128,8 @@ pub fn run() -> anyhow::Result<()> {
         textures: HashMap::new(),
         layout: GuiLayout::default(),
         ai_debounce: None,
+        search_debounce: None,
+        search_fired_query: None,
         load_older_at: None,
         focus_filter: false,
         focus_composer: false,
@@ -162,6 +175,8 @@ impl eframe::App for GuiApp {
         self.state.clear_toast_if_expired(now_ms());
         self.tick_load_older();
         self.tick_ai();
+        self.tick_message_search();
+        self.try_select_pending_message();
 
         let drop_actions = self.take_dropped_files(ctx);
         if self.execute(drop_actions) {
@@ -206,6 +221,23 @@ impl GuiApp {
                     Ok(img) => self.state.images.finish_ok(msg.attachment_id, img),
                     Err(err) => self.state.images.finish_err(msg.attachment_id, err),
                 },
+                Inbox::Search(msg) => {
+                    if msg.generation != self.state.message_search.generation {
+                        continue;
+                    }
+                    self.state.message_search.loading = false;
+                    match msg.result {
+                        Ok(page) => {
+                            self.state.message_search.error = None;
+                            self.state.message_search.results = page.hits;
+                            self.state.message_search.selected = 0;
+                        }
+                        Err(err) => {
+                            self.state.message_search.error = Some(err);
+                            self.state.message_search.results.clear();
+                        }
+                    }
+                }
                 Inbox::Toast(msg) => self.toast(msg),
             }
         }
@@ -219,6 +251,7 @@ impl GuiApp {
                 if self.state.open_chat_guid.as_deref() == Some(chat_guid.as_str()) {
                     self.state.loading_older = false;
                     self.load_older_at = None;
+                    self.try_select_pending_message();
                     let auto = self
                         .config
                         .ai
@@ -309,8 +342,13 @@ impl GuiApp {
         let mut actions = Vec::new();
 
         egui::TopBottomPanel::bottom("status")
-            .exact_height(32.0)
-            .frame(panel_frame(theme.header).stroke(egui::Stroke::new(1.0_f32, theme.hairline)))
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.header)
+                    .inner_margin(egui::Margin::symmetric(12, 0))
+                    .stroke(egui::Stroke::new(1.0_f32, theme.hairline)),
+            )
             .show(ctx, |ui| ui::show_status(ui, vm, &theme));
 
         let side = egui::SidePanel::left("chats")
@@ -381,6 +419,10 @@ impl GuiApp {
                     query: String::new(),
                     selected: 0,
                 });
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::F) {
+                self.open_message_search();
                 return;
             }
             if input.consume_key(egui::Modifiers::COMMAND, egui::Key::G) {
@@ -455,13 +497,44 @@ impl GuiApp {
                 self.state.focus = Focus::ChatList;
                 return;
             }
+            if input.modifiers.shift && input.key_pressed(egui::Key::F) {
+                if self.state.open_chat_guid.is_none() {
+                    actions.push(Action::ShowToast("Open a chat to view facts".into()));
+                } else {
+                    self.state.overlay = Some(OverlayState::Facts { selected: 0 });
+                }
+                return;
+            }
             if input.key_pressed(egui::Key::F) {
                 actions.extend(self.toggle_favorite(None));
                 return;
             }
-            if input.key_pressed(egui::Key::A) {
-                actions.push(Action::RequestAiAnalysis);
+            if input.key_pressed(egui::Key::N) {
+                self.state.noise_filter = self.state.noise_filter.cycle();
+                actions.push(Action::PersistNoiseFilter);
+                actions.push(Action::ShowToast(
+                    self.state.noise_filter.toast_label().into(),
+                ));
                 return;
+            }
+            if input.key_pressed(egui::Key::A) {
+                actions.extend(crate::ui::toggle_ai_strip(&mut self.state));
+                return;
+            }
+            // Reply chips 1–3 when AI strip is visible and not typing.
+            for (key, idx) in [
+                (egui::Key::Num1, 0usize),
+                (egui::Key::Num2, 1),
+                (egui::Key::Num3, 2),
+            ] {
+                if input.key_pressed(key) {
+                    if let Some(text) = self.state.ai.suggested_replies.get(idx).cloned() {
+                        if self.state.ai.strip_visible && !text.is_empty() {
+                            actions.push(Action::FillComposer(text));
+                        }
+                    }
+                    return;
+                }
             }
             if input.key_pressed(egui::Key::Y)
                 || (self.state.focus == Focus::Thread
@@ -522,6 +595,32 @@ impl GuiApp {
                 }
             }
             Some(OverlayState::QuickSwitcher { .. }) => {}
+            Some(OverlayState::MessageSearch) => {
+                let n = self.state.message_search.results.len();
+                if down && n > 0 {
+                    self.state.message_search.selected =
+                        (self.state.message_search.selected + 1).min(n.saturating_sub(1));
+                } else if up {
+                    self.state.message_search.selected =
+                        self.state.message_search.selected.saturating_sub(1);
+                }
+                if input.key_pressed(egui::Key::Enter) {
+                    if let Some(hit) = self
+                        .state
+                        .message_search
+                        .results
+                        .get(self.state.message_search.selected)
+                        .cloned()
+                    {
+                        actions.push(Action::OpenSearchHit {
+                            chat_guid: hit.chat_guid,
+                            message_guid: hit.message_guid,
+                        });
+                        self.state.overlay = None;
+                        self.state.focus = Focus::Thread;
+                    }
+                }
+            }
             Some(OverlayState::DraftReview)
                 if input.key_pressed(egui::Key::Enter) && input.modifiers.command =>
             {
@@ -569,6 +668,14 @@ impl GuiApp {
                     self.toast("Refreshing…");
                 }
                 Action::OpenChat(guid) => self.open_chat(guid),
+                Action::OpenSearchHit {
+                    chat_guid,
+                    message_guid,
+                } => {
+                    self.state.pending_select_message_guid = Some(message_guid);
+                    self.open_chat(chat_guid);
+                    self.try_select_pending_message();
+                }
                 Action::SendMessage { target, text } => {
                     if let Err(err) = self.bridge.outbox.send(target, &text) {
                         self.toast(format!("Send failed: {err}"));
@@ -1170,6 +1277,90 @@ impl GuiApp {
                 },
             }));
         });
+    }
+
+    fn open_message_search(&mut self) {
+        self.state.message_search.query.clear();
+        self.state.message_search.results.clear();
+        self.state.message_search.error = None;
+        self.state.message_search.loading = false;
+        self.state.message_search.selected = 0;
+        self.search_debounce = None;
+        self.search_fired_query = None;
+        self.state.overlay = Some(OverlayState::MessageSearch);
+    }
+
+    fn tick_message_search(&mut self) {
+        if !matches!(self.state.overlay, Some(OverlayState::MessageSearch)) {
+            return;
+        }
+        let q = self.state.message_search.query.trim().to_string();
+        if q.is_empty() {
+            self.state.message_search.loading = false;
+            self.state.message_search.results.clear();
+            self.state.message_search.error = None;
+            self.search_debounce = None;
+            self.search_fired_query = None;
+            return;
+        }
+        match &self.search_debounce {
+            Some((prev, _)) if prev == &q => {}
+            _ => {
+                self.search_debounce = Some((q.clone(), Instant::now()));
+                return;
+            }
+        }
+        let Some((pending, started)) = &self.search_debounce else {
+            return;
+        };
+        if pending != &q || started.elapsed() < SEARCH_DEBOUNCE {
+            return;
+        }
+        if self.search_fired_query.as_deref() == Some(q.as_str()) {
+            return;
+        }
+        self.search_fired_query = Some(q.clone());
+        self.state.message_search.generation = self
+            .state
+            .message_search
+            .generation
+            .saturating_add(1);
+        self.state.message_search.loading = true;
+        self.state.message_search.error = None;
+        let generation = self.state.message_search.generation;
+        let client = self.bridge.client.clone();
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let result = client.search(&q, 50).await.map_err(|e| e.to_string());
+            let _ = tx.send(Inbox::Search(SearchResultMsg { generation, result }));
+        });
+    }
+
+    fn try_select_pending_message(&mut self) {
+        let Some(msg_guid) = self.state.pending_select_message_guid.clone() else {
+            return;
+        };
+        let Some(chat) = self.state.open_chat_guid.clone() else {
+            return;
+        };
+        let msgs = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return;
+            };
+            guard.messages(&chat, 500, None).unwrap_or_default()
+        };
+        if let Some(idx) = msgs.iter().position(|m| m.guid == msg_guid) {
+            // thread_sel_from_bottom: 0 = newest.
+            let from_bottom = msgs.len().saturating_sub(idx + 1);
+            self.state.thread_sel_from_bottom = from_bottom;
+            self.state.pending_select_message_guid = None;
+            self.scroll_thread = true;
+            return;
+        }
+        // Not in local window yet — keep paging older history.
+        if !self.state.loading_older {
+            self.spawn_load_older(chat);
+        }
     }
 
     fn spawn_critique(&mut self) {

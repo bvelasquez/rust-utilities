@@ -7,7 +7,7 @@ mod thread;
 pub use chat_list::show_chat_list;
 pub use overlays::show_overlays;
 pub use status::show_status;
-pub use thread::{queue_send, show_thread};
+pub use thread::{queue_send, show_thread, toggle_ai_strip};
 
 pub fn one_line(text: &str, max_chars: usize) -> String {
     let mut out: String = text

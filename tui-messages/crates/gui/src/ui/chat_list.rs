@@ -5,7 +5,7 @@ use tm_shell::{Action, AppState, Focus, ViewModel};
 use crate::theme::Theme;
 use crate::time::format_relative;
 
-use super::helpers::{data_row, ghost_button, section_header, unread_pill};
+use super::helpers::{data_row, section_header, tool_button, unread_pill};
 use super::one_line;
 
 pub fn show_chat_list(
@@ -25,7 +25,7 @@ pub fn show_chat_list(
                 .color(theme.text),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ghost_button(ui, "?", theme)
+            if tool_button(ui, "?", theme)
                 .on_hover_text("Keyboard shortcuts")
                 .clicked()
             {
@@ -97,6 +97,7 @@ pub fn show_chat_list(
                         ui.spacing_mut().item_spacing.x = 10.0;
                         avatar(ui, &row.title, theme);
                         ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
                             ui.horizontal(|ui| {
                                 let mut title = row.title.clone();
                                 if row.favorited {
@@ -122,7 +123,6 @@ pub fn show_chat_list(
                                     },
                                 );
                             });
-                            ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 let prefix = if row.preview_from_me { "You: " } else { "" };
                                 let preview = format!("{prefix}{}", row.preview);
