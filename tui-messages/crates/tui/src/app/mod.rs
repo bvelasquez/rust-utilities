@@ -1131,11 +1131,15 @@ fn maybe_prefetch_images(
         state.images.mark_pending(&att.id);
         let id = att.id.clone();
         let mime = att.mime.clone();
+        let message_guid = msg.guid.clone();
         let client = bridge.client.clone();
         let tx = img_tx.clone();
         spawned += 1;
         tokio::spawn(async move {
-            let result = match client.download_attachment(&id).await {
+            let result = match client
+                .download_attachment(&id, Some(message_guid.as_str()))
+                .await
+            {
                 Ok(path) => {
                     match tokio::task::spawn_blocking(move || {
                         media::decode_image_path(&path, mime.as_deref())
@@ -1168,7 +1172,7 @@ async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
         state.toast = Some(("Open a chat first".into(), now_ms() + TOAST_MS));
         return;
     };
-    let att_id = {
+    let picked = {
         let Ok(guard) = bridge.cache.lock() else {
             state.toast = Some(("Cache locked".into(), now_ms() + TOAST_MS));
             return;
@@ -1179,23 +1183,29 @@ async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
         };
         // Prefer the selected message's attachment, else newest with one.
         let from_end = state.thread_sel_from_bottom;
-        let selected = msgs
-            .iter()
-            .rev()
-            .nth(from_end)
-            .and_then(|m| m.attachments.first().map(|a| a.id.clone()));
+        let selected = msgs.iter().rev().nth(from_end).and_then(|m| {
+            m.attachments
+                .first()
+                .map(|a| (a.id.clone(), m.guid.clone()))
+        });
         selected.or_else(|| {
-            msgs.iter()
-                .rev()
-                .find_map(|m| m.attachments.first().map(|a| a.id.clone()))
+            msgs.iter().rev().find_map(|m| {
+                m.attachments
+                    .first()
+                    .map(|a| (a.id.clone(), m.guid.clone()))
+            })
         })
     };
-    let Some(id) = att_id else {
+    let Some((id, message_guid)) = picked else {
         state.toast = Some(("No attachment in this chat".into(), now_ms() + TOAST_MS));
         return;
     };
     state.toast = Some(("Opening attachment…".into(), now_ms() + TOAST_MS));
-    match bridge.client.download_attachment(&id).await {
+    match bridge
+        .client
+        .download_attachment(&id, Some(message_guid.as_str()))
+        .await
+    {
         Ok(path) => {
             let open_result = tokio::task::spawn_blocking(move || open_local_path(&path)).await;
             match open_result {

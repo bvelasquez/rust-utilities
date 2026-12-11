@@ -241,15 +241,34 @@ pub async fn get_chat_messages(
     }
     let before = q.before;
     let chat_guid = guid.clone();
-    let (messages, next_before) = store_call(store, move |s| {
+    let (mut messages, next_before) = store_call(store, move |s| {
         s.list_messages(&chat_guid, before.as_deref(), limit)
     })
     .await?;
+    // Attachment.guid in chat.db can change (e.g. to `at_0_{message_guid}`) while
+    // tmd.db still holds a stale UUID. Refresh from live chat.db so downloads work.
+    refresh_message_attachments(&state.chat_db_path, &mut messages);
     Ok(Json(MessagesPage {
         chat_guid: guid,
         messages,
         next_before,
     }))
+}
+
+/// Replace attachment metadata from live Messages `chat.db` when readable.
+fn refresh_message_attachments(chat_db_path: &std::path::Path, messages: &mut [tm_proto::Message]) {
+    let Ok(db) = ChatDb::open(chat_db_path) else {
+        return;
+    };
+    for msg in messages.iter_mut() {
+        let Ok(Some(raw)) = db.message_by_guid(&msg.guid) else {
+            continue;
+        };
+        let Ok(atts) = db.attachments_for_message(raw.rowid) else {
+            continue;
+        };
+        msg.attachments = crate::chatdb::map_attachments(&atts);
+    }
 }
 
 fn sync_needs_reset(
@@ -632,23 +651,47 @@ async fn materialize_staged_attachment(aid: &str) -> Result<std::path::PathBuf, 
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AttachmentQuery {
+    /// Message guid — used when `{id}` is a stale UUID; tries `at_0_{message}`…
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 /// `GET /v1/attachments/{id}` — stream a Messages attachment file (path-jailed).
 pub async fn get_attachment(
     State(state): State<ApiState>,
     Path(id): Path<String>,
+    q: Result<Query<AttachmentQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, ApiErrorResponse> {
     if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
         return Err(bad_request("invalid attachment id"));
     }
+    let Query(q) = q.unwrap_or(Query(AttachmentQuery { message: None }));
+    let message_guid = q
+        .message
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let chat_db_path = state.chat_db_path.clone();
     let jail = state.attachments_root.clone();
     let row = tokio::task::spawn_blocking(move || -> Result<_, ApiErrorResponse> {
         let db = ChatDb::open(&chat_db_path).map_err(|_| {
             unavailable("Messages database not readable (grant Full Disk Access)")
         })?;
-        db.attachment_by_guid(&id)
+        if let Some(row) = db
+            .attachment_by_guid(&id)
             .map_err(|_| unavailable("failed to query attachment"))?
-            .ok_or_else(|| not_found("attachment not found"))
+        {
+            return Ok(row);
+        }
+        // Stale UUID ids: resolve via the message's current attachment rows
+        // (`at_0_{message_guid}` is common on modern macOS).
+        if let Some(msg_guid) = message_guid {
+            if let Some(row) = resolve_attachment_for_message(&db, &msg_guid, &id)? {
+                return Ok(row);
+            }
+        }
+        Err(not_found("attachment not found"))
     })
     .await
     .map_err(ApiErrorResponse::spawn_join)??;
@@ -704,6 +747,47 @@ fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| if matches!(c, '"' | '/' | '\\' | '\0') { '_' } else { c })
         .collect()
+}
+
+fn resolve_attachment_for_message(
+    db: &ChatDb,
+    message_guid: &str,
+    preferred_id: &str,
+) -> Result<Option<crate::chatdb::reader::RawAttachmentRow>, ApiErrorResponse> {
+    let Some(raw) = db
+        .message_by_guid(message_guid)
+        .map_err(|_| unavailable("failed to query message for attachment"))?
+    else {
+        return Ok(None);
+    };
+    let atts = db
+        .attachments_for_message(raw.rowid)
+        .map_err(|_| unavailable("failed to query message attachments"))?;
+    if let Some(row) = atts.iter().find(|a| a.guid == preferred_id) {
+        return Ok(Some(row.clone()));
+    }
+    // Prefer the first image-like row, else the first attachment.
+    let row = atts
+        .iter()
+        .find(|a| {
+            a.mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("image/"))
+                || a.transfer_name
+                    .as_deref()
+                    .is_some_and(|n| {
+                        let n = n.to_ascii_lowercase();
+                        n.ends_with(".png")
+                            || n.ends_with(".jpg")
+                            || n.ends_with(".jpeg")
+                            || n.ends_with(".heic")
+                            || n.ends_with(".gif")
+                            || n.ends_with(".webp")
+                    })
+        })
+        .or_else(|| atts.first())
+        .cloned();
+    Ok(row)
 }
 
 /// Expand a leading `~/` using the process home directory (Apple Messages paths).

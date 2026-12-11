@@ -199,9 +199,19 @@ impl Client {
     }
 
     /// Download an attachment by id into a temp file; returns the local path.
-    pub async fn download_attachment(&self, id: &str) -> Result<std::path::PathBuf> {
+    ///
+    /// `message_guid` helps the server resolve stale attachment UUIDs via
+    /// `at_0_{message_guid}` rows in live `chat.db`.
+    pub async fn download_attachment(
+        &self,
+        id: &str,
+        message_guid: Option<&str>,
+    ) -> Result<std::path::PathBuf> {
         let encoded = urlencoding_path_segment(id);
-        let url = self.v1(&format!("attachments/{encoded}"))?;
+        let mut url = self.v1(&format!("attachments/{encoded}"))?;
+        if let Some(msg) = message_guid.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("message", msg);
+        }
         let req = self
             .with_bearer(self.http.get(url))
             .timeout(std::time::Duration::from_secs(120));

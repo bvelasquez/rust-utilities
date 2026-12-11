@@ -81,7 +81,7 @@ fn delivery_state(row: &RawMessageRow) -> Option<DeliveryState> {
     Some(DeliveryState::Sent)
 }
 
-fn map_attachments(rows: &[RawAttachmentRow]) -> Vec<AttachmentMeta> {
+pub fn map_attachments(rows: &[RawAttachmentRow]) -> Vec<AttachmentMeta> {
     rows.iter()
         .map(|a| AttachmentMeta {
             id: a.guid.clone(),

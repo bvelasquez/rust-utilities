@@ -1141,11 +1141,12 @@ impl GuiApp {
             self.state.images.mark_pending(&att.id);
             let id = att.id.clone();
             let mime = att.mime.clone();
+            let message_guid = msg.guid.clone();
             let client = self.bridge.client.clone();
             let tx = self.inbox_tx.clone();
             spawned += 1;
             self.rt.spawn(async move {
-                let result = download_decode(client, &id, mime).await;
+                let result = download_decode(client, &id, mime, Some(message_guid)).await;
                 let _ = tx.send(Inbox::Image(ImageResultMsg {
                     attachment_id: id,
                     result,
@@ -1501,8 +1502,12 @@ async fn download_decode(
     client: Client,
     id: &str,
     mime: Option<String>,
+    message_guid: Option<String>,
 ) -> Result<DynamicImage, String> {
-    match client.download_attachment(id).await {
+    match client
+        .download_attachment(id, message_guid.as_deref())
+        .await
+    {
         Ok(path) => {
             match tokio::task::spawn_blocking(move || decode_image_path(&path, mime.as_deref()))
                 .await
