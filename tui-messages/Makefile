@@ -29,7 +29,11 @@ install: release
 	install -m 0755 $(TM_BIN) $(PREFIX)/tm
 	install -m 0755 $(TM_GUI_BIN) $(PREFIX)/tm-gui
 	@echo "installed $(PREFIX)/tmd, $(PREFIX)/tm, and $(PREFIX)/tm-gui"
-	@echo "on macOS run: tmd setup   # installs /Applications/tmd.app + LaunchAgent"
+	@echo ""
+	@echo "NOTE (macOS): LaunchAgent runs /Applications/tmd.app, NOT $(PREFIX)/tmd."
+	@echo "  After make install, refresh the app + agent with:"
+	@echo "    $(PREFIX)/tmd setup"
+	@echo "  Then: launchctl kickstart -k gui/\$$(id -u)/com.tui-messages.tmd"
 
 # Client-only install (Linux / remote boxes that only need `tm` / `tm-gui`).
 install-client:

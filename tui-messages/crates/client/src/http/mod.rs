@@ -260,6 +260,14 @@ impl Client {
             exists = path.is_file(),
             "upload_and_send_file: start"
         );
+        if let Ok(info) = self.info().await {
+            tracing::info!(
+                server = %info.name,
+                version = %info.version,
+                protocol = info.protocol,
+                "upload_and_send_file: server info"
+            );
+        }
         let attachment_id = self.upload_attachment(path).await.map_err(|e| {
             tracing::warn!(error = %e, "upload_and_send_file: upload failed");
             e
