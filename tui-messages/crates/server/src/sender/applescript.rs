@@ -27,12 +27,12 @@ pub const SEND_TO_BUDDY: &str = r#"on run {handleId, bodyText}
 end run"#;
 
 /// Send a file to an existing chat (spike: `spike/send_file.applescript`).
-/// `as alias` makes Messages resolve the POSIX path more reliably (esp. staged uploads).
+/// Prefer POSIX file directly — `as alias` often returns -1728 on staged paths and
+/// was misreported as "chat not found".
 pub const SEND_FILE_TO_CHAT: &str = r#"on run {chatGuid, filePath}
 	tell application "Messages"
 		set targetChat to chat id chatGuid
-		set theFile to (POSIX file filePath) as alias
-		send theFile to targetChat
+		send (POSIX file filePath) to targetChat
 	end tell
 	return "ok"
 end run"#;
@@ -42,8 +42,7 @@ pub const SEND_FILE_TO_BUDDY: &str = r#"on run {handleId, filePath}
 	tell application "Messages"
 		set svc to 1st service whose service type = iMessage
 		set p to participant handleId of svc
-		set theFile to (POSIX file filePath) as alias
-		send theFile to p
+		send (POSIX file filePath) to p
 	end tell
 	return "ok"
 end run"#;
@@ -85,7 +84,14 @@ pub(crate) fn classify_osascript_failure(
     if code == Some(-1743) || stderr.contains("(-1743)") || lower.contains("not authorized") {
         return SendError::NotAuthorized;
     }
-    if code == Some(-1728) || stderr.contains("(-1728)") || lower.contains("can't get chat") {
+    // -1728 is a generic "can't get object" — only treat as missing chat when the
+    // stderr actually mentions chat (file/alias failures also use -1728).
+    if lower.contains("can't get chat")
+        || ((code == Some(-1728) || stderr.contains("(-1728)"))
+            && lower.contains("chat")
+            && !lower.contains("alias")
+            && !lower.contains("posix"))
+    {
         return SendError::ChatNotFound;
     }
     if buddy_send_no_imessage(target, stderr) {

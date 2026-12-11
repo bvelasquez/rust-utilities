@@ -299,9 +299,18 @@ mod tests {
             SendError::NotAuthorized
         );
         assert_eq!(
-            applescript::classify_osascript_failure(Some(-1728), "Can't get chat", &chat),
+            applescript::classify_osascript_failure(Some(-1728), "Can't get chat id", &chat),
             SendError::ChatNotFound
         );
+        // File/alias -1728 must not be reported as a missing conversation.
+        assert!(matches!(
+            applescript::classify_osascript_failure(
+                Some(-1728),
+                "Can't make POSIX file into type alias",
+                &chat
+            ),
+            SendError::Other(_)
+        ));
         assert_eq!(
             applescript::classify_osascript_failure(Some(-600), "app isn't running", &chat),
             SendError::MessagesNotRunning

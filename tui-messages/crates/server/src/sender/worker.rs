@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::store::Store;
 
-use super::{SendHandle, SendHandleInner, SendTarget, Sender};
+use super::{SendError, SendHandle, SendHandleInner, SendTarget, Sender};
 
 const RESTART_ERROR: &str =
     "interrupted: server restarted while sending; the message may have been sent";
@@ -122,7 +122,25 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
 
     let send_result = if let Some(ref path) = item.attachment_path {
         let p = std::path::PathBuf::from(path);
-        sender.send_file(&target, &p).await
+        match sender.send_file(&target, &p).await {
+            Err(SendError::ChatNotFound) => {
+                // Some macOS builds won't resolve `chat id` for file sends; retry
+                // 1:1 via the other participant's handle.
+                if let Some(handle) = direct_peer_handle(&store, &target).await {
+                    tracing::info!(
+                        client_id = %client_id,
+                        %handle,
+                        "file send: chat id failed; retrying via buddy handle"
+                    );
+                    sender
+                        .send_file(&SendTarget::Handle(handle), &p)
+                        .await
+                } else {
+                    Err(SendError::ChatNotFound)
+                }
+            }
+            other => other,
+        }
     } else {
         sender.send(&target, &item.text).await
     };
@@ -140,6 +158,22 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
             fail_item(&store, &client_id, &msg).await;
         }
     }
+}
+
+async fn direct_peer_handle(store: &Arc<dyn Store>, target: &SendTarget) -> Option<String> {
+    let SendTarget::Chat(guid) = target else {
+        return None;
+    };
+    let store = Arc::clone(store);
+    let guid = guid.clone();
+    let chat = tokio::task::spawn_blocking(move || store.get_chat(&guid))
+        .await
+        .ok()?
+        .ok()??;
+    if !matches!(chat.kind, tm_proto::ChatKind::Direct) {
+        return None;
+    }
+    chat.participants.into_iter().next().map(|p| p.handle)
 }
 
 async fn resolve_target(store: &Arc<dyn Store>, item: &tm_proto::OutboxItem) -> Option<SendTarget> {
