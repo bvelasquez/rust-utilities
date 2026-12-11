@@ -42,7 +42,15 @@ install-mac: install
 	fi
 	$(PREFIX)/tmd setup --yes
 	launchctl kickstart -k "gui/$$(id -u)/$(LAUNCH_AGENT_LABEL)"
+	@echo ""
 	@echo "Mac tmd updated and LaunchAgent restarted ($(LAUNCH_AGENT_LABEL))"
+	@echo ""
+	@echo "IMPORTANT: replacing tmd.app often clears Full Disk Access."
+	@echo "  If chat names become phone numbers or images stop loading:"
+	@echo "  System Settings → Privacy & Security → Full Disk Access"
+	@echo "  → remove /Applications/tmd.app if listed, add it again (on), then:"
+	@echo "    launchctl kickstart -k gui/\$$(id -u)/$(LAUNCH_AGENT_LABEL)"
+	@echo "  Check: tmd doctor   (ingest + contacts should be ok)"
 
 # Client-only install (Linux / remote boxes that only need `tm` / `tm-gui`).
 install-client:
