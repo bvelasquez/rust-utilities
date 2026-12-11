@@ -12,7 +12,7 @@ Your Mac keeps Messages signed in. `tmd` reads `chat.db` and sends via Messages.
 
 Self-hosted only: message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transport.
 
-**Mac:** `make install` → `tmd setup` → grant **Full Disk Access** to `/Applications/tmd.app`.  
+**Mac:** `make install-mac` (or first-time `make install` → `tmd setup`) → grant **Full Disk Access** to `/Applications/tmd.app`.  
 **Client:** `tm connect '<link>'` then `tm` (terminal) or `tm-gui` (desktop).  
 **Linux client (this repo):** after changes, `make update-beast` / `make install-client`.
 
@@ -21,11 +21,12 @@ Self-hosted only: message bodies stay on your Mac. Tailscale (WireGuard) is the 
 ### Mac (server)
 
 ```bash
-make install          # release build → ~/.local/bin/{tmd,tm}
-tmd setup             # /Applications/tmd.app + LaunchAgent + permissions + pairing link
+make install-mac      # release → ~/.local/bin + tmd setup --yes + restart LaunchAgent
+# first time / permissions only:
+make install && tmd setup
 ```
 
-`make install` runs `cargo build --release` and installs `tmd` and `tm` to `~/.local/bin`.
+`make install` runs `cargo build --release` and installs binaries to `~/.local/bin`. On macOS the LaunchAgent runs **`/Applications/tmd.app`**, so routine upgrades should use **`make install-mac`**.
 
 `tmd setup` (default, with LaunchAgent):
 

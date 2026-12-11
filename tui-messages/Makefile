@@ -4,7 +4,8 @@ TMD_BIN := target/release/tmd
 TM_BIN := target/release/tm
 TM_GUI_BIN := target/release/tm-gui
 
-.PHONY: build release test check fmt install install-client uninstall clean dist update-beast e2e
+.PHONY: build release test check fmt install install-mac install-client uninstall clean dist update-beast e2e
+LAUNCH_AGENT_LABEL := com.tui-messages.tmd
 
 build:
 	cargo build
@@ -31,9 +32,17 @@ install: release
 	@echo "installed $(PREFIX)/tmd, $(PREFIX)/tm, and $(PREFIX)/tm-gui"
 	@echo ""
 	@echo "NOTE (macOS): LaunchAgent runs /Applications/tmd.app, NOT $(PREFIX)/tmd."
-	@echo "  After make install, refresh the app + agent with:"
-	@echo "    $(PREFIX)/tmd setup"
-	@echo "  Then: launchctl kickstart -k gui/\$$(id -u)/com.tui-messages.tmd"
+	@echo "  Prefer:  make install-mac   # install + tmd setup + restart agent"
+
+# Full Mac server update: release binaries, refresh tmd.app / LaunchAgent, restart.
+install-mac: install
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "install-mac is for macOS only (uname=$$(uname -s))"; \
+		exit 1; \
+	fi
+	$(PREFIX)/tmd setup --yes
+	launchctl kickstart -k "gui/$$(id -u)/$(LAUNCH_AGENT_LABEL)"
+	@echo "Mac tmd updated and LaunchAgent restarted ($(LAUNCH_AGENT_LABEL))"
 
 # Client-only install (Linux / remote boxes that only need `tm` / `tm-gui`).
 install-client:
