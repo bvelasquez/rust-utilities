@@ -23,6 +23,7 @@ Thumbs.db
 
 # Editors
 .idea/
+.cursor/
 *.swp
 *.swo
 *~
