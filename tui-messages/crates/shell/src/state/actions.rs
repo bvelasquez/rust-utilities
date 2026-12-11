@@ -42,6 +42,12 @@ pub enum Action {
     ApplyDraftRewrite,
     /// Copy the selected fact from the Facts overlay.
     CopySelectedFact,
+    /// Copy the selected Me-dossier fact.
+    CopySelectedDossierFact,
+    /// Persist a manually entered Me-dossier fact (draft lives on overlay).
+    AddDossierFact,
+    /// Delete the selected Me-dossier fact.
+    DeleteDossierFact,
     /// Open a message-search hit (chat + select message guid).
     OpenSearchHit {
         chat_guid: String,

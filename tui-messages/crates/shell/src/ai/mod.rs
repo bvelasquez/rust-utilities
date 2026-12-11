@@ -1,20 +1,32 @@
 //! Thread AI: prompts, analysis orchestration helpers, and facts persistence.
 
 mod cache;
+mod dedupe;
+mod dossier;
 mod facts;
+mod filter;
+mod pace;
 mod prompt;
+#[cfg(test)]
+mod test_env;
 
 pub use cache::{
     load_feel_if_fingerprint, load_if_fingerprint, save_analysis, save_feel, CachedAnalysis,
     CachedFeel,
 };
-pub use facts::{load_facts, merge_and_save_facts, FactRecord};
+pub use dossier::{
+    add_manual_fact, compact_dossier_store, delete_fact_at, dossier_prompt_block, load_dossier,
+    merge_ai_user_facts, save_dossier, DossierFact, DossierSource,
+};
+pub use facts::{compact_all_chat_facts, load_facts, merge_and_save_facts, FactRecord};
+pub use filter::{fact_matches_query, filter_fact_indices};
+pub use pace::{compute_thread_pace, BallIn, CadenceRead, PaceHint, ThreadPace};
 pub use prompt::{
     build_draft_user_prompt, build_feel_user_prompt, build_user_prompt, DRAFT_SYSTEM_PROMPT,
     FEEL_SYSTEM_PROMPT, SYSTEM_PROMPT,
 };
 
-use tm_client::{AiClient, AiConfig, DraftCritique, ThreadAnalysis, ThreadFeel};
+use tm_client::{AiClient, AiConfig, AiFact, DraftCritique, ThreadAnalysis, ThreadFeel};
 use tm_proto::Message;
 
 /// Which reading the AI strip is showing.
@@ -74,6 +86,8 @@ pub struct AiSession {
     pub suggested_replies: Vec<String>,
     /// Feel-mode formatted body (shown instead of summary when mode is Feel).
     pub feel_summary: String,
+    /// Example replies for Feel mode (chips).
+    pub feel_replies: Vec<String>,
     /// Lines scrolled into the wrapped summary (mouse wheel on the strip).
     pub summary_scroll: usize,
     /// Fingerprint of last analyzed message window (newest guid + count).
@@ -96,6 +110,7 @@ impl AiSession {
         self.summary.clear();
         self.suggested_replies.clear();
         self.feel_summary.clear();
+        self.feel_replies.clear();
         self.error = None;
         self.loading = false;
         self.summary_scroll = 0;
@@ -107,6 +122,13 @@ impl AiSession {
         match self.strip_mode {
             AiStripMode::Brief => self.summary.as_str(),
             AiStripMode::Feel => self.feel_summary.as_str(),
+        }
+    }
+
+    pub fn display_replies(&self) -> &[String] {
+        match self.strip_mode {
+            AiStripMode::Brief => self.suggested_replies.as_slice(),
+            AiStripMode::Feel => self.feel_replies.as_slice(),
         }
     }
 
@@ -126,6 +148,11 @@ impl AiSession {
 
     pub fn apply_cached_feel(&mut self, cached: &CachedFeel) {
         self.feel_summary = normalize_model_text(&cached.summary);
+        self.feel_replies = cached
+            .suggested_replies
+            .iter()
+            .map(|s| normalize_model_text(s))
+            .collect();
         self.feel_fingerprint = Some(cached.fingerprint.clone());
         self.error = None;
         self.loading = false;
@@ -161,6 +188,8 @@ pub fn normalize_model_text(s: &str) -> String {
 
 pub fn normalize_analysis(mut analysis: ThreadAnalysis) -> ThreadAnalysis {
     analysis.summary = normalize_model_text(&analysis.summary);
+    analysis.timing_note = normalize_model_text(&analysis.timing_note);
+    analysis.pace = analysis.pace.trim().to_ascii_lowercase();
     analysis.suggested_replies = analysis
         .suggested_replies
         .into_iter()
@@ -172,7 +201,202 @@ pub fn normalize_analysis(mut analysis: ThreadAnalysis) -> ThreadAnalysis {
             *cat = normalize_model_text(cat);
         }
     }
+    for fact in &mut analysis.user_facts {
+        fact.text = normalize_model_text(&fact.text);
+        if let Some(cat) = fact.category.as_mut() {
+            *cat = normalize_model_text(cat);
+        }
+    }
+    let (them, me) = separate_me_and_them_facts(analysis.facts, analysis.user_facts);
+    analysis.facts = them;
+    analysis.user_facts = me;
     analysis
+}
+
+/// Prefix brief summary with AI timing guidance when present.
+pub fn format_brief_with_timing(analysis: &ThreadAnalysis) -> String {
+    let summary = normalize_model_text(&analysis.summary);
+    let note = normalize_model_text(&analysis.timing_note);
+    let pace = analysis.pace.trim();
+    let mut head = String::new();
+    if !pace.is_empty() || analysis.needs_reply || !note.trim().is_empty() {
+        head.push_str("Timing\n");
+        if !pace.is_empty() {
+            head.push_str(pace);
+            if analysis.needs_reply {
+                head.push_str(" · needs reply");
+            }
+            head.push('\n');
+        } else if analysis.needs_reply {
+            head.push_str("needs reply\n");
+        }
+        if !note.trim().is_empty() {
+            head.push_str(note.trim());
+            head.push('\n');
+        }
+        head.push('\n');
+    }
+    format!("{head}{}", summary.trim())
+}
+
+/// Rescue misfiled rows so Me never lands in Them storage (and vice versa).
+pub fn separate_me_and_them_facts(
+    facts: Vec<AiFact>,
+    user_facts: Vec<AiFact>,
+) -> (Vec<AiFact>, Vec<AiFact>) {
+    let mut them = Vec::new();
+    let mut me = Vec::new();
+    for fact in facts {
+        if looks_like_about_me(&fact.text) {
+            me.push(fact);
+        } else {
+            them.push(fact);
+        }
+    }
+    for fact in user_facts {
+        if looks_like_about_them_only(&fact.text) {
+            them.push(fact);
+        } else {
+            me.push(fact);
+        }
+    }
+    (them, me)
+}
+
+fn looks_like_about_me(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    let head = t
+        .starts_with("i ")
+        || t.starts_with("i'")
+        || t.starts_with("i’m")
+        || t.starts_with("i’m ")
+        || t.starts_with("i've ")
+        || t.starts_with("ive ")
+        || t.starts_with("me ")
+        || t.starts_with("my ")
+        || t.starts_with("user ")
+        || t.starts_with("the user ")
+        || t.starts_with("barry ")
+        || t.starts_with("you ")
+        || t.starts_with("you're ")
+        || t.starts_with("you’re ")
+        || t.starts_with("you've ")
+        || t.starts_with("your ");
+    if head {
+        return true;
+    }
+    // Common third-person wording about the local user in older analyses.
+    t.contains(" barry ")
+        || t.starts_with("barry ")
+        || t.contains(" the user ")
+        || t.contains(" user prefers ")
+        || t.contains(" user transferred ")
+        || t.contains(" user confirmed ")
+        || t.contains(" user ordered ")
+        || t.contains(" user covers ")
+        || t.contains(" user is ")
+        || t.contains(" user keeps ")
+        || t.contains(" user's ")
+}
+
+/// One-shot: move Me-shaped rows out of Them (per-chat) stores into the Me dossier.
+///
+/// Older analyses mixed Barry/user facts into chat files. Returns (moved, kept_in_them).
+pub fn migrate_me_facts_from_them_stores(now_ms: i64) -> std::io::Result<(usize, usize)> {
+    let files = facts::load_all_chat_fact_files();
+    let mut moved_ai: Vec<AiFact> = Vec::new();
+    let mut kept_total = 0usize;
+    for (path, facts) in files {
+        let mut kept: Vec<facts::FactRecord> = Vec::new();
+        for fact in facts {
+            let as_ai = AiFact {
+                text: fact.text.clone(),
+                category: fact.category.clone(),
+            };
+            if looks_like_about_me(&fact.text) {
+                moved_ai.push(as_ai);
+            } else {
+                kept.push(fact);
+            }
+        }
+        kept_total += kept.len();
+        facts::save_facts_at(&path, &kept)?;
+    }
+    let moved = moved_ai.len();
+    if !moved_ai.is_empty() {
+        merge_ai_user_facts(&moved_ai, now_ms)?;
+    }
+    Ok((moved, kept_total))
+}
+
+/// Move *all* Them (per-chat) facts into the Me dossier and clear Them stores.
+pub fn migrate_all_them_facts_into_dossier(now_ms: i64) -> std::io::Result<usize> {
+    let files = facts::load_all_chat_fact_files();
+    let mut all: Vec<AiFact> = Vec::new();
+    for (path, facts) in files {
+        for fact in facts {
+            all.push(AiFact {
+                text: fact.text,
+                category: fact.category,
+            });
+        }
+        facts::save_facts_at(&path, &[])?;
+    }
+    let n = all.len();
+    if !all.is_empty() {
+        merge_ai_user_facts(&all, now_ms)?;
+    }
+    Ok(n)
+}
+
+/// Re-run stronger dedupe across Me + all Them stores.
+/// Returns `((me_before, me_after), (them_files, them_before, them_after))`.
+pub fn compact_all_dossiers() -> std::io::Result<((usize, usize), (usize, usize, usize))> {
+    let me = compact_dossier_store()?;
+    let them = compact_all_chat_facts()?;
+    Ok((me, them))
+}
+
+fn looks_like_about_them_only(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    // Only move when clearly third-person about the other party, not "my friend".
+    (t.starts_with("they ")
+        || t.starts_with("them ")
+        || t.starts_with("their ")
+        || t.starts_with("she ")
+        || t.starts_with("he ")
+        || t.starts_with("her ")
+        || t.starts_with("his "))
+        && !looks_like_about_me(text)
+}
+
+pub fn normalize_feel(mut feel: ThreadFeel) -> ThreadFeel {
+    feel.direction = normalize_model_text(&feel.direction);
+    feel.climate = normalize_model_text(&feel.climate);
+    feel.their_read = normalize_model_text(&feel.their_read);
+    feel.reply_posture = normalize_model_text(&feel.reply_posture);
+    feel.timing_note = normalize_model_text(&feel.timing_note);
+    feel.pace = feel.pace.trim().to_ascii_lowercase();
+    feel.undercurrents = feel
+        .undercurrents
+        .into_iter()
+        .map(|s| normalize_model_text(&s))
+        .collect();
+    feel.suggested_replies = feel
+        .suggested_replies
+        .into_iter()
+        .map(|s| normalize_model_text(&s))
+        .collect();
+    for fact in &mut feel.user_facts {
+        fact.text = normalize_model_text(&fact.text);
+        if let Some(cat) = fact.category.as_mut() {
+            *cat = normalize_model_text(cat);
+        }
+    }
+    // Feel has no Them facts list — drop misfiled third-person rows from Me.
+    let (_them, me) = separate_me_and_them_facts(Vec::new(), feel.user_facts);
+    feel.user_facts = me;
+    feel
 }
 
 pub fn message_fingerprint(messages: &[Message]) -> String {
@@ -181,7 +405,25 @@ pub fn message_fingerprint(messages: &[Message]) -> String {
         .max_by_key(|m| (m.sent_ms, m.guid.as_str()))
         .map(|m| m.guid.as_str())
         .unwrap_or("-");
-    format!("{}:{}", messages.len(), newest)
+    // Include reaction activity so tapbacks invalidate Brief/Feel cache.
+    let react_sig: u64 = messages
+        .iter()
+        .map(|m| {
+            m.reactions
+                .iter()
+                .map(|r| (r.kind.len() as u64).wrapping_add(r.ms as u64))
+                .sum::<u64>()
+                .wrapping_add(m.reactions.len() as u64)
+        })
+        .sum();
+    format!("{}:{}:r{react_sig}", messages.len(), newest)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Last N messages in chronological order (oldest → newest).
@@ -207,7 +449,8 @@ pub async fn analyze(
 ) -> Result<ThreadAnalysis, String> {
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     let window = take_window(messages, ai.message_window);
-    let user = build_user_prompt(chat_title, &window);
+    let mut user = build_user_prompt(chat_title, &window, now_ms());
+    user.push_str(&dossier_prompt_block());
     client
         .analyze_thread(SYSTEM_PROMPT, &user)
         .await
@@ -221,7 +464,8 @@ pub async fn analyze_feel(
 ) -> Result<ThreadFeel, String> {
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     let window = take_window(messages, ai.message_window);
-    let user = build_feel_user_prompt(chat_title, &window);
+    let mut user = build_feel_user_prompt(chat_title, &window, now_ms());
+    user.push_str(&dossier_prompt_block());
     client
         .analyze_feel(FEEL_SYSTEM_PROMPT, &user)
         .await
@@ -231,6 +475,24 @@ pub async fn analyze_feel(
 /// Render a feel reading as strip-friendly multi-section text.
 pub fn format_feel(feel: &ThreadFeel) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let pace = feel.pace.trim();
+    let note = normalize_model_text(&feel.timing_note);
+    if !pace.is_empty() || feel.needs_reply || !note.trim().is_empty() {
+        let mut timing = String::from("Timing\n");
+        if !pace.is_empty() {
+            timing.push_str(pace);
+            if feel.needs_reply {
+                timing.push_str(" · needs reply");
+            }
+            timing.push('\n');
+        } else if feel.needs_reply {
+            timing.push_str("needs reply\n");
+        }
+        if !note.trim().is_empty() {
+            timing.push_str(note.trim());
+        }
+        parts.push(timing.trim_end().to_string());
+    }
     let direction = normalize_model_text(&feel.direction);
     let climate = normalize_model_text(&feel.climate);
     let their_read = normalize_model_text(&feel.their_read);
@@ -275,7 +537,8 @@ pub async fn critique_draft(
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     // Smaller window than full strip analysis — draft critique should stay snappy.
     let window = take_window(messages, ai.message_window.clamp(6, 20));
-    let user = build_draft_user_prompt(chat_title, &window, draft);
+    let mut user = build_draft_user_prompt(chat_title, &window, draft, now_ms());
+    user.push_str(&dossier_prompt_block());
     let model = ai.effective_draft_model();
     client
         .critique_draft(&model, DRAFT_SYSTEM_PROMPT, &user)
@@ -340,6 +603,40 @@ mod tests {
     }
 
     #[test]
+    fn separate_keeps_me_and_them_apart() {
+        let them_in = vec![AiFact {
+            text: "Loves hiking on weekends".into(),
+            category: None,
+        }];
+        let me_in = vec![AiFact {
+            text: "I work remotely".into(),
+            category: Some("work".into()),
+        }];
+        // Misfiled: Me-shaped row in Them list, Them-shaped in Me list.
+        let mixed_them = vec![
+            them_in[0].clone(),
+            AiFact {
+                text: "My schedule is packed Tuesdays".into(),
+                category: None,
+            },
+        ];
+        let mixed_me = vec![
+            me_in[0].clone(),
+            AiFact {
+                text: "They prefer short calls".into(),
+                category: None,
+            },
+        ];
+        let (them, me) = separate_me_and_them_facts(mixed_them, mixed_me);
+        assert!(them.iter().any(|f| f.text.contains("hiking")));
+        assert!(them.iter().any(|f| f.text.contains("short calls")));
+        assert!(me.iter().any(|f| f.text.contains("remotely")));
+        assert!(me.iter().any(|f| f.text.contains("packed Tuesdays")));
+        assert!(!them.iter().any(|f| f.text.starts_with("My ")));
+        assert!(!me.iter().any(|f| f.text.starts_with("They ")));
+    }
+
+    #[test]
     fn format_feel_includes_sections() {
         let feel = ThreadFeel {
             direction: "Opening up again.".into(),
@@ -347,8 +644,15 @@ mod tests {
             their_read: "* Soft bid for attention".into(),
             undercurrents: vec!["Might want reassurance".into()],
             reply_posture: "Stay gentle.".into(),
+            suggested_replies: vec!["Thinking of you".into()],
+            user_facts: vec![],
+            needs_reply: true,
+            pace: "reply_soon".into(),
+            timing_note: "Continue — active cadence and an open bid.".into(),
         };
         let s = format_feel(&feel);
+        assert!(s.contains("Timing"));
+        assert!(s.contains("reply_soon"));
         assert!(s.contains("Direction"));
         assert!(s.contains("Climate"));
         assert!(s.contains("Their read"));

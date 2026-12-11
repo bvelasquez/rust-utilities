@@ -441,14 +441,65 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
     if matches!(state.overlay, Some(OverlayState::Facts { .. })) {
         match key.code {
             KeyCode::Esc => state.overlay = None,
-            KeyCode::Up | KeyCode::Char('k') => bump_overlay_selection(state, -1),
-            KeyCode::Down | KeyCode::Char('j') => bump_overlay_selection(state, 1),
-            KeyCode::Char('y') | KeyCode::Char('c') => {
+            KeyCode::Up => bump_overlay_selection(state, -1),
+            KeyCode::Down => bump_overlay_selection(state, 1),
+            KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                bump_overlay_selection(state, -1);
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                bump_overlay_selection(state, 1);
+            }
+            KeyCode::Backspace => {
+                if let Some(OverlayState::Facts {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.pop();
+                    *selected = 0;
+                }
+            }
+            KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 actions.push(Action::CopySelectedFact);
             }
             KeyCode::Enter => {
                 actions.push(Action::CopySelectedFact);
                 state.overlay = None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::Facts {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.push(c);
+                    *selected = 0;
+                }
+            }
+            _ => {}
+        }
+        return actions;
+    }
+    if matches!(state.overlay, Some(OverlayState::Dossier { .. })) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up => bump_overlay_selection(state, -1),
+            KeyCode::Down => bump_overlay_selection(state, 1),
+            KeyCode::Backspace => {
+                if let Some(OverlayState::Dossier {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.pop();
+                    *selected = 0;
+                }
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::Dossier {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.push(c);
+                    *selected = 0;
+                }
             }
             _ => {}
         }
@@ -510,6 +561,7 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
         | OverlayState::NewMessage { selected, .. } => *selected,
         OverlayState::Help
         | OverlayState::Facts { .. }
+        | OverlayState::Dossier { .. }
         | OverlayState::DraftReview
         | OverlayState::MessageSearch => {
             state.overlay = None;
@@ -566,7 +618,8 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
     match overlay {
         OverlayState::QuickSwitcher { selected, .. }
         | OverlayState::NewMessage { selected, .. }
-        | OverlayState::Facts { selected } => {
+        | OverlayState::Facts { selected, .. }
+        | OverlayState::Dossier { selected, .. } => {
             if delta < 0 {
                 *selected = selected.saturating_sub(1);
             } else {
@@ -651,7 +704,10 @@ fn open_facts_overlay(state: &mut AppState) -> Vec<Action> {
     if state.open_chat_guid.is_none() {
         return vec![Action::ShowToast("Open a chat to view facts".into())];
     }
-    state.overlay = Some(OverlayState::Facts { selected: 0 });
+    state.overlay = Some(OverlayState::Facts {
+        selected: 0,
+        filter: String::new(),
+    });
     Vec::new()
 }
 
@@ -668,7 +724,7 @@ fn fill_suggested_reply(state: &AppState, index: usize) -> Vec<Action> {
     if !state.ai.strip_visible {
         return Vec::new();
     }
-    match state.ai.suggested_replies.get(index) {
+    match state.ai.display_replies().get(index) {
         Some(text) if !text.is_empty() => vec![Action::FillComposer(text.clone())],
         _ => Vec::new(),
     }

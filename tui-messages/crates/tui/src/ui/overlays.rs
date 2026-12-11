@@ -41,6 +41,7 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         Overlay::NewMessage(n) => draw_new_message(frame, popup, theme, n),
         Overlay::Help => draw_help(frame, popup, theme),
         Overlay::Facts(f) => draw_facts(frame, popup, theme, f),
+        Overlay::Dossier(d) => draw_dossier(frame, popup, theme, d),
         Overlay::DraftReview(d) => draw_draft_review(frame, popup, theme, d),
     }
 }
@@ -198,44 +199,128 @@ fn draw_facts(
     theme: &Theme,
     facts: &crate::viewmodel::FactsView,
 ) {
-    let title = format!("Facts — {}", facts.chat_title);
+    let title = format!("Them · {}", facts.chat_title);
     let block = modal_block(&title, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if facts.facts.is_empty() {
-        frame.render_widget(
-            Paragraph::new(
-                "No facts yet. Enable AI ([ai] in config), open a chat with the strip visible,\nand wait for analysis. Facts accumulate across refreshes.",
-            )
-            .style(theme.style_muted().bg(theme.surface))
-            .wrap(Wrap { trim: true }),
-            inner,
-        );
-        return;
-    }
-
     let mut lines = Vec::new();
-    for (i, f) in facts.facts.iter().enumerate() {
-        let style = if i == facts.selected {
-            theme.style_selected_row().bg(theme.surface)
-        } else {
-            theme.style_text().bg(theme.surface)
-        };
-        let mut text = f.text.clone();
-        if let Some(ref cat) = f.category {
-            text = format!("[{cat}] {text}");
-        }
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate_ellipsis(&text, inner.width.saturating_sub(2))),
-            style,
-        )));
-    }
+    let filter_label = if facts.filter.trim().is_empty() {
+        format!(" {} facts", facts.total)
+    } else {
+        format!(" filter: {} · {}/{}", facts.filter, facts.facts.len(), facts.total)
+    };
     lines.push(Line::from(Span::styled(
-        " y/Enter copy · Esc close",
+        truncate_ellipsis(&filter_label, inner.width.saturating_sub(1)),
         theme.style_muted().bg(theme.surface),
     )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+
+    if facts.total == 0 {
+        lines.push(Line::from(Span::styled(
+            " No recipient facts yet. Run Brief — Them only. Me dossier: GUI Shift+D.",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else if facts.facts.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No facts match this filter.",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else {
+        let max_rows = inner.height.saturating_sub(3) as usize;
+        let start = facts
+            .selected
+            .saturating_sub(max_rows.saturating_sub(1) / 2)
+            .min(facts.facts.len().saturating_sub(max_rows.min(facts.facts.len())));
+        let end = (start + max_rows).min(facts.facts.len());
+        for (i, f) in facts.facts[start..end].iter().enumerate() {
+            let idx = start + i;
+            let style = if idx == facts.selected {
+                theme.style_selected_row().bg(theme.surface)
+            } else {
+                theme.style_text().bg(theme.surface)
+            };
+            let mut text = f.text.clone();
+            if let Some(ref cat) = f.category {
+                text = format!("[{cat}] {text}");
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {}", truncate_ellipsis(&text, inner.width.saturating_sub(2))),
+                style,
+            )));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        " type filter · ↑↓ move · Ctrl-y/Enter copy · Esc close",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_dossier(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    dossier: &crate::viewmodel::DossierView,
+) {
+    let block = modal_block("Me · your dossier", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = Vec::new();
+    let filter_label = if dossier.filter.trim().is_empty() {
+        format!(" {} facts", dossier.total)
+    } else {
+        format!(
+            " filter: {} · {}/{}",
+            dossier.filter,
+            dossier.facts.len(),
+            dossier.total
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_ellipsis(&filter_label, inner.width.saturating_sub(1)),
+        theme.style_muted().bg(theme.surface),
+    )));
+
+    if dossier.total == 0 {
+        lines.push(Line::from(Span::styled(
+            " No Me facts yet. Add in tm-gui (Shift+D). Them stays separate.",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else if dossier.facts.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No facts match this filter.",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else {
+        let max_rows = inner.height.saturating_sub(3) as usize;
+        let start = dossier
+            .selected
+            .saturating_sub(max_rows.saturating_sub(1) / 2)
+            .min(dossier.facts.len().saturating_sub(max_rows.min(dossier.facts.len())));
+        let end = (start + max_rows).min(dossier.facts.len());
+        for (i, f) in dossier.facts[start..end].iter().enumerate() {
+            let idx = start + i;
+            let style = if idx == dossier.selected {
+                theme.style_selected_row().bg(theme.surface)
+            } else {
+                theme.style_text().bg(theme.surface)
+            };
+            let mut text = f.text.clone();
+            if let Some(ref cat) = f.category {
+                text = format!("[{cat}] {text}");
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {}", truncate_ellipsis(&text, inner.width.saturating_sub(2))),
+                style,
+            )));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        " type filter · ↑↓ · Esc · edit/add in tm-gui",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_draft_review(

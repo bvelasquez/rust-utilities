@@ -2,14 +2,20 @@
 
 use tm_proto::Message;
 
+use super::pace::{compute_thread_pace, format_reactions};
+
 pub const SYSTEM_PROMPT: &str = r#"You are a helpful assistant embedded in a terminal iMessage/SMS client.
 You read a short recent slice of one conversation and produce useful running commentary for the user who is about to reply.
 
-Respond with a single JSON object only (no markdown). Each key exactly once — never repeat "summary", "suggested_replies", or "facts". Shape:
+Respond with a single JSON object only (no markdown). Each key exactly once — never repeat keys. Shape:
 {
   "summary": "* beat one\\n* beat two\\n* beat three",
   "suggested_replies": ["up to 3 short reply suggestions the user could send"],
-  "facts": [{"text": "durable useful fact", "category": "optional short label"}]
+  "facts": [{"text": "durable fact about Them (the other person) only", "category": "optional short label"}],
+  "user_facts": [{"text": "durable fact about Me (the local user) only", "category": "optional"}],
+  "needs_reply": true,
+  "pace": "reply_soon",
+  "timing_note": "one short line on continue vs settle given cadence + open loop"
 }
 
 What "summary" should be:
@@ -17,19 +23,28 @@ What "summary" should be:
 - When a topic is concrete (product, place, tech issue, plan, medical/finance/travel term, etc.), add a short helpful note from general knowledge (what it is, typical gotchas, sensible next step). Mark uncertain bits as likely/possible — do not invent personal details about the people in the chat.
 - Prefer 4–8 short beats. Each beat on its own line, starting with "* " (asterisk + space). One idea per beat — never glue sentences into one paragraph.
 - Chronological: earlier topics first, most recent last.
-- End with the current open question / what a reply might need to address.
+- End with the current open question / what a reply might need to address (or that letting it settle is fine).
+
+Timing / cadence (use the provided Thread pacing block):
+- needs_reply: true if the latest open loop from Them expects a response (question, ask, plan, soft bid). False for soft closes, tapbacks-only, or pure FYI.
+- pace: exactly one of reply_soon | can_wait | let_settle | their_move | ok
+- Weight prior message cadence: normal pause (OK) vs dropped thread vs growing distance. Do not treat every silence as urgent.
+- Reactions are soft social signals — include them when judging warmth / ack / pushback.
+- timing_note: one practical line (continue the conversation vs let it settle).
 
 Other rules:
 - Messages are oldest → newest with relative timestamps — keep that order in the commentary.
-- suggested_replies: natural, short, ready to send (no quotes), matching the newest open thread.
-- facts: durable details worth remembering (names, dates, plans, prefs, numbers). Skip small talk.
-- Do not invent facts about the participants that are not in the messages.
-- If the thread is empty or useless, return empty summary/replies/facts."#;
+- suggested_replies: natural, short, ready to send (no quotes), matching the newest open thread. Use known Me-facts when they help voice/fit. Empty if pace is let_settle/ok and no reply is needed.
+- facts: durable details about *Them only* (the other person): names, dates, prefs, numbers. Never put Me/user details here. Skip small talk. Shared plans may go here only if framed about them or the relationship from their side.
+- user_facts: durable details about *Me only* (local user / "Me:" lines): prefs, constraints, standing plans, identity. Never put their details here. Empty array if none.
+- Keep the two lists strictly separate — no mixing, no duplicates across lists.
+- Do not invent facts that are not in the messages or the provided Me dossier.
+- If the thread is empty or useless, return empty summary/replies/facts/user_facts."#;
 
 pub const FEEL_SYSTEM_PROMPT: &str = r#"You are a perceptive relationship-and-conversation coach embedded in an iMessage/SMS client.
 You read a short recent slice of one conversation and interpret the *feel* and *direction* of the thread — especially what the other person may mean, feel, or want underneath the literal words.
 
-This is interpretive, not forensic. Hedge. Prefer "might / seems / could read as" over certainty. Do not invent biography, diagnoses, or events that are not grounded in the messages. Do not moralize. Do not write reply scripts.
+This is interpretive, not forensic. Hedge. Prefer "might / seems / could read as" over certainty. Do not invent biography, diagnoses, or events that are not grounded in the messages. Do not moralize.
 
 Respond with a single JSON object only (no markdown). Each key exactly once. Shape:
 {
@@ -37,7 +52,12 @@ Respond with a single JSON object only (no markdown). Each key exactly once. Sha
   "climate": "1 short sentence: emotional/relational temperature right now",
   "their_read": "* beat one\\n* beat two\\n* beat three",
   "undercurrents": ["optional short hedged observations; empty array if none"],
-  "reply_posture": "1–2 sentences on how to show up if replying (tone/stance), not what to type"
+  "reply_posture": "1–2 sentences on how to show up if replying (tone/stance)",
+  "suggested_replies": ["up to 3 example replies ready to send — match the feel"],
+  "user_facts": [{"text": "durable fact about Me only if revealed", "category": "optional"}],
+  "needs_reply": true,
+  "pace": "reply_soon",
+  "timing_note": "one short line: continue vs let settle, given cadence + reactions"
 }
 
 What "their_read" should be:
@@ -46,10 +66,24 @@ What "their_read" should be:
 - Prefer 3–6 short beats. Each beat on its own line, starting with "* " (asterisk + space).
 - Chronological when useful; most recent beats last.
 - Call out ambiguity: competing readings are fine ("could be X, or just Y").
+- Weight tapbacks/reactions as soft signals (warmth, ack, emphasis, distance).
+
+What "suggested_replies" should be:
+- 1–3 natural messages the user could send now.
+- Match reply_posture and the emotional climate (not generic logistics unless that is the feel).
+- Short, ready to send, no quotes. Use Me-dossier voice when helpful.
+- If pace is let_settle or ok and no reply is owed, return an empty array (or one optional light reopen only if clearly useful).
+
+Timing / cadence (use the provided Thread pacing block):
+- needs_reply: whether their last move expects a response.
+- pace: exactly one of reply_soon | can_wait | let_settle | their_move | ok
+- Compare current silence to this thread's typical gaps: normal pause (OK) vs dropped thread vs growing distance.
+- timing_note: action guidance — continue the conversation, wait their move, or let it settle.
 
 Other rules:
 - Messages are oldest → newest with relative timestamps.
 - undercurrents: 0–4 items; only subtle patterns worth noticing.
+- user_facts: only about Me (never about Them); empty if none.
 - If the thread is empty or pure logistics with no interpersonal signal, say so briefly and keep fields short."#;
 
 pub const DRAFT_SYSTEM_PROMPT: &str = r#"You review a user's unsent reply in a terminal iMessage/SMS client.
@@ -69,20 +103,22 @@ Rules:
 - fit: exactly one of good | ok | risky | bad.
 - Be concise. Prefer 0–4 issues. Mention spelling/grammar only when real.
 - rewrite: keep the user's intent and voice; fix problems; empty string if no change needed.
-- Do not invent personal facts. Do not refuse casual/slang tone unless it misfires for the thread."#;
+- Do not invent personal facts. Do not refuse casual/slang tone unless it misfires for the thread.
+- Use thread pacing/cadence: if the local read says let settle / ok and the draft reopens without need, mention it gently."#;
 
-pub fn build_feel_user_prompt(chat_title: &str, messages: &[Message]) -> String {
+pub fn build_feel_user_prompt(chat_title: &str, messages: &[Message], now_ms: i64) -> String {
     let mut out = String::new();
     out.push_str("Chat: ");
     out.push_str(chat_title);
     out.push_str(
-        "\n\nMessages in chronological order (oldest → newest). Read for feel, direction, and possible meaning behind their words:\n",
+        "\n\nMessages in chronological order (oldest → newest). Read for feel, direction, cadence, and possible meaning behind their words:\n",
     );
     append_ordered_messages(&mut out, messages);
+    out.push_str(&compute_thread_pace(messages, now_ms).prompt_block);
     out
 }
 
-pub fn build_user_prompt(chat_title: &str, messages: &[Message]) -> String {
+pub fn build_user_prompt(chat_title: &str, messages: &[Message], now_ms: i64) -> String {
     let mut out = String::new();
     out.push_str("Chat: ");
     out.push_str(chat_title);
@@ -90,15 +126,22 @@ pub fn build_user_prompt(chat_title: &str, messages: &[Message]) -> String {
         "\n\nMessages in chronological order (oldest → newest). Comment in this same order; elaborate briefly on topics:\n",
     );
     append_ordered_messages(&mut out, messages);
+    out.push_str(&compute_thread_pace(messages, now_ms).prompt_block);
     out
 }
 
-pub fn build_draft_user_prompt(chat_title: &str, messages: &[Message], draft: &str) -> String {
+pub fn build_draft_user_prompt(
+    chat_title: &str,
+    messages: &[Message],
+    draft: &str,
+    now_ms: i64,
+) -> String {
     let mut out = String::new();
     out.push_str("Chat: ");
     out.push_str(chat_title);
     out.push_str("\n\nRecent thread (oldest → newest):\n");
     append_ordered_messages(&mut out, messages);
+    out.push_str(&compute_thread_pace(messages, now_ms).prompt_block);
     out.push_str("\nDraft reply to review:\n");
     out.push_str(draft.trim());
     out.push('\n');
@@ -130,11 +173,21 @@ fn append_ordered_messages(out: &mut String, messages: &[Message]) {
         };
         let text = m.display_text().replace('\n', " ");
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && m.reactions.is_empty() {
             continue;
         }
         let when = relative_age_label(m.sent_ms, newest_ms);
-        out.push_str(&format!("- [{when}] {who}: {trimmed}\n"));
+        let body = if trimmed.is_empty() {
+            "(attachment/no text)".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let reacts = format_reactions(m);
+        if reacts.is_empty() {
+            out.push_str(&format!("- [{when}] {who}: {body}\n"));
+        } else {
+            out.push_str(&format!("- [{when}] {who}: {body}  [reactions: {reacts}]\n"));
+        }
     }
 }
 
@@ -155,7 +208,7 @@ fn relative_age_label(sent_ms: i64, newest_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tm_proto::model::{MessageKind, Participant};
+    use tm_proto::model::{MessageKind, Participant, Reaction};
 
     fn msg(guid: &str, from_me: bool, ms: i64, text: &str) -> Message {
         Message {
@@ -188,24 +241,40 @@ mod tests {
 
     #[test]
     fn prompt_includes_senders() {
-        let msgs = vec![msg("1", false, 1, "Hello")];
-        let p = build_user_prompt("Alex", &msgs);
-        assert!(p.contains("Alex: Hello"));
-        assert!(p.contains("Chat: Alex"));
+        let msgs = vec![
+            msg("1", false, 100, "hi"),
+            msg("2", true, 200, "hey"),
+        ];
+        let p = build_user_prompt("Alex", &msgs, 250);
+        assert!(p.contains("Alex:"));
+        assert!(p.contains("Me:"));
+        assert!(p.contains("Thread pacing"));
     }
 
     #[test]
     fn prompt_orders_by_sent_ms_even_if_input_reversed() {
-        let msgs = vec![
-            msg("2", false, 2_000, "wifi works"),
-            msg("1", true, 1_000, "did you plug it in?"),
-            msg("3", false, 3_000, "thanks"),
-        ];
-        let p = build_user_prompt("Alex", &msgs);
-        let a = p.find("did you plug").expect("older");
-        let b = p.find("wifi works").expect("mid");
-        let c = p.find("thanks").expect("newest");
-        assert!(a < b && b < c, "expected chrono order in prompt:\n{p}");
-        assert!(p.contains("earlier") || p.contains("[now]"));
+        let msgs = vec![msg("2", true, 200, "second"), msg("1", false, 100, "first")];
+        let p = build_feel_user_prompt("Alex", &msgs, 250);
+        let i_first = p.find("first").unwrap();
+        let i_second = p.find("second").unwrap();
+        assert!(i_first < i_second);
+    }
+
+    #[test]
+    fn prompt_includes_reactions() {
+        let mut m = msg("1", true, 100, "good night");
+        m.reactions.push(Reaction {
+            kind: "love".into(),
+            emoji: None,
+            sender: Some(Participant {
+                handle: "+1".into(),
+                name: Some("Alex".into()),
+            }),
+            is_from_me: false,
+            ms: 150,
+        });
+        let p = build_feel_user_prompt("Alex", &[m], 200);
+        assert!(p.contains("reactions:"));
+        assert!(p.contains("❤️") || p.contains("love"));
     }
 }

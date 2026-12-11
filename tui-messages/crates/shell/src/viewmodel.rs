@@ -91,6 +91,8 @@ pub struct AiStripView {
     pub setup_hint: Option<String>,
     /// Lines scrolled down into the wrapped summary viewport.
     pub summary_scroll: usize,
+    /// Local pacing alert (cadence / ball / continue vs settle) — always fresh.
+    pub pace_alert: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +106,19 @@ pub struct FactsView {
     pub chat_title: String,
     pub facts: Vec<FactRow>,
     pub selected: usize,
+    pub filter: String,
+    /// Total facts before filter (for "showing x of y").
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DossierView {
+    pub facts: Vec<FactRow>,
+    pub selected: usize,
+    pub draft: String,
+    pub category: String,
+    pub filter: String,
+    pub total: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -235,6 +250,7 @@ pub enum Overlay {
     NewMessage(NewMessageView),
     Help,
     Facts(FactsView),
+    Dossier(DossierView),
     DraftReview(DraftReviewView),
 }
 

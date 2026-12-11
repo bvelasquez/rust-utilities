@@ -7,7 +7,7 @@ use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
     AiStripView, Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, DraftReviewView,
-    FactRow, FactsView,
+    DossierView, FactRow, FactsView,
     NewMessageView, Overlay, ReactionChip, ThreadItem, ThreadView, ViewModel,
 };
 
@@ -93,19 +93,20 @@ pub fn build_view_model_with_ai(
     );
 
     let ai_strip = if state.ai.strip_visible && state.open_chat_guid.is_some() {
-        let show_replies = state.ai.strip_mode == crate::ai::AiStripMode::Brief;
+        let pace_alert = if data.open_messages.is_empty() {
+            None
+        } else {
+            Some(crate::ai::compute_thread_pace(&data.open_messages, now_ms).alert)
+        };
         Some(AiStripView {
             loading: state.ai.loading,
             mode_label: state.ai.strip_mode.label().to_string(),
             summary: state.ai.display_summary().to_string(),
-            suggested_replies: if show_replies {
-                state.ai.suggested_replies.clone()
-            } else {
-                Vec::new()
-            },
+            suggested_replies: state.ai.display_replies().to_vec(),
             error: state.ai.error.clone(),
             setup_hint: ai_setup_hint,
             summary_scroll: state.ai.summary_scroll,
+            pace_alert,
         })
     } else {
         None
@@ -556,7 +557,7 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
             }))
         }
         Some(OverlayState::Help) => Some(Overlay::Help),
-        Some(OverlayState::Facts { selected }) => {
+        Some(OverlayState::Facts { selected, filter }) => {
             let (chat_title, guid) = state
                 .open_chat_guid
                 .as_ref()
@@ -567,7 +568,7 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                         .map(|c| (c.name.clone(), g.clone()))
                 })
                 .unwrap_or_else(|| ("Conversation".into(), String::new()));
-            let facts: Vec<FactRow> = if guid.is_empty() {
+            let all: Vec<FactRow> = if guid.is_empty() {
                 Vec::new()
             } else {
                 crate::ai::load_facts(&guid)
@@ -578,6 +579,13 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                     })
                     .collect()
             };
+            let total = all.len();
+            let facts: Vec<FactRow> = all
+                .into_iter()
+                .filter(|f| {
+                    crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter)
+                })
+                .collect();
             let sel = if facts.is_empty() {
                 0
             } else {
@@ -587,6 +595,49 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 chat_title,
                 facts,
                 selected: sel,
+                filter: filter.clone(),
+                total,
+            }))
+        }
+        Some(OverlayState::Dossier {
+            selected,
+            draft,
+            category,
+            filter,
+        }) => {
+            let all: Vec<FactRow> = crate::ai::load_dossier()
+                .into_iter()
+                .map(|f| FactRow {
+                    text: f.text,
+                    category: match (f.category, f.source) {
+                        (Some(c), crate::ai::DossierSource::Manual) => {
+                            Some(format!("{c} · manual"))
+                        }
+                        (None, crate::ai::DossierSource::Manual) => Some("manual".into()),
+                        (Some(c), _) => Some(c),
+                        (None, _) => None,
+                    },
+                })
+                .collect();
+            let total = all.len();
+            let facts: Vec<FactRow> = all
+                .into_iter()
+                .filter(|f| {
+                    crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter)
+                })
+                .collect();
+            let sel = if facts.is_empty() {
+                0
+            } else {
+                (*selected).min(facts.len().saturating_sub(1))
+            };
+            Some(Overlay::Dossier(DossierView {
+                facts,
+                selected: sel,
+                draft: draft.clone(),
+                category: category.clone(),
+                filter: filter.clone(),
+                total,
             }))
         }
         Some(OverlayState::DraftReview) => {

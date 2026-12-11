@@ -509,8 +509,20 @@ impl GuiApp {
                 if self.state.open_chat_guid.is_none() {
                     actions.push(Action::ShowToast("Open a chat to view facts".into()));
                 } else {
-                    self.state.overlay = Some(OverlayState::Facts { selected: 0 });
+                    self.state.overlay = Some(OverlayState::Facts {
+                        selected: 0,
+                        filter: String::new(),
+                    });
                 }
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::D) {
+                self.state.overlay = Some(OverlayState::Dossier {
+                    selected: 0,
+                    draft: String::new(),
+                    category: String::new(),
+                    filter: String::new(),
+                });
                 return;
             }
             if input.key_pressed(egui::Key::F) {
@@ -540,7 +552,7 @@ impl GuiApp {
                 (egui::Key::Num3, 2),
             ] {
                 if input.key_pressed(key) {
-                    if let Some(text) = self.state.ai.suggested_replies.get(idx).cloned() {
+                    if let Some(text) = self.state.ai.display_replies().get(idx).cloned() {
                         if self.state.ai.strip_visible && !text.is_empty() {
                             actions.push(Action::FillComposer(text));
                         }
@@ -585,13 +597,21 @@ impl GuiApp {
         let down = input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown);
         let up = input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp);
         match self.state.overlay.clone() {
-            Some(OverlayState::Facts { selected }) => {
+            Some(OverlayState::Facts { selected, filter }) => {
                 let n = self
                     .state
                     .open_chat_guid
                     .as_deref()
-                    .map(tm_shell::ai::load_facts)
-                    .map(|f| f.len())
+                    .map(|guid| {
+                        let facts = tm_shell::ai::load_facts(guid);
+                        tm_shell::ai::filter_fact_indices(
+                            &facts,
+                            &filter,
+                            |f| f.text.as_str(),
+                            |f| f.category.as_deref(),
+                        )
+                        .len()
+                    })
                     .unwrap_or(0);
                 let mut next = selected;
                 if down && n > 0 {
@@ -599,11 +619,47 @@ impl GuiApp {
                 } else if up {
                     next = selected.saturating_sub(1);
                 }
-                if let Some(OverlayState::Facts { selected }) = self.state.overlay.as_mut() {
+                if let Some(OverlayState::Facts { selected, .. }) = self.state.overlay.as_mut() {
                     *selected = next;
                 }
                 if input.key_pressed(egui::Key::Enter) {
                     actions.push(Action::CopySelectedFact);
+                }
+            }
+            Some(OverlayState::Dossier {
+                selected, filter, ..
+            }) => {
+                let facts = tm_shell::ai::load_dossier();
+                let n = tm_shell::ai::filter_fact_indices(
+                    &facts,
+                    &filter,
+                    |f| f.text.as_str(),
+                    |f| f.category.as_deref(),
+                )
+                .len();
+                let mut next = selected;
+                if down && n > 0 {
+                    next = (selected + 1).min(n.saturating_sub(1));
+                } else if up {
+                    next = selected.saturating_sub(1);
+                }
+                if let Some(OverlayState::Dossier { selected, .. }) = self.state.overlay.as_mut() {
+                    *selected = next;
+                }
+                if input.key_pressed(egui::Key::Enter) && !input.modifiers.shift {
+                    // Prefer Add when draft has text; otherwise copy.
+                    let has_draft = matches!(
+                        self.state.overlay.as_ref(),
+                        Some(OverlayState::Dossier { draft, .. }) if !draft.trim().is_empty()
+                    );
+                    if has_draft {
+                        actions.push(Action::AddDossierFact);
+                    } else {
+                        actions.push(Action::CopySelectedDossierFact);
+                    }
+                }
+                if input.key_pressed(egui::Key::Delete) {
+                    actions.push(Action::DeleteDossierFact);
                 }
             }
             Some(OverlayState::QuickSwitcher { .. }) => {}
@@ -786,6 +842,9 @@ impl GuiApp {
                     }
                 }
                 Action::CopySelectedFact => self.copy_fact(),
+                Action::CopySelectedDossierFact => self.copy_dossier_fact(),
+                Action::AddDossierFact => self.add_dossier_fact(),
+                Action::DeleteDossierFact => self.delete_dossier_fact(),
             }
         }
         true
@@ -1125,20 +1184,128 @@ impl GuiApp {
     }
 
     fn copy_fact(&mut self) {
-        let Some(OverlayState::Facts { selected }) = self.state.overlay else {
+        let Some(OverlayState::Facts { selected, filter }) = self.state.overlay.as_ref() else {
             return;
         };
         let Some(guid) = self.state.open_chat_guid.as_deref() else {
             return;
         };
         let facts = tm_shell::ai::load_facts(guid);
-        let Some(fact) = facts.get(selected) else {
+        let idxs = tm_shell::ai::filter_fact_indices(
+            &facts,
+            filter,
+            |f| f.text.as_str(),
+            |f| f.category.as_deref(),
+        );
+        let Some(&orig) = idxs.get(*selected) else {
+            self.toast("No fact selected");
+            return;
+        };
+        let Some(fact) = facts.get(orig) else {
             self.toast("No fact selected");
             return;
         };
         match crate::clipboard::copy_text(&fact.text) {
             Ok(()) => self.toast("Fact copied"),
             Err(err) => self.toast(format!("Copy failed: {err}")),
+        }
+    }
+
+    fn copy_dossier_fact(&mut self) {
+        let Some(OverlayState::Dossier {
+            selected, filter, ..
+        }) = self.state.overlay.as_ref()
+        else {
+            return;
+        };
+        let facts = tm_shell::ai::load_dossier();
+        let idxs = tm_shell::ai::filter_fact_indices(
+            &facts,
+            filter,
+            |f| f.text.as_str(),
+            |f| f.category.as_deref(),
+        );
+        let Some(&orig) = idxs.get(*selected) else {
+            self.toast("No dossier fact selected");
+            return;
+        };
+        let Some(fact) = facts.get(orig) else {
+            self.toast("No dossier fact selected");
+            return;
+        };
+        match crate::clipboard::copy_text(&fact.text) {
+            Ok(()) => self.toast("Dossier fact copied"),
+            Err(err) => self.toast(format!("Copy failed: {err}")),
+        }
+    }
+
+    fn add_dossier_fact(&mut self) {
+        let Some(OverlayState::Dossier {
+            draft, category, ..
+        }) = self.state.overlay.as_ref()
+        else {
+            return;
+        };
+        let text = draft.trim().to_string();
+        if text.is_empty() {
+            self.toast("Type a fact first");
+            return;
+        }
+        let cat = category.trim().to_string();
+        let cat = (!cat.is_empty()).then_some(cat);
+        match tm_shell::ai::add_manual_fact(&text, cat, now_ms()) {
+            Ok(_) => {
+                if let Some(OverlayState::Dossier {
+                    draft,
+                    category,
+                    selected,
+                    ..
+                }) = self.state.overlay.as_mut()
+                {
+                    draft.clear();
+                    category.clear();
+                    *selected = 0;
+                }
+                self.toast("Added to dossier");
+            }
+            Err(err) => self.toast(format!("Save failed: {err}")),
+        }
+    }
+
+    fn delete_dossier_fact(&mut self) {
+        let Some(OverlayState::Dossier {
+            selected, filter, ..
+        }) = self.state.overlay.as_ref()
+        else {
+            return;
+        };
+        let facts = tm_shell::ai::load_dossier();
+        let idxs = tm_shell::ai::filter_fact_indices(
+            &facts,
+            filter,
+            |f| f.text.as_str(),
+            |f| f.category.as_deref(),
+        );
+        let Some(&orig) = idxs.get(*selected) else {
+            self.toast("No fact selected");
+            return;
+        };
+        let filter = filter.clone();
+        match tm_shell::ai::delete_fact_at(orig) {
+            Ok(remaining) => {
+                let n = tm_shell::ai::filter_fact_indices(
+                    &remaining,
+                    &filter,
+                    |f| f.text.as_str(),
+                    |f| f.category.as_deref(),
+                )
+                .len();
+                if let Some(OverlayState::Dossier { selected, .. }) = self.state.overlay.as_mut() {
+                    *selected = (*selected).min(n.saturating_sub(1));
+                }
+                self.toast("Removed from dossier");
+            }
+            Err(err) => self.toast(format!("Delete failed: {err}")),
         }
     }
 
@@ -1557,8 +1724,9 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
             match result {
                 Ok(analysis) => {
                     let analysis = tm_shell::ai::normalize_analysis(analysis);
+                    let summary = tm_shell::ai::format_brief_with_timing(&analysis);
                     state.ai.error = None;
-                    state.ai.summary = analysis.summary.clone();
+                    state.ai.summary = summary.clone();
                     state.ai.suggested_replies = analysis.suggested_replies.clone();
                     state.ai.pin_summary_to_end();
                     if let Some(fp) = state.ai.last_fingerprint.clone() {
@@ -1566,7 +1734,7 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
                             &chat_guid,
                             &tm_shell::ai::CachedAnalysis {
                                 fingerprint: fp,
-                                summary: analysis.summary.clone(),
+                                summary,
                                 suggested_replies: analysis.suggested_replies.clone(),
                                 updated_ms: now_ms(),
                             },
@@ -1574,6 +1742,7 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
                     }
                     let _ =
                         tm_shell::ai::merge_and_save_facts(&chat_guid, &analysis.facts, now_ms());
+                    let _ = tm_shell::ai::merge_ai_user_facts(&analysis.user_facts, now_ms());
                 }
                 Err(err) => state.ai.error = Some(err),
             }
@@ -1592,9 +1761,11 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
             state.ai.loading = false;
             match result {
                 Ok(feel) => {
+                    let feel = tm_shell::ai::normalize_feel(feel);
                     let formatted = tm_shell::ai::format_feel(&feel);
                     state.ai.error = None;
                     state.ai.feel_summary = formatted.clone();
+                    state.ai.feel_replies = feel.suggested_replies.clone();
                     state.ai.pin_summary_to_end();
                     if let Some(fp) = state.ai.feel_fingerprint.clone() {
                         let _ = tm_shell::ai::save_feel(
@@ -1602,10 +1773,12 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
                             &tm_shell::ai::CachedFeel {
                                 fingerprint: fp,
                                 summary: formatted,
+                                suggested_replies: feel.suggested_replies.clone(),
                                 updated_ms: now_ms(),
                             },
                         );
                     }
+                    let _ = tm_shell::ai::merge_ai_user_facts(&feel.user_facts, now_ms());
                 }
                 Err(err) => state.ai.error = Some(err),
             }

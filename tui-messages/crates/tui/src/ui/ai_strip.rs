@@ -30,7 +30,8 @@ pub fn ai_strip_row_count(strip: &AiStripView, width: u16) -> u16 {
     let inner_w = width.saturating_sub(2);
     let summary_rows = summary_viewport_rows(strip, inner_w);
     let chip_rows = chip_row_count(strip, inner_w);
-    (2 + summary_rows + chip_rows) as u16
+    let pace_rows = usize::from(strip.pace_alert.as_ref().is_some_and(|s| !s.is_empty()));
+    (2 + pace_rows + summary_rows + chip_rows) as u16
 }
 
 fn summary_text(strip: &AiStripView) -> String {
@@ -49,10 +50,19 @@ fn summary_text(strip: &AiStripView) -> String {
     } else {
         "Open a chat for commentary · a toggles · F facts · scroll wheel for more".into()
     };
-    // Model sometimes returns literal "\n" sequences or CR.
-    raw.replace("\\n", "\n")
+    let body = raw
+        .replace("\\n", "\n")
         .replace("\r\n", "\n")
-        .replace('\r', "\n")
+        .replace('\r', "\n");
+    if let Some(pace) = strip.pace_alert.as_deref().filter(|s| !s.is_empty()) {
+        if body.is_empty() {
+            pace.to_string()
+        } else {
+            format!("{pace}\n\n{body}")
+        }
+    } else {
+        body
+    }
 }
 
 /// True when the strip is showing model commentary (not hint/error/placeholder).

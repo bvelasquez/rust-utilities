@@ -21,6 +21,8 @@ pub struct CachedFeel {
     /// Pre-formatted strip text (direction / climate / their_read / …).
     pub summary: String,
     #[serde(default)]
+    pub suggested_replies: Vec<String>,
+    #[serde(default)]
     pub updated_ms: i64,
 }
 
@@ -92,7 +94,7 @@ mod tests {
     #[test]
     fn roundtrip_and_fingerprint_gate() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("TM_DATA_DIR", dir.path());
+        let _guard = crate::ai::test_env::TmDataDirGuard::set(dir.path());
         let guid = "chat;abc";
         let cached = CachedAnalysis {
             fingerprint: "2:newest".into(),
@@ -107,6 +109,7 @@ mod tests {
         let feel = CachedFeel {
             fingerprint: "2:newest".into(),
             summary: "Climate: warm".into(),
+            suggested_replies: vec!["Hey".into()],
             updated_ms: 42,
         };
         save_feel(guid, &feel).unwrap();
@@ -117,6 +120,5 @@ mod tests {
             "Climate: warm"
         );
         assert!(load_feel_if_fingerprint(guid, "x").is_none());
-        std::env::remove_var("TM_DATA_DIR");
     }
 }

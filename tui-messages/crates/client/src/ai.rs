@@ -9,7 +9,8 @@ use crate::config::AiConfig;
 use crate::error::{ClientError, Result};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Feel + brief can run long on reasoning models once max_tokens is uncapped.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiFact {
@@ -23,8 +24,21 @@ pub struct ThreadAnalysis {
     pub summary: String,
     #[serde(default)]
     pub suggested_replies: Vec<String>,
+    /// Durable facts about the chat / other person.
     #[serde(default)]
     pub facts: Vec<AiFact>,
+    /// Durable facts about Me (the local user) for the personal dossier.
+    #[serde(default)]
+    pub user_facts: Vec<AiFact>,
+    /// Whether the latest open loop likely expects a reply.
+    #[serde(default)]
+    pub needs_reply: bool,
+    /// reply_soon | can_wait | let_settle | their_move | ok
+    #[serde(default)]
+    pub pace: String,
+    /// One-line continue vs settle guidance.
+    #[serde(default)]
+    pub timing_note: String,
 }
 
 /// Interpretive reading of a thread: feel, direction, possible motives.
@@ -42,6 +56,21 @@ pub struct ThreadFeel {
     pub undercurrents: Vec<String>,
     /// How to show up if replying — posture, not a scripted reply.
     pub reply_posture: String,
+    /// Example replies matching the feel (ready to send).
+    #[serde(default)]
+    pub suggested_replies: Vec<String>,
+    /// Durable facts about Me revealed or reinforced in this window.
+    #[serde(default)]
+    pub user_facts: Vec<AiFact>,
+    /// Whether their last move expects a response.
+    #[serde(default)]
+    pub needs_reply: bool,
+    /// reply_soon | can_wait | let_settle | their_move | ok
+    #[serde(default)]
+    pub pace: String,
+    /// Continue vs settle given cadence + reactions.
+    #[serde(default)]
+    pub timing_note: String,
 }
 
 /// Pre-send critique of the composer's draft against the recent thread.
@@ -114,19 +143,40 @@ impl AiClient {
         user_prompt: &str,
     ) -> Result<ThreadAnalysis> {
         let content = self
-            .chat_completion_json(&self.model, system_prompt, user_prompt, None, 0.2)
+            .chat_completion_json(
+                &self.model,
+                system_prompt,
+                user_prompt,
+                CompletionOpts {
+                    max_tokens: None,
+                    temperature: 0.2,
+                    reasoning_effort: None,
+                },
+            )
             .await?;
         parse_analysis_json(&content)
     }
 
     /// Interpretive feel/direction reading (slightly warmer sampling).
+    ///
+    /// No `max_tokens` cap — reasoning models burn budget on thinking and were
+    /// truncating the JSON mid-object (`EOF while parsing`).
     pub async fn analyze_feel(
         &self,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<ThreadFeel> {
         let content = self
-            .chat_completion_json(&self.model, system_prompt, user_prompt, Some(700), 0.45)
+            .chat_completion_json(
+                &self.model,
+                system_prompt,
+                user_prompt,
+                CompletionOpts {
+                    max_tokens: None,
+                    temperature: 0.45,
+                    reasoning_effort: None,
+                },
+            )
             .await?;
         parse_feel_json(&content)
     }
@@ -139,7 +189,16 @@ impl AiClient {
         user_prompt: &str,
     ) -> Result<DraftCritique> {
         let content = self
-            .chat_completion_json(model, system_prompt, user_prompt, Some(220), 0.2)
+            .chat_completion_json(
+                model,
+                system_prompt,
+                user_prompt,
+                CompletionOpts {
+                    max_tokens: Some(220),
+                    temperature: 0.2,
+                    reasoning_effort: Some("low"),
+                },
+            )
             .await?;
         parse_draft_critique_json(&content)
     }
@@ -149,23 +208,24 @@ impl AiClient {
         model: &str,
         system_prompt: &str,
         user_prompt: &str,
-        max_tokens: Option<u32>,
-        temperature: f32,
+        opts: CompletionOpts,
     ) -> Result<String> {
         let url = format!("{}/chat/completions", self.base_url);
         let mut body = json!({
             "model": model,
-            "temperature": temperature,
+            "temperature": opts.temperature,
             "response_format": { "type": "json_object" },
             "messages": [
                 ChatMessage { role: "system".into(), content: system_prompt.into() },
                 ChatMessage { role: "user".into(), content: user_prompt.into() },
             ],
         });
-        if let Some(max) = max_tokens {
+        if let Some(max) = opts.max_tokens {
             body["max_tokens"] = json!(max);
+        }
+        if let Some(effort) = opts.reasoning_effort {
             // Hint for reasoning models on short draft critiques (ignored when unsupported).
-            body["reasoning_effort"] = json!("low");
+            body["reasoning_effort"] = json!(effort);
         }
 
         let resp = self
@@ -191,11 +251,15 @@ impl AiClient {
 
         let parsed: CompletionsResponse =
             serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode(e.to_string()))?;
-        parsed
+        let content = parsed
             .choices
             .first()
             .and_then(|c| c.message.content.clone())
-            .ok_or_else(|| ClientError::Decode("AI response missing content".into()))
+            .ok_or_else(|| ClientError::Decode("AI response missing content".into()))?;
+        if content.trim().is_empty() {
+            return Err(ClientError::Decode("AI response empty content".into()));
+        }
+        Ok(content)
     }
 }
 
@@ -211,17 +275,33 @@ pub fn parse_analysis_json(raw: &str) -> Result<ThreadAnalysis> {
         .take(3)
         .collect();
     let facts = extract_facts(value.get("facts"));
+    let user_facts = extract_facts(value.get("user_facts"));
 
     Ok(ThreadAnalysis {
         summary,
         suggested_replies,
         facts,
+        user_facts,
+        needs_reply: extract_bool(&value, "needs_reply"),
+        pace: normalize_pace(&extract_field_text(&value, "pace")),
+        timing_note: extract_field_text(&value, "timing_note"),
     })
 }
 
+struct CompletionOpts {
+    max_tokens: Option<u32>,
+    temperature: f32,
+    reasoning_effort: Option<&'static str>,
+}
+
 pub fn parse_feel_json(raw: &str) -> Result<ThreadFeel> {
-    let value: serde_json::Value = serde_json::from_str(strip_json_fences(raw))
-        .map_err(|e| ClientError::Decode(format!("AI feel JSON: {e}")))?;
+    let stripped = strip_json_fences(raw);
+    let value: serde_json::Value = serde_json::from_str(stripped).map_err(|e| {
+        let preview: String = stripped.chars().rev().take(80).collect::<String>().chars().rev().collect();
+        ClientError::Decode(format!(
+            "AI feel JSON: {e} (ends with …{preview})"
+        ))
+    })?;
 
     Ok(ThreadFeel {
         direction: extract_field_text(&value, "direction"),
@@ -232,7 +312,39 @@ pub fn parse_feel_json(raw: &str) -> Result<ThreadFeel> {
             .take(6)
             .collect(),
         reply_posture: extract_field_text(&value, "reply_posture"),
+        suggested_replies: extract_string_list(value.get("suggested_replies"))
+            .into_iter()
+            .take(3)
+            .collect(),
+        user_facts: extract_facts(value.get("user_facts")),
+        needs_reply: extract_bool(&value, "needs_reply"),
+        pace: normalize_pace(&extract_field_text(&value, "pace")),
+        timing_note: extract_field_text(&value, "timing_note"),
     })
+}
+
+fn extract_bool(value: &serde_json::Value, key: &str) -> bool {
+    match value.get(key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1")
+        }
+        Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+fn normalize_pace(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase().replace('-', "_").replace(' ', "_");
+    match s.as_str() {
+        "reply_soon" | "replysoon" => "reply_soon".into(),
+        "can_wait" | "canwait" => "can_wait".into(),
+        "let_settle" | "letsettle" | "settle" => "let_settle".into(),
+        "their_move" | "theirmove" | "waiting" => "their_move".into(),
+        "ok" | "okay" | "fine" => "ok".into(),
+        other if other.is_empty() => String::new(),
+        other => other.to_string(),
+    }
 }
 
 fn extract_field_text(value: &serde_json::Value, key: &str) -> String {
@@ -443,12 +555,16 @@ mod tests {
             "climate": "Warm but a little guarded.",
             "their_read": "* Likely testing whether you still care\\n* Soft bid for attention",
             "undercurrents": ["Might be lonely without saying so"],
-            "reply_posture": "Match warmth; avoid interrogating."
+            "reply_posture": "Match warmth; avoid interrogating.",
+            "suggested_replies": ["Been thinking about you too", "How's your week going?"],
+            "user_facts": [{"text": "Prefers short check-ins", "category": "style"}]
         }"#;
         let f = parse_feel_json(raw).unwrap();
         assert!(f.direction.contains("closeness"));
         assert!(f.climate.contains("Warm"));
         assert_eq!(f.undercurrents.len(), 1);
         assert!(f.reply_posture.contains("warmth"));
+        assert_eq!(f.suggested_replies.len(), 2);
+        assert_eq!(f.user_facts.len(), 1);
     }
 }

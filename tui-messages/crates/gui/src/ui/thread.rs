@@ -201,11 +201,25 @@ fn header(
             {
                 state.overlay = Some(tm_shell::OverlayState::Help);
             }
-            if tool_button(ui, "Facts", theme)
-                .on_hover_text("Saved facts for this chat (F)")
+            if tool_button(ui, "Them", theme)
+                .on_hover_text("Recipient facts for this chat (Shift+F)")
                 .clicked()
             {
-                state.overlay = Some(tm_shell::OverlayState::Facts { selected: 0 });
+                state.overlay = Some(tm_shell::OverlayState::Facts {
+                    selected: 0,
+                    filter: String::new(),
+                });
+            }
+            if tool_button(ui, "Me", theme)
+                .on_hover_text("Your dossier — facts about you only (Shift+D)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Dossier {
+                    selected: 0,
+                    draft: String::new(),
+                    category: String::new(),
+                    filter: String::new(),
+                });
             }
             let feel_on = state.ai.strip_visible
                 && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
@@ -550,6 +564,10 @@ fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> V
                     ui.label(RichText::new(loading).size(13.0).color(theme.muted));
                 }
             });
+            if let Some(pace) = strip.pace_alert.as_deref() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(pace).size(12.5).color(theme.warn));
+            }
             ui.add_space(6.0);
 
             // Dock suggestion chips first so the summary ScrollArea can't eat their space.

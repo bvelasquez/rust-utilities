@@ -12,7 +12,21 @@ pub enum OverlayState {
     QuickSwitcher { query: String, selected: usize },
     NewMessage { to_input: String, selected: usize },
     Help,
-    Facts { selected: usize },
+    Facts {
+        selected: usize,
+        /// Filter query (matches text + category).
+        filter: String,
+    },
+    /// Global "Me" dossier — AI + manually curated user facts.
+    Dossier {
+        selected: usize,
+        /// Draft line for adding a fact.
+        draft: String,
+        /// Optional category for the draft.
+        category: String,
+        /// Filter query (matches text + category).
+        filter: String,
+    },
     /// Pre-send draft critique (Ctrl-G); content lives on `AppState.ai.draft_review`.
     DraftReview,
     /// Server-backed message search (Ctrl-F); hits live on `AppState.message_search`.

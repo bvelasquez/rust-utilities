@@ -7,7 +7,7 @@ use tm_shell::{Action, AppState, OverlayState};
 use crate::theme::Theme;
 
 use super::helpers::{data_row, keybind_footer, modal_card};
-use super::one_line;
+use crate::ui::one_line;
 
 const HELP: &str = "\
 j / k or arrows    move in the list or the thread
@@ -19,7 +19,8 @@ Ctrl+V             paste text, or attach a screenshot from the clipboard
 /                  focus chat-list filter
 Ctrl+F             search messages (server, fuzzy)
 f                  favorite the selection
-F                  open facts for the open chat
+Shift+F            recipient (Them) facts for this chat
+Shift+D            Me dossier — your facts only (add / copy / delete)
 n                  cycle noise filter (all / hide / only)
 a                  brief AI strip (analyze when turning on)
 e                  feel / direction reading
@@ -51,8 +52,11 @@ pub fn show_overlays(
             draw_draft(ui, state, theme, &mut actions);
             keybind_footer(ui, "Apply writes the rewrite into the composer", theme);
         }),
-        OverlayState::Facts { selected } => modal_card(ctx, "Facts", theme, |ui| {
-            draw_facts(ui, state, selected, theme, &mut actions);
+        OverlayState::Facts { .. } => modal_card(ctx, "Them · recipient facts", theme, |ui| {
+            draw_facts(ui, state, theme, &mut actions);
+        }),
+        OverlayState::Dossier { .. } => modal_card(ctx, "Me · your dossier", theme, |ui| {
+            draw_dossier(ui, state, theme, &mut actions);
         }),
         OverlayState::QuickSwitcher { .. } => modal_card(ctx, "Jump to chat", theme, |ui| {
             draw_switcher(ui, state, chats, theme, &mut actions);
@@ -187,54 +191,271 @@ fn draw_draft(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Ac
     }
 }
 
-fn draw_facts(
-    ui: &mut Ui,
-    state: &mut AppState,
-    selected: usize,
-    theme: &Theme,
-    actions: &mut Vec<Action>,
-) {
+/// Fixed row height for virtualized fact lists (category + text + margins).
+const FACT_ROW_HEIGHT: f32 = 56.0;
+
+fn draw_facts(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<Action>) {
     let Some(guid) = state.open_chat_guid.clone() else {
         ui.label(RichText::new("Open a chat first").color(theme.muted));
         return;
     };
     let facts = tm_shell::ai::load_facts(&guid);
-    if facts.is_empty() {
-        ui.label(
-            RichText::new("No saved facts for this chat yet. Run AI analysis.").color(theme.muted),
-        );
-        return;
-    }
-    let selected = selected.min(facts.len().saturating_sub(1));
-    if let Some(OverlayState::Facts { selected: slot }) = state.overlay.as_mut() {
-        *slot = selected;
-    }
-    // Fill the resizable window height (footer stays docked).
+    let filter = match state.overlay.as_ref() {
+        Some(OverlayState::Facts { filter, .. }) => filter.clone(),
+        _ => String::new(),
+    };
+    let filtered: Vec<(usize, &tm_shell::ai::FactRecord)> = facts
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter)
+        })
+        .map(|(i, f)| (i, f))
+        .collect();
+
     egui::TopBottomPanel::bottom("facts_footer")
         .resizable(false)
         .frame(egui::Frame::NONE)
         .show_inside(ui, |ui| {
-            keybind_footer(ui, "Click a fact to copy · drag edges to resize", theme);
+            keybind_footer(
+                ui,
+                "Click copies · type to filter · j/k move · drag edges to resize",
+                theme,
+            );
         });
+
+    egui::TopBottomPanel::top("facts_filter")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            let Some(OverlayState::Facts {
+                filter, selected, ..
+            }) = state.overlay.as_mut()
+            else {
+                return;
+            };
+            let before = filter.clone();
+            let resp = ui.add(
+                TextEdit::singleline(filter)
+                    .id(egui::Id::new("facts-filter"))
+                    .hint_text("Filter facts…")
+                    .desired_width(f32::INFINITY),
+            );
+            if *filter != before {
+                *selected = 0;
+            }
+            if facts.is_empty() && !resp.has_focus() {
+                // keep layout
+            }
+            ui.add_space(4.0);
+            let shown = filtered.len();
+            let total = facts.len();
+            ui.label(
+                RichText::new(if filter.trim().is_empty() {
+                    format!("{total} facts")
+                } else {
+                    format!("Showing {shown} of {total}")
+                })
+                .size(12.0)
+                .color(theme.muted),
+            );
+            ui.add_space(4.0);
+            ui.separator();
+        });
+
+    if facts.is_empty() {
+        ui.label(
+            RichText::new(
+                "No recipient facts yet. Run Brief analysis — only facts about them land here.",
+            )
+            .color(theme.muted),
+        );
+        return;
+    }
+    if filtered.is_empty() {
+        ui.label(RichText::new("No facts match this filter.").color(theme.muted));
+        return;
+    }
+
+    let selected = match state.overlay.as_ref() {
+        Some(OverlayState::Facts { selected, .. }) => {
+            (*selected).min(filtered.len().saturating_sub(1))
+        }
+        _ => 0,
+    };
+    if let Some(OverlayState::Facts { selected: slot, .. }) = state.overlay.as_mut() {
+        *slot = selected;
+    }
+
     ScrollArea::vertical()
         .id_salt("facts-list")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for (i, fact) in facts.iter().enumerate() {
-                let response = data_row(ui, ("fact", i), i == selected, theme, |ui| {
+        .show_rows(ui, FACT_ROW_HEIGHT, filtered.len(), |ui, row_range| {
+            for row in row_range {
+                let (orig_i, fact) = filtered[row];
+                let response = data_row(ui, ("fact", orig_i), row == selected, theme, |ui| {
+                    ui.set_min_height(FACT_ROW_HEIGHT - 16.0);
                     if let Some(cat) = fact.category.as_deref() {
                         ui.label(RichText::new(cat).small().color(theme.accent));
                     }
-                    ui.label(&fact.text);
+                    ui.label(one_line(&fact.text, 160));
                 });
                 if response.clicked() {
-                    if let Some(OverlayState::Facts { selected: slot }) = state.overlay.as_mut() {
-                        *slot = i;
+                    if let Some(OverlayState::Facts { selected: slot, .. }) =
+                        state.overlay.as_mut()
+                    {
+                        *slot = row;
                     }
                     actions.push(Action::CopySelectedFact);
                 }
             }
-            ui.add_space(8.0);
+        });
+}
+
+fn draw_dossier(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<Action>) {
+    let facts = tm_shell::ai::load_dossier();
+    let filter = match state.overlay.as_ref() {
+        Some(OverlayState::Dossier { filter, .. }) => filter.clone(),
+        _ => String::new(),
+    };
+    let filtered: Vec<(usize, &tm_shell::ai::DossierFact)> = facts
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter)
+        })
+        .map(|(i, f)| (i, f))
+        .collect();
+
+    egui::TopBottomPanel::bottom("dossier_footer")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            keybind_footer(
+                ui,
+                "Enter adds · click copies · Del deletes · filter above list",
+                theme,
+            );
+        });
+
+    egui::TopBottomPanel::top("dossier_add")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "Only facts about you. Kept separate from recipient facts. Used for AI replies and sharing.",
+                )
+                .size(12.5)
+                .color(theme.muted),
+            );
+            ui.add_space(6.0);
+            let (draft, category, filter, selected) = match state.overlay.as_mut() {
+                Some(OverlayState::Dossier {
+                    draft,
+                    category,
+                    filter,
+                    selected,
+                    ..
+                }) => (draft, category, filter, selected),
+                _ => return,
+            };
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(category)
+                        .id(egui::Id::new("dossier-cat"))
+                        .hint_text("category")
+                        .desired_width(100.0),
+                );
+                let resp = ui.add(
+                    TextEdit::singleline(draft)
+                        .id(egui::Id::new("dossier-draft"))
+                        .hint_text("Add a fact about you…")
+                        .desired_width(ui.available_width() - 72.0),
+                );
+                if ui.button("Add").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    actions.push(Action::AddDossierFact);
+                }
+            });
+            ui.add_space(6.0);
+            let before = filter.clone();
+            ui.add(
+                TextEdit::singleline(filter)
+                    .id(egui::Id::new("dossier-filter"))
+                    .hint_text("Filter dossier…")
+                    .desired_width(f32::INFINITY),
+            );
+            if *filter != before {
+                *selected = 0;
+            }
+            ui.add_space(4.0);
+            let shown = filtered.len();
+            let total = facts.len();
+            ui.label(
+                RichText::new(if filter.trim().is_empty() {
+                    format!("{total} facts")
+                } else {
+                    format!("Showing {shown} of {total}")
+                })
+                .size(12.0)
+                .color(theme.muted),
+            );
+            ui.add_space(4.0);
+            ui.separator();
+        });
+
+    if facts.is_empty() {
+        ui.label(
+            RichText::new("Empty for now. Add manually, or run Brief/Feel analysis.")
+                .color(theme.muted),
+        );
+        return;
+    }
+    if filtered.is_empty() {
+        ui.label(RichText::new("No facts match this filter.").color(theme.muted));
+        return;
+    }
+
+    let selected = match state.overlay.as_ref() {
+        Some(OverlayState::Dossier { selected, .. }) => {
+            (*selected).min(filtered.len().saturating_sub(1))
+        }
+        _ => 0,
+    };
+    if let Some(OverlayState::Dossier { selected: slot, .. }) = state.overlay.as_mut() {
+        *slot = selected;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("dossier-list")
+        .auto_shrink([false, false])
+        .show_rows(ui, FACT_ROW_HEIGHT, filtered.len(), |ui, row_range| {
+            for row in row_range {
+                let (orig_i, fact) = filtered[row];
+                let response = data_row(ui, ("dossier", orig_i), row == selected, theme, |ui| {
+                    ui.set_min_height(FACT_ROW_HEIGHT - 16.0);
+                    let label = match (fact.category.as_deref(), fact.source) {
+                        (Some(c), tm_shell::ai::DossierSource::Manual) => {
+                            format!("{c} · manual")
+                        }
+                        (None, tm_shell::ai::DossierSource::Manual) => "manual".into(),
+                        (Some(c), _) => c.to_string(),
+                        (None, _) => "ai".into(),
+                    };
+                    ui.label(RichText::new(label).small().color(theme.accent));
+                    ui.label(one_line(&fact.text, 160));
+                });
+                if response.clicked() {
+                    if let Some(OverlayState::Dossier { selected: slot, .. }) =
+                        state.overlay.as_mut()
+                    {
+                        *slot = row;
+                    }
+                    actions.push(Action::CopySelectedDossierFact);
+                }
+            }
         });
 }
 

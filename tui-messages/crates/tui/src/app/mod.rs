@@ -420,7 +420,7 @@ async fn handle_mouse_event(
                 }
             }
             ui::HitTarget::AiReplyChip { index } => {
-                if let Some(text) = state.ai.suggested_replies.get(index).cloned() {
+                if let Some(text) = state.ai.display_replies().get(index).cloned() {
                     actions.push(Action::FillComposer(text));
                     changed = true;
                 }
@@ -626,6 +626,14 @@ async fn execute_actions(
             }
             Action::CopySelectedFact => {
                 copy_selected_fact(state);
+            }
+            Action::CopySelectedDossierFact
+            | Action::AddDossierFact
+            | Action::DeleteDossierFact => {
+                state.toast = Some((
+                    "Me dossier editing is in tm-gui (Me / Shift+D)".into(),
+                    now_ms() + TOAST_MS,
+                ));
             }
             Action::OpenSearchHit { .. } => {
                 state.toast = Some((
@@ -851,8 +859,9 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
             match result {
                 Ok(analysis) => {
                     let analysis = ai::normalize_analysis(analysis.clone());
+                    let summary = ai::format_brief_with_timing(&analysis);
                     state.ai.error = None;
-                    state.ai.summary = analysis.summary.clone();
+                    state.ai.summary = summary.clone();
                     state.ai.suggested_replies = analysis.suggested_replies.clone();
                     // Chronological beats; keep the newest visible after each refresh.
                     state.ai.pin_summary_to_end();
@@ -861,13 +870,14 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
                             chat_guid,
                             &ai::CachedAnalysis {
                                 fingerprint: fp.clone(),
-                                summary: analysis.summary.clone(),
+                                summary,
                                 suggested_replies: analysis.suggested_replies.clone(),
                                 updated_ms: now_ms(),
                             },
                         );
                     }
                     let _ = ai::merge_and_save_facts(chat_guid, &analysis.facts, now_ms());
+                    let _ = ai::merge_ai_user_facts(&analysis.user_facts, now_ms());
                 }
                 Err(e) => {
                     state.ai.error = Some(e.clone());
@@ -888,9 +898,11 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
             state.ai.loading = false;
             match result {
                 Ok(feel) => {
-                    let formatted = ai::format_feel(feel);
+                    let feel = ai::normalize_feel(feel.clone());
+                    let formatted = ai::format_feel(&feel);
                     state.ai.error = None;
                     state.ai.feel_summary = formatted.clone();
+                    state.ai.feel_replies = feel.suggested_replies.clone();
                     state.ai.pin_summary_to_end();
                     if let Some(ref fp) = state.ai.feel_fingerprint {
                         let _ = ai::save_feel(
@@ -898,10 +910,12 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
                             &ai::CachedFeel {
                                 fingerprint: fp.clone(),
                                 summary: formatted,
+                                suggested_replies: feel.suggested_replies.clone(),
                                 updated_ms: now_ms(),
                             },
                         );
                     }
+                    let _ = ai::merge_ai_user_facts(&feel.user_facts, now_ms());
                 }
                 Err(e) => {
                     state.ai.error = Some(e.clone());
@@ -1217,14 +1231,24 @@ fn spawn_draft_critique(
 }
 
 fn copy_selected_fact(state: &mut AppState) {
-    let Some(OverlayState::Facts { selected }) = state.overlay.as_ref() else {
+    let Some(OverlayState::Facts { selected, filter }) = state.overlay.as_ref() else {
         return;
     };
     let Some(guid) = state.open_chat_guid.as_deref() else {
         return;
     };
     let facts = ai::load_facts(guid);
-    let Some(fact) = facts.get(*selected) else {
+    let idxs = ai::filter_fact_indices(
+        &facts,
+        filter,
+        |f| f.text.as_str(),
+        |f| f.category.as_deref(),
+    );
+    let Some(&orig) = idxs.get(*selected) else {
+        state.toast = Some(("No fact selected".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    let Some(fact) = facts.get(orig) else {
         state.toast = Some(("No fact selected".into(), now_ms() + TOAST_MS));
         return;
     };
