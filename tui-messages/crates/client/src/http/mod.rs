@@ -246,13 +246,50 @@ impl Client {
         let attachment_id = self.upload_attachment(path).await?;
         let client_id = uuid_v4_simple();
         let body = SendRequest {
-            client_id,
+            client_id: client_id.clone(),
             chat_guid: Some(chat_guid.to_string()),
             to: None,
             text: String::new(),
             attachment_id: Some(attachment_id),
         };
-        self.send(&body).await
+        let queued = self.send(&body).await?;
+        // Wait briefly for AppleScript so callers don't toast "sent" on a silent fail.
+        self.await_outbox_outcome(&client_id, queued).await
+    }
+
+    async fn await_outbox_outcome(
+        &self,
+        client_id: &str,
+        initial: OutboxItem,
+    ) -> Result<OutboxItem> {
+        use tm_proto::OutboxState;
+        let mut item = initial;
+        for _ in 0..50 {
+            match item.state {
+                OutboxState::Sent | OutboxState::Confirmed => return Ok(item),
+                OutboxState::Failed => {
+                    let reason = item
+                        .error
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Messages did not accept the attachment".into());
+                    // Not a transport failure — keep the Messages reason intact for the toast.
+                    return Err(ClientError::Api(tm_proto::ApiError::new(
+                        tm_proto::ErrorCode::BadRequest,
+                        reason,
+                    )));
+                }
+                OutboxState::Queued | OutboxState::Sending => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            // Poll errors are soft: the send is already queued on the Mac.
+            match self.outbox(client_id).await {
+                Ok(Some(next)) => item = next,
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        Ok(item)
     }
 
     pub async fn send(&self, body: &SendRequest) -> Result<OutboxItem> {

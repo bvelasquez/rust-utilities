@@ -71,6 +71,8 @@ unicode-segmentation = "1"
 fuzzy-matcher = "0.3"
 ratatui-textarea = "0.9"
 serde_yaml = "0.9"
+# No wayland-data-control: GNOME/Mutter lacks wlr-data-control; that feature only
+# warns and falls back to X11. tm-gui uses wl-paste for Wayland image/text paste.
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 ratatui-image = { version = "12.0", default-features = false, features = ["crossterm"] }
@@ -78,6 +80,11 @@ ratatui-image = { version = "12.0", default-features = false, features = ["cross
 http-body-util = "0.1"
 assert_cmd = "2"
 predicates = "3"
+
+# Flameshot / image-only Ctrl+V: upstream swallows the key when text MIME is missing.
+# Patched to re-emit Key::V so tm-gui can attach the screenshot (see vendor/egui-winit).
+[patch.crates-io]
+egui-winit = { path = "vendor/egui-winit" }
 
 [profile.release]
 strip = "symbols"

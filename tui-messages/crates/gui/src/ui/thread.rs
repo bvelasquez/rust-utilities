@@ -696,6 +696,19 @@ fn show_composer(
                 }
                 if ui
                     .add_enabled(
+                        vm.composer.enabled && state.open_chat_guid.is_some(),
+                        egui::Button::new(RichText::new("Paste").color(theme.text))
+                            .fill(theme.surface)
+                            .stroke(Stroke::new(1.0_f32, theme.hairline))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .on_hover_text("Ctrl+V — paste text or a screenshot from the clipboard")
+                    .clicked()
+                {
+                    actions.push(Action::PasteClipboard);
+                }
+                if ui
+                    .add_enabled(
                         vm.composer.enabled,
                         egui::Button::new(RichText::new("Critique").color(theme.text))
                             .fill(theme.surface)
@@ -720,9 +733,11 @@ fn show_composer(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Enter send · Shift+Enter newline · drop files")
-                            .size(11.0)
-                            .color(theme.muted),
+                        RichText::new(
+                            "Enter send · Shift+Enter newline · Ctrl+V paste/screenshot",
+                        )
+                        .size(11.0)
+                        .color(theme.muted),
                     );
                 });
             });

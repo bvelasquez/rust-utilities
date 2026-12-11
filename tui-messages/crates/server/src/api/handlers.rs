@@ -453,13 +453,9 @@ pub async fn post_messages(
         if aid.is_empty() || aid.contains('/') || aid.contains("..") {
             return Err(bad_request("invalid attachment_id"));
         }
-        let path = crate::config::default_data_dir()
-            .join("attachments")
-            .join("staging")
-            .join(aid);
-        if !path.is_file() {
-            return Err(not_found("staged attachment not found; upload first"));
-        }
+        let path = materialize_staged_attachment(aid)
+            .await
+            .map_err(|_| not_found("staged attachment not found; upload first"))?;
         Some(path.to_string_lossy().into_owned())
     } else {
         None
@@ -561,17 +557,51 @@ pub async fn post_attachment(
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|_| unavailable("cannot create staging dir"))?;
+    // Keep a UUID blob for lookup, plus a named copy so AppleScript/Messages
+    // sees a real extension (extensionless staging files often "send" as nothing).
     let path = dir.join(&id);
     tokio::fs::write(&path, &body)
         .await
         .map_err(|_| unavailable("cannot write staged attachment"))?;
     let meta_path = dir.join(format!("{id}.name"));
     let _ = tokio::fs::write(&meta_path, name.as_bytes()).await;
+    let named = dir.join(format!("{id}_{name}"));
+    let _ = tokio::fs::write(&named, &body).await;
     Ok(Json(UploadAttachmentResponse {
         id,
         name,
         size: body.len() as u64,
     }))
+}
+
+/// Prefer `staging/{id}_{original_name}` so Messages gets a file with an extension.
+async fn materialize_staged_attachment(aid: &str) -> Result<std::path::PathBuf, ()> {
+    let dir = crate::config::default_data_dir()
+        .join("attachments")
+        .join("staging");
+    let blob = dir.join(aid);
+    if !blob.is_file() {
+        return Err(());
+    }
+    let raw_name = tokio::fs::read_to_string(dir.join(format!("{aid}.name")))
+        .await
+        .unwrap_or_else(|_| "upload.bin".into());
+    let mut name = sanitize_filename(raw_name.trim());
+    if name.is_empty() {
+        name = "upload.bin".into();
+    }
+    if std::path::Path::new(&name).extension().is_none() {
+        name = format!("{name}.bin");
+    }
+    let named = dir.join(format!("{aid}_{name}"));
+    if named.is_file() {
+        return Ok(named);
+    }
+    match tokio::fs::copy(&blob, &named).await {
+        Ok(_) => Ok(named),
+        // Fall back to the UUID blob rather than failing the send entirely.
+        Err(_) => Ok(blob),
+    }
 }
 
 /// `GET /v1/attachments/{id}` — stream a Messages attachment file (path-jailed).

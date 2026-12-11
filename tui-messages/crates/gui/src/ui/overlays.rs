@@ -15,6 +15,7 @@ Enter              open the highlighted chat
 Enter              send (composer)
 Shift+Enter        new line in composer
 Attach / drop      attach a file to the open chat
+Ctrl+V             paste text, or attach a screenshot from the clipboard
 /                  focus search
 f                  favorite the selection
 a                  analyze the open chat

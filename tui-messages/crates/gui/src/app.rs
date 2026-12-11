@@ -391,6 +391,14 @@ impl GuiApp {
                 actions.push(Action::Refresh);
                 return;
             }
+            // Own paste so Flameshot / image clipboard can attach (egui only does text).
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::V) {
+                input
+                    .events
+                    .retain(|e| !matches!(e, egui::Event::Paste(_)));
+                actions.push(Action::PasteClipboard);
+                return;
+            }
 
             if self.state.overlay.is_some() {
                 self.overlay_keys(input, &mut actions);
@@ -606,8 +614,14 @@ impl GuiApp {
                 Action::CopySelectedMessage => self.copy_selected(true),
                 Action::CopySelectedMessageFull => self.copy_selected(false),
                 Action::NudgeThreadSelection { delta } => self.nudge_thread(delta),
-                Action::PasteClipboard => match crate::clipboard::paste_text() {
-                    Ok(text) if !text.is_empty() => {
+                Action::PasteClipboard => match crate::clipboard::paste_payload() {
+                    Ok(crate::clipboard::PastePayload::Image(path)) => {
+                        self.send_attachment_file_cleanup(
+                            path.display().to_string(),
+                            true,
+                        );
+                    }
+                    Ok(crate::clipboard::PastePayload::Text(text)) => {
                         tm_shell::state::composer_edit::insert_paste(
                             &mut self.state.composer_text,
                             &mut self.state.composer_cursor,
@@ -616,7 +630,6 @@ impl GuiApp {
                         self.state.focus = Focus::Composer;
                         self.focus_composer = true;
                     }
-                    Ok(_) => self.toast("Clipboard empty"),
                     Err(err) => self.toast(err),
                 },
                 Action::FillComposer(text) => {
@@ -693,8 +706,15 @@ impl GuiApp {
     }
 
     fn send_attachment_file(&mut self, path: String) {
+        self.send_attachment_file_cleanup(path, false);
+    }
+
+    fn send_attachment_file_cleanup(&mut self, path: String, cleanup: bool) {
         let Some(chat) = self.state.open_chat_guid.clone() else {
             self.toast("Open a chat to attach a file");
+            if cleanup {
+                let _ = std::fs::remove_file(path.trim().trim_matches('"'));
+            }
             return;
         };
         let path = std::path::PathBuf::from(path.trim().trim_matches('"'));
@@ -702,18 +722,45 @@ impl GuiApp {
             self.toast(format!("not a file: {}", path.display()));
             return;
         }
-        self.toast("Uploading attachment…");
+        self.toast(if cleanup {
+            "Uploading screenshot…"
+        } else {
+            "Uploading attachment…"
+        });
         let client = self.bridge.client.clone();
         let sync = Arc::clone(&self.bridge.sync);
         let tx = self.inbox_tx.clone();
         self.rt.spawn(async move {
             let msg = match client.upload_and_send_file(&chat, &path).await {
-                Ok(_) => {
+                Ok(item) => {
                     sync.request_refresh();
-                    "Attachment queued".to_string()
+                    use tm_proto::OutboxState;
+                    match item.state {
+                        OutboxState::Sent | OutboxState::Confirmed => {
+                            if cleanup {
+                                "Screenshot sent".to_string()
+                            } else {
+                                "Attachment sent".to_string()
+                            }
+                        }
+                        OutboxState::Failed => format!(
+                            "attach failed: {}",
+                            item.error.unwrap_or_else(|| "unknown".into())
+                        ),
+                        _ => {
+                            if cleanup {
+                                "Screenshot queued…".to_string()
+                            } else {
+                                "Attachment queued…".to_string()
+                            }
+                        }
+                    }
                 }
-                Err(err) => format!("attach failed: {err}"),
+                Err(err) => format!("attach failed: {}", attach_err_text(&err)),
             };
+            if cleanup {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
             let _ = tx.send(Inbox::Toast(msg));
         });
     }
@@ -1260,6 +1307,14 @@ fn color_image(img: &DynamicImage, max_edge: u32) -> egui::ColorImage {
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
     )
+}
+
+fn attach_err_text(err: &tm_client::ClientError) -> String {
+    match err {
+        tm_client::ClientError::Network(msg) => msg.clone(),
+        tm_client::ClientError::Api(api) => api.error.message.clone(),
+        other => other.user_message(),
+    }
 }
 
 fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {

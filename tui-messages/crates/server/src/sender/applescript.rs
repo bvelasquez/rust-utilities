@@ -27,10 +27,11 @@ pub const SEND_TO_BUDDY: &str = r#"on run {handleId, bodyText}
 end run"#;
 
 /// Send a file to an existing chat (spike: `spike/send_file.applescript`).
+/// `as alias` makes Messages resolve the POSIX path more reliably (esp. staged uploads).
 pub const SEND_FILE_TO_CHAT: &str = r#"on run {chatGuid, filePath}
 	tell application "Messages"
 		set targetChat to chat id chatGuid
-		set theFile to POSIX file filePath
+		set theFile to (POSIX file filePath) as alias
 		send theFile to targetChat
 	end tell
 	return "ok"
@@ -41,7 +42,7 @@ pub const SEND_FILE_TO_BUDDY: &str = r#"on run {handleId, filePath}
 	tell application "Messages"
 		set svc to 1st service whose service type = iMessage
 		set p to participant handleId of svc
-		set theFile to POSIX file filePath
+		set theFile to (POSIX file filePath) as alias
 		send theFile to p
 	end tell
 	return "ok"
