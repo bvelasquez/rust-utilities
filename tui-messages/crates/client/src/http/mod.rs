@@ -221,6 +221,12 @@ impl Client {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "upload.bin".into());
+        tracing::info!(
+            path = %path.display(),
+            name = %name,
+            bytes = bytes.len(),
+            "upload_attachment: posting"
+        );
         let url = self.v1("attachments")?;
         let req = self
             .with_bearer(self.http.post(url))
@@ -229,11 +235,16 @@ impl Client {
             .timeout(std::time::Duration::from_secs(120))
             .body(bytes);
         let resp = req.send().await.map_err(map_reqwest)?;
+        let status = resp.status();
         #[derive(serde::Deserialize)]
         struct Uploaded {
             id: String,
         }
-        let uploaded: Uploaded = self.decode(resp).await?;
+        let uploaded: Uploaded = self.decode(resp).await.map_err(|e| {
+            tracing::warn!(%status, error = %e, "upload_attachment: decode/HTTP failed");
+            e
+        })?;
+        tracing::info!(id = %uploaded.id, %status, "upload_attachment: ok");
         Ok(uploaded.id)
     }
 
@@ -243,16 +254,40 @@ impl Client {
         chat_guid: &str,
         path: &std::path::Path,
     ) -> Result<OutboxItem> {
-        let attachment_id = self.upload_attachment(path).await?;
+        tracing::info!(
+            chat_guid = %chat_guid,
+            path = %path.display(),
+            exists = path.is_file(),
+            "upload_and_send_file: start"
+        );
+        let attachment_id = self.upload_attachment(path).await.map_err(|e| {
+            tracing::warn!(error = %e, "upload_and_send_file: upload failed");
+            e
+        })?;
         let client_id = uuid_v4_simple();
         let body = SendRequest {
             client_id: client_id.clone(),
             chat_guid: Some(chat_guid.to_string()),
             to: None,
             text: String::new(),
-            attachment_id: Some(attachment_id),
+            attachment_id: Some(attachment_id.clone()),
         };
-        let queued = self.send(&body).await?;
+        tracing::info!(
+            %client_id,
+            %attachment_id,
+            chat_guid = %chat_guid,
+            "upload_and_send_file: enqueueing send"
+        );
+        let queued = self.send(&body).await.map_err(|e| {
+            tracing::warn!(%client_id, error = %e, "upload_and_send_file: enqueue failed");
+            e
+        })?;
+        tracing::info!(
+            %client_id,
+            state = ?queued.state,
+            error = ?queued.error,
+            "upload_and_send_file: queued; awaiting outbox"
+        );
         // Wait briefly for AppleScript so callers don't toast "sent" on a silent fail.
         self.await_outbox_outcome(&client_id, queued).await
     }
@@ -264,15 +299,34 @@ impl Client {
     ) -> Result<OutboxItem> {
         use tm_proto::OutboxState;
         let mut item = initial;
-        for _ in 0..50 {
+        for attempt in 0..50 {
+            tracing::debug!(
+                %client_id,
+                attempt,
+                state = ?item.state,
+                error = ?item.error,
+                chat_guid = ?item.chat_guid,
+                attachment_path = ?item.attachment_path,
+                "await_outbox_outcome: poll"
+            );
             match item.state {
-                OutboxState::Sent | OutboxState::Confirmed => return Ok(item),
+                OutboxState::Sent | OutboxState::Confirmed => {
+                    tracing::info!(%client_id, state = ?item.state, "await_outbox_outcome: success");
+                    return Ok(item);
+                }
                 OutboxState::Failed => {
                     let reason = item
                         .error
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| "Messages did not accept the attachment".into());
+                    tracing::warn!(
+                        %client_id,
+                        %reason,
+                        chat_guid = ?item.chat_guid,
+                        attachment_path = ?item.attachment_path,
+                        "await_outbox_outcome: failed"
+                    );
                     // Not a transport failure — keep the Messages reason intact for the toast.
                     return Err(ClientError::Api(tm_proto::ApiError::new(
                         tm_proto::ErrorCode::BadRequest,
@@ -285,10 +339,22 @@ impl Client {
             // Poll errors are soft: the send is already queued on the Mac.
             match self.outbox(client_id).await {
                 Ok(Some(next)) => item = next,
-                Ok(None) => break,
-                Err(_) => continue,
+                Ok(None) => {
+                    tracing::warn!(%client_id, "await_outbox_outcome: outbox item disappeared");
+                    break;
+                }
+                Err(err) => {
+                    tracing::debug!(%client_id, error = %err, "await_outbox_outcome: poll err");
+                    continue;
+                }
             }
         }
+        tracing::warn!(
+            %client_id,
+            state = ?item.state,
+            error = ?item.error,
+            "await_outbox_outcome: timed out still pending"
+        );
         Ok(item)
     }
 

@@ -122,19 +122,44 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
 
     let send_result = if let Some(ref path) = item.attachment_path {
         let p = std::path::PathBuf::from(path);
+        let path_exists = p.is_file();
+        let path_len = std::fs::metadata(&p).ok().map(|m| m.len());
         // Prefer buddy/handle for 1:1 file sends — more reliable than `chat id`
         // on recent macOS. Fall back to chat guid (groups / if handle unknown).
         let primary = file_send_target(&store, &target).await;
+        tracing::info!(
+            client_id = %client_id,
+            target = ?target,
+            primary = ?primary,
+            path = %p.display(),
+            path_exists,
+            path_len,
+            "file send: starting"
+        );
         let first = sender.send_file(&primary, &p).await;
         match first {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                tracing::info!(client_id = %client_id, via = ?primary, "file send: ok");
+                Ok(())
+            }
             Err(err) if primary != target => {
                 tracing::warn!(
                     client_id = %client_id,
                     error = %err,
+                    primary = ?primary,
                     "file send via handle failed; retrying chat id"
                 );
-                sender.send_file(&target, &p).await
+                let second = sender.send_file(&target, &p).await;
+                if let Err(ref e2) = second {
+                    tracing::warn!(
+                        client_id = %client_id,
+                        first = %err,
+                        second = %e2,
+                        target = ?target,
+                        "file send: both handle and chat id failed"
+                    );
+                }
+                second
             }
             Err(SendError::ChatNotFound) => {
                 if let Some(handle) = peer_handle_for_file_send(&store, &target).await {
@@ -147,6 +172,11 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
                         .send_file(&SendTarget::Handle(handle), &p)
                         .await
                 } else {
+                    tracing::warn!(
+                        client_id = %client_id,
+                        target = ?target,
+                        "file send: chat not found and no peer handle to retry"
+                    );
                     Err(SendError::ChatNotFound)
                 }
             }
@@ -165,7 +195,13 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
             .await;
         }
         Err(err) => {
-            let msg = err.user_message();
+            // Include Debug + target so the client toast/logs show usable detail.
+            let msg = format!(
+                "{}; debug={err:?}; target={target:?}; path={}",
+                err.user_message(),
+                item.attachment_path.as_deref().unwrap_or("-")
+            );
+            tracing::warn!(client_id = %client_id, %msg, "send failed");
             fail_item(&store, &client_id, &msg).await;
         }
     }

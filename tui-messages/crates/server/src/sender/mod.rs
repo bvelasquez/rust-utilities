@@ -132,6 +132,12 @@ impl Sender for AppleScriptSender {
             // (entitled home-relative path) or the send fails / misreports.
             let staged = stage_attachment_for_messages(src)?;
             let staged_str = staged.to_string_lossy().into_owned();
+            tracing::info!(
+                target = ?target,
+                src = %path_str,
+                staged = %staged_str,
+                "AppleScriptSender: staged attachment for Messages sandbox"
+            );
             let (script, args) = applescript::script_args_file(&target, &staged_str);
             let result = applescript::run_applescript_send(script, &args, &target).await;
             // Keep the staged file briefly so Messages can finish reading it.

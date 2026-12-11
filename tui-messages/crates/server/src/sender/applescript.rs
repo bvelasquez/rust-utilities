@@ -200,11 +200,17 @@ async fn run_once(script: &str, args: &[String], target: &SendTarget) -> Result<
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(classify_osascript_failure(
-        output.status.code(),
-        &stderr,
-        target,
-    ))
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let code = output.status.code();
+    tracing::warn!(
+        ?code,
+        target = ?target,
+        args = ?args,
+        %stderr,
+        %stdout,
+        "osascript send failed"
+    );
+    Err(classify_osascript_failure(code, &stderr, target))
 }
 
 #[cfg(target_os = "macos")]

@@ -722,6 +722,15 @@ impl GuiApp {
             self.toast(format!("not a file: {}", path.display()));
             return;
         }
+        let meta = std::fs::metadata(&path).ok();
+        let bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        tracing::info!(
+            chat = %chat,
+            path = %path.display(),
+            bytes,
+            cleanup,
+            "gui: attach start"
+        );
         self.toast(if cleanup {
             "Uploading screenshot…"
         } else {
@@ -735,6 +744,15 @@ impl GuiApp {
                 Ok(item) => {
                     sync.request_refresh();
                     use tm_proto::OutboxState;
+                    tracing::info!(
+                        chat = %chat,
+                        client_id = %item.client_id,
+                        state = ?item.state,
+                        error = ?item.error,
+                        outbox_chat = ?item.chat_guid,
+                        attachment_path = ?item.attachment_path,
+                        "gui: attach outbox result"
+                    );
                     match item.state {
                         OutboxState::Sent | OutboxState::Confirmed => {
                             if cleanup {
@@ -747,16 +765,26 @@ impl GuiApp {
                             "attach failed: {}",
                             item.error.unwrap_or_else(|| "unknown".into())
                         ),
-                        _ => {
+                        other => {
                             if cleanup {
-                                "Screenshot queued…".to_string()
+                                format!("Screenshot queued ({other:?})…")
                             } else {
-                                "Attachment queued…".to_string()
+                                format!("Attachment queued ({other:?})…")
                             }
                         }
                     }
                 }
-                Err(err) => format!("attach failed: {}", attach_err_text(&err)),
+                Err(err) => {
+                    let text = attach_err_text(&err);
+                    tracing::warn!(
+                        chat = %chat,
+                        path = %path.display(),
+                        error = %err,
+                        text = %text,
+                        "gui: attach failed"
+                    );
+                    format!("attach failed: {text}")
+                }
             };
             if cleanup {
                 let _ = tokio::fs::remove_file(&path).await;
