@@ -1,0 +1,217 @@
+use egui::{RichText, ScrollArea, TextEdit, Ui};
+
+use tm_proto::Chat;
+use tm_shell::state::overlay::quick_switcher_results;
+use tm_shell::{Action, AppState, OverlayState};
+
+use crate::theme::Theme;
+
+use super::helpers::{data_row, keybind_footer, modal_card};
+use super::one_line;
+
+const HELP: &str = "\
+j / k or arrows    move in the list or the thread
+Enter              open the highlighted chat
+Enter              send (composer)
+Shift+Enter        new line in composer
+Attach / drop      attach a file to the open chat
+/                  focus search
+f                  favorite the selection
+a                  analyze the open chat
+Ctrl-G             critique the draft
+Ctrl-K             quick switcher
+y                  copy the selected message
+Tab                cycle list, thread, composer
+Esc                close overlay, clear search, or return to the list
+q q                quit
+";
+
+pub fn show_overlays(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    chats: &[Chat],
+    theme: &Theme,
+) -> Vec<Action> {
+    let Some(overlay) = state.overlay.clone() else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    let dismiss = match overlay {
+        OverlayState::Help => modal_card(ctx, "Keyboard shortcuts", theme, |ui| {
+            ui.label(RichText::new(HELP).size(13.0));
+            keybind_footer(ui, "Esc closes", theme);
+        }),
+        OverlayState::DraftReview => modal_card(ctx, "Draft review", theme, |ui| {
+            draw_draft(ui, state, theme, &mut actions);
+            keybind_footer(ui, "Apply writes the rewrite into the composer", theme);
+        }),
+        OverlayState::Facts { selected } => modal_card(ctx, "Facts", theme, |ui| {
+            draw_facts(ui, state, selected, theme, &mut actions);
+        }),
+        OverlayState::QuickSwitcher { .. } => modal_card(ctx, "Jump to chat", theme, |ui| {
+            draw_switcher(ui, state, chats, theme, &mut actions);
+        }),
+        OverlayState::NewMessage { .. } => modal_card(ctx, "New message", theme, |ui| {
+            ui.label(
+                RichText::new("Starting a brand-new thread is still in the terminal client.")
+                    .size(13.5),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Open an existing chat from the list, or press Ctrl-K to jump.")
+                    .color(theme.muted),
+            );
+        }),
+    };
+    if dismiss {
+        state.overlay = None;
+    }
+    actions
+}
+
+fn draw_draft(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
+    let review = &state.ai.draft_review;
+    if !review.model.is_empty() {
+        ui.label(RichText::new(&review.model).small().color(theme.muted));
+    }
+    if review.loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Reading the draft…");
+        });
+        return;
+    }
+    if let Some(err) = review.error.as_deref() {
+        ui.label(RichText::new(err).color(theme.err));
+        return;
+    }
+    if let Some(score) = review.score {
+        let fit = if review.fit.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", review.fit)
+        };
+        ui.label(RichText::new(format!("Score {score}/10{fit}")).strong());
+    }
+    if !review.summary.is_empty() {
+        ui.label(&review.summary);
+    }
+    for issue in &review.issues {
+        ui.label(RichText::new(format!("• {issue}")).color(theme.warn));
+    }
+    if let Some(rewrite) = review.rewrite.as_deref() {
+        ui.separator();
+        ui.label(RichText::new("Rewrite").small().color(theme.muted));
+        ui.label(rewrite);
+        if ui.button("Apply rewrite").clicked() {
+            actions.push(Action::ApplyDraftRewrite);
+        }
+    }
+}
+
+fn draw_facts(
+    ui: &mut Ui,
+    state: &mut AppState,
+    selected: usize,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let Some(guid) = state.open_chat_guid.clone() else {
+        ui.label(RichText::new("Open a chat first").color(theme.muted));
+        return;
+    };
+    let facts = tm_shell::ai::load_facts(&guid);
+    if facts.is_empty() {
+        ui.label(
+            RichText::new("No saved facts for this chat yet. Run AI analysis.").color(theme.muted),
+        );
+        return;
+    }
+    let selected = selected.min(facts.len().saturating_sub(1));
+    if let Some(OverlayState::Facts { selected: slot }) = state.overlay.as_mut() {
+        *slot = selected;
+    }
+    // Fill the resizable window height (footer stays docked).
+    egui::TopBottomPanel::bottom("facts_footer")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            keybind_footer(ui, "Click a fact to copy · drag edges to resize", theme);
+        });
+    ScrollArea::vertical()
+        .id_salt("facts-list")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (i, fact) in facts.iter().enumerate() {
+                let response = data_row(ui, ("fact", i), i == selected, theme, |ui| {
+                    if let Some(cat) = fact.category.as_deref() {
+                        ui.label(RichText::new(cat).small().color(theme.accent));
+                    }
+                    ui.label(&fact.text);
+                });
+                if response.clicked() {
+                    if let Some(OverlayState::Facts { selected: slot }) = state.overlay.as_mut() {
+                        *slot = i;
+                    }
+                    actions.push(Action::CopySelectedFact);
+                }
+            }
+            ui.add_space(8.0);
+        });
+}
+
+fn draw_switcher(
+    ui: &mut Ui,
+    state: &mut AppState,
+    chats: &[Chat],
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let Some(OverlayState::QuickSwitcher { query, selected }) = state.overlay.as_mut() else {
+        return;
+    };
+    ui.add(
+        TextEdit::singleline(query)
+            .id(egui::Id::new("switcher-query"))
+            .hint_text("Filter chats")
+            .desired_width(f32::INFINITY),
+    );
+    let query_owned = query.clone();
+    let mut selected_idx = *selected;
+    let picker = quick_switcher_results(chats, &query_owned, 20);
+    if picker.results.is_empty() {
+        ui.label(RichText::new("No matches").color(theme.muted));
+        return;
+    }
+    if selected_idx >= picker.results.len() {
+        selected_idx = 0;
+    }
+    if let Some(OverlayState::QuickSwitcher { selected, .. }) = state.overlay.as_mut() {
+        *selected = selected_idx;
+    }
+    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        for (i, item) in picker.results.iter().enumerate() {
+            let response = data_row(ui, ("pick", i), i == selected_idx, theme, |ui| {
+                ui.label(RichText::new(one_line(&item.title, 48)).strong());
+                ui.label(
+                    RichText::new(one_line(&item.subtitle, 48))
+                        .small()
+                        .color(theme.muted),
+                );
+            });
+            if response.clicked() {
+                if let Some(guid) = item.chat_guid.clone() {
+                    actions.push(Action::OpenChat(guid));
+                    state.overlay = None;
+                    state.focus = tm_shell::Focus::Thread;
+                } else if let Some(handle) = item.handle.clone() {
+                    state.draft_to = Some(handle);
+                    state.open_chat_guid = None;
+                    state.overlay = None;
+                    state.focus = tm_shell::Focus::Composer;
+                }
+            }
+        }
+    });
+    keybind_footer(ui, "Click a row to open", theme);
+}

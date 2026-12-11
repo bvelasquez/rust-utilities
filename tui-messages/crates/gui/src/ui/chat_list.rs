@@ -1,0 +1,177 @@
+use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui};
+
+use tm_shell::{Action, AppState, Focus, ViewModel};
+
+use crate::theme::Theme;
+use crate::time::format_relative;
+
+use super::helpers::{data_row, ghost_button, section_header, unread_pill};
+use super::one_line;
+
+pub fn show_chat_list(
+    ui: &mut Ui,
+    vm: &ViewModel,
+    state: &mut AppState,
+    theme: &Theme,
+    focus_filter: &mut bool,
+    scroll_selected: bool,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Messages")
+                .strong()
+                .size(20.0)
+                .color(theme.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ghost_button(ui, "?", theme)
+                .on_hover_text("Keyboard shortcuts")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Help);
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0_f32, theme.hairline))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            let filter = TextEdit::singleline(&mut state.chat_filter)
+                .id(egui::Id::new("chat-filter"))
+                .hint_text("Search chats")
+                .frame(false)
+                .desired_width(f32::INFINITY);
+            let filter_resp = ui.add(filter);
+            if *focus_filter {
+                filter_resp.request_focus();
+                *focus_filter = false;
+            }
+            if filter_resp.changed() {
+                state.list_cursor = 0;
+            }
+        });
+    ui.add_space(6.0);
+
+    if vm.chats.is_empty() {
+        ui.add_space(28.0);
+        ui.vertical_centered(|ui| {
+            let (title, hint) = if state.chat_filter.trim().is_empty() {
+                (
+                    "No conversations yet",
+                    "Pair with your Mac, then wait for the first sync.",
+                )
+            } else {
+                (
+                    "No matches",
+                    "Try another search, or clear the filter with Esc.",
+                )
+            };
+            ui.label(RichText::new(title).strong().color(theme.text));
+            ui.add_space(4.0);
+            ui.label(RichText::new(hint).small().color(theme.muted));
+        });
+        return actions;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("chat-list")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (i, row) in vm.chats.iter().enumerate() {
+                if vm.favorite_count == 0 && i == 0 {
+                    section_header(ui, "Chats", theme);
+                } else if i == 0 && vm.favorite_count > 0 {
+                    section_header(ui, "Favorites", theme);
+                } else if vm.favorite_count > 0 && i == vm.favorite_count {
+                    section_header(ui, "Chats", theme);
+                }
+
+                let selected = vm.selected_chat == Some(i);
+                let response = data_row(ui, ("chat", i), selected, theme, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        avatar(ui, &row.title, theme);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let mut title = row.title.clone();
+                                if row.favorited {
+                                    title = format!("★ {title}");
+                                }
+                                ui.label(
+                                    RichText::new(one_line(&title, 26))
+                                        .strong()
+                                        .size(14.0)
+                                        .color(theme.text),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let when = format_relative(row.last_activity_ms, vm.now_ms);
+                                        if !when.is_empty() {
+                                            ui.label(
+                                                RichText::new(when)
+                                                    .size(11.0)
+                                                    .color(theme.muted),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                let prefix = if row.preview_from_me { "You: " } else { "" };
+                                let preview = format!("{prefix}{}", row.preview);
+                                ui.label(
+                                    RichText::new(one_line(&preview, 40))
+                                        .size(12.5)
+                                        .color(theme.muted),
+                                );
+                                if row.unread > 0 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            unread_pill(ui, row.unread, theme);
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                    });
+                });
+                if response.clicked() {
+                    state.list_cursor = i;
+                    state.selected_chat_guid = Some(row.guid.clone());
+                    state.focus = Focus::Thread;
+                    actions.push(Action::OpenChat(row.guid.clone()));
+                }
+                if scroll_selected && selected {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
+            }
+            ui.add_space(8.0);
+        });
+    actions
+}
+
+fn avatar(ui: &mut Ui, title: &str, theme: &Theme) {
+    let initial = title
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "#".into());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 18.0, theme.avatar_fill(title));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        egui::FontId::proportional(14.0),
+        theme.accent_fg,
+    );
+}

@@ -6,8 +6,9 @@ use super::app_state::{AppState, OverlayState};
 use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
-    Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, NewMessageView, Overlay,
-    ReactionChip, ThreadItem, ThreadView, ViewModel,
+    AiStripView, Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, DraftReviewView,
+    FactRow, FactsView,
+    NewMessageView, Overlay, ReactionChip, ThreadItem, ThreadView, ViewModel,
 };
 
 pub fn build_view_model(
@@ -17,15 +18,32 @@ pub fn build_view_model(
     utc_offset_secs: i32,
     unicode: bool,
 ) -> ViewModel {
+    build_view_model_with_ai(state, data, now_ms, utc_offset_secs, unicode, None, false)
+}
+
+/// Build the frame view model, optionally attaching AI strip / credential state.
+pub fn build_view_model_with_ai(
+    state: &AppState,
+    data: &DataSnapshot,
+    now_ms: i64,
+    utc_offset_secs: i32,
+    unicode: bool,
+    ai_setup_hint: Option<String>,
+    ai_configured: bool,
+) -> ViewModel {
     let mut chats: Vec<ChatRow> = data
         .chats
         .iter()
         .filter(|c| {
             super::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
         })
-        .map(chat_row)
+        .map(|c| {
+            let unread = state.effective_unread(&c.guid, c.last_activity_ms, c.unread_count);
+            chat_row(c, state.is_favorite(&c.guid), unread)
+        })
         .collect();
-    chats.sort_by_key(|c| std::cmp::Reverse(c.last_activity_ms));
+    sort_chats_favorites_first(&mut chats);
+    let favorite_count = chats.iter().filter(|c| c.favorited).count();
 
     let selected_chat = state
         .selected_chat_guid
@@ -37,7 +55,7 @@ pub fn build_view_model(
             Some(state.list_cursor.min(chats.len().saturating_sub(1)))
         });
 
-    let thread = state.open_chat_guid.as_ref().and_then(|guid| {
+    let mut thread = state.open_chat_guid.as_ref().and_then(|guid| {
         let chat = data.chats.iter().find(|c| &c.guid == guid)?;
         Some(build_thread(
             chat,
@@ -51,6 +69,9 @@ pub fn build_view_model(
             state.noise_filter,
         ))
     });
+    if let Some(ref mut t) = thread {
+        apply_image_thumbs(t, &state.images);
+    }
 
     let composer = ComposerView {
         text: state.composer_text.clone(),
@@ -71,6 +92,19 @@ pub fn build_view_model(
         },
     );
 
+    let ai_strip = if state.ai.strip_visible && state.open_chat_guid.is_some() {
+        Some(AiStripView {
+            loading: state.ai.loading,
+            summary: state.ai.summary.clone(),
+            suggested_replies: state.ai.suggested_replies.clone(),
+            error: state.ai.error.clone(),
+            setup_hint: ai_setup_hint,
+            summary_scroll: state.ai.summary_scroll,
+        })
+    } else {
+        None
+    };
+
     ViewModel {
         connection: map_connection(&data.status),
         chats,
@@ -86,7 +120,19 @@ pub fn build_view_model(
         now_ms,
         toast,
         unicode,
+        favorite_count,
+        ai_strip,
+        ai_configured,
     }
+}
+
+/// Favorites first (by activity), then the rest by activity DESC.
+pub fn sort_chats_favorites_first(chats: &mut [ChatRow]) {
+    chats.sort_by(|a, b| match (a.favorited, b.favorited) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => b.last_activity_ms.cmp(&a.last_activity_ms),
+    });
 }
 
 fn map_connection(st: &SyncStatus) -> ConnectionStatus {
@@ -117,7 +163,7 @@ fn map_connection(st: &SyncStatus) -> ConnectionStatus {
     }
 }
 
-fn chat_row(c: &Chat) -> ChatRow {
+fn chat_row(c: &Chat, favorited: bool, unread: u32) -> ChatRow {
     let preview_from_me = c.last_message.as_ref().is_some_and(|p| p.is_from_me);
     let preview = c
         .last_message
@@ -130,11 +176,13 @@ fn chat_row(c: &Chat) -> ChatRow {
         preview,
         preview_from_me,
         last_activity_ms: c.last_activity_ms,
-        unread: c.unread_count,
+        unread,
         is_group: matches!(c.kind, tm_proto::model::ChatKind::Group),
+        favorited,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_thread(
     chat: &Chat,
     messages: &[Message],
@@ -216,6 +264,12 @@ fn build_thread(
             reactions: vec![],
             attachment_ids: vec![],
             attachment_label: None,
+            attachment_mime: None,
+            attachment_name: None,
+            attachment_is_image: false,
+            image_thumb: None,
+            image_loading: false,
+            image_pixel_slot: false,
         }));
     }
 
@@ -290,6 +344,12 @@ fn local_day_bucket(sent_ms: i64, offset_secs: i32) -> i64 {
 
 fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String) -> Bubble {
     let attachment_label = attachment_display_label(msg);
+    let attachment_mime = msg.attachments.first().and_then(|a| a.mime.clone());
+    let attachment_name = msg.attachments.first().and_then(|a| a.name.clone());
+    let attachment_is_image = crate::media::looks_like_image(
+        attachment_mime.as_deref(),
+        attachment_name.as_deref(),
+    );
     let text = if msg.retracted {
         "[message unsent]".into()
     } else if msg.text.trim().is_empty() {
@@ -316,6 +376,12 @@ fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String)
         reactions: aggregate_reactions(&msg.reactions),
         attachment_ids: msg.attachments.iter().map(|a| a.id.clone()).collect(),
         attachment_label,
+        attachment_mime,
+        attachment_name,
+        attachment_is_image,
+        image_thumb: None,
+        image_loading: false,
+        image_pixel_slot: false,
     }
 }
 
@@ -327,11 +393,77 @@ fn attachment_display_label(msg: &Message) -> Option<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("file");
     let mime = a.mime.as_deref().unwrap_or("");
-    if mime.starts_with("image/") {
+    if mime.starts_with("image/")
+        || crate::media::looks_like_image(a.mime.as_deref(), a.name.as_deref())
+    {
         Some(format!("[Image: {name}]"))
     } else {
         Some(format!("[File: {name}]"))
     }
+}
+
+fn apply_image_thumbs(thread: &mut ThreadView, images: &crate::media::ImageCache) {
+    use crate::media::ThumbStatus;
+    let selected = thread.selected_item_index;
+    for (idx, item) in thread.items.iter_mut().enumerate() {
+        let ThreadItem::Bubble(b) = item else {
+            continue;
+        };
+        b.image_pixel_slot = false;
+        if !b.attachment_is_image {
+            continue;
+        }
+        let Some(id) = b.attachment_ids.first() else {
+            continue;
+        };
+        match images.get(id) {
+            Some(ThumbStatus::Ready(ready)) => {
+                b.image_loading = false;
+                // Only the selected image bubble gets a large preview.
+                if selected == Some(idx) {
+                    b.image_thumb = Some(ready.preview.clone());
+                } else {
+                    b.image_thumb = None;
+                }
+            }
+            Some(ThumbStatus::Pending) => {
+                b.image_loading = selected == Some(idx);
+                b.image_thumb = None;
+            }
+            Some(ThumbStatus::Failed(_)) => {
+                b.image_loading = false;
+                b.image_thumb = None;
+            }
+            None => {
+                b.image_thumb = None;
+            }
+        }
+    }
+}
+
+/// Mark the selected image bubble as a pixel-protocol slot (Kitty/Sixel/iTerm).
+/// Returns `(attachment_id, image)` when a ready selected image should bind graphics.
+pub fn selected_image_for_graphics(
+    thread: &mut ThreadView,
+    images: &crate::media::ImageCache,
+) -> Option<(String, std::sync::Arc<image::DynamicImage>)> {
+    use crate::media::{placeholder_preview_slot, ThumbStatus};
+    let idx = thread.selected_item_index?;
+    let ThreadItem::Bubble(b) = thread.items.get_mut(idx)? else {
+        return None;
+    };
+    if !b.attachment_is_image {
+        return None;
+    }
+    let id = b.attachment_ids.first()?.clone();
+    let ThumbStatus::Ready(ready) = images.get(&id)? else {
+        return None;
+    };
+    // Reserve layout with a blank braille-sized slot; pixel protocol paints over it.
+    b.image_thumb = Some(placeholder_preview_slot());
+    b.image_pixel_slot = true;
+    b.image_loading = false;
+    Some((id, std::sync::Arc::clone(&ready.image)))
 }
 
 fn aggregate_reactions(reactions: &[tm_proto::Reaction]) -> Vec<ReactionChip> {
@@ -418,6 +550,52 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
             }))
         }
         Some(OverlayState::Help) => Some(Overlay::Help),
+        Some(OverlayState::Facts { selected }) => {
+            let (chat_title, guid) = state
+                .open_chat_guid
+                .as_ref()
+                .and_then(|g| {
+                    data.chats
+                        .iter()
+                        .find(|c| &c.guid == g)
+                        .map(|c| (c.name.clone(), g.clone()))
+                })
+                .unwrap_or_else(|| ("Conversation".into(), String::new()));
+            let facts: Vec<FactRow> = if guid.is_empty() {
+                Vec::new()
+            } else {
+                crate::ai::load_facts(&guid)
+                    .into_iter()
+                    .map(|f| FactRow {
+                        text: f.text,
+                        category: f.category,
+                    })
+                    .collect()
+            };
+            let sel = if facts.is_empty() {
+                0
+            } else {
+                (*selected).min(facts.len().saturating_sub(1))
+            };
+            Some(Overlay::Facts(FactsView {
+                chat_title,
+                facts,
+                selected: sel,
+            }))
+        }
+        Some(OverlayState::DraftReview) => {
+            let d = &state.ai.draft_review;
+            Some(Overlay::DraftReview(DraftReviewView {
+                loading: d.loading,
+                score: d.score,
+                fit: d.fit.clone(),
+                summary: d.summary.clone(),
+                issues: d.issues.clone(),
+                rewrite: d.rewrite.clone(),
+                error: d.error.clone(),
+                model: d.model.clone(),
+            }))
+        }
         None => None,
     }
 }
@@ -579,5 +757,75 @@ mod tests {
         let vm = build_view_model(&state, &data, 0, 0, true);
         assert_eq!(vm.chats.len(), 1);
         assert_eq!(vm.chats[0].title, "Bob");
+    }
+
+    #[test]
+    fn open_chat_clears_unread_badge() {
+        let mut state = AppState::default();
+        let data = DataSnapshot {
+            chats: vec![chat_direct()],
+            ..Default::default()
+        };
+        let before = build_view_model(&state, &data, 0, 0, true);
+        assert_eq!(before.chats[0].unread, 1);
+
+        state.open_chat_guid = Some("c1".into());
+        state.mark_chat_viewed("c1", 100);
+        let open = build_view_model(&state, &data, 0, 0, true);
+        assert_eq!(open.chats[0].unread, 0);
+
+        state.open_chat_guid = None;
+        let after = build_view_model(&state, &data, 0, 0, true);
+        assert_eq!(after.chats[0].unread, 0);
+
+        let mut newer = chat_direct();
+        newer.last_activity_ms = 200;
+        newer.unread_count = 1;
+        let data2 = DataSnapshot {
+            chats: vec![newer],
+            ..Default::default()
+        };
+        let fresh = build_view_model(&state, &data2, 0, 0, true);
+        assert_eq!(fresh.chats[0].unread, 1);
+    }
+
+    #[test]
+    fn favorites_sort_before_recent() {
+        let mut state = AppState::default();
+        state.favorite_guids = vec!["1".into()];
+        let data = DataSnapshot {
+            chats: vec![
+                Chat {
+                    guid: "1".into(),
+                    kind: ChatKind::Direct,
+                    name: "Old Fav".into(),
+                    group_name: None,
+                    service: "iMessage".into(),
+                    participants: vec![],
+                    last_message: None,
+                    last_activity_ms: 10,
+                    unread_count: 0,
+                    archived: false,
+                },
+                Chat {
+                    guid: "2".into(),
+                    kind: ChatKind::Direct,
+                    name: "New".into(),
+                    group_name: None,
+                    service: "iMessage".into(),
+                    participants: vec![],
+                    last_message: None,
+                    last_activity_ms: 999,
+                    unread_count: 0,
+                    archived: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let vm = build_view_model(&state, &data, 0, 0, true);
+        assert_eq!(vm.chats[0].guid, "1");
+        assert!(vm.chats[0].favorited);
+        assert_eq!(vm.favorite_count, 1);
+        assert_eq!(vm.chats[1].guid, "2");
     }
 }

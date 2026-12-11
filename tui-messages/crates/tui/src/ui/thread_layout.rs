@@ -18,6 +18,11 @@ pub enum ThreadLineKind {
         is_from_me: bool,
         line_index: usize,
     },
+    /// One row of a halfblock image thumbnail.
+    ImageRow {
+        is_from_me: bool,
+        row_index: usize,
+    },
     BubbleTime {
         is_from_me: bool,
     },
@@ -118,12 +123,19 @@ impl<'a> ThreadLayoutCtx<'a> {
             n += 1;
         }
         let mw = self.wrap_width();
-        let body = if b.text.is_empty() {
-            " "
-        } else {
-            b.text.as_str()
-        };
-        n += wrap_line_count(body, mw);
+        if let Some(ref thumb) = b.image_thumb {
+            n += thumb.rows.len();
+        } else if b.image_loading {
+            n += 1;
+        }
+        if bubble_shows_text_body(b) {
+            let body = if b.text.is_empty() {
+                " "
+            } else {
+                b.text.as_str()
+            };
+            n += wrap_line_count(body, mw);
+        }
         n += 1; // time
         if b.is_from_me {
             let status = bubble_status_text(&self.glyphs, &b.status);
@@ -243,20 +255,44 @@ impl<'a> ThreadLayoutCtx<'a> {
         }
 
         let mw = self.wrap_width();
-        let body = if b.text.is_empty() {
-            " "
-        } else {
-            b.text.as_str()
-        };
-        for (li, line) in wrap_lines(body, mw).into_iter().enumerate() {
+        if let Some(ref thumb) = b.image_thumb {
+            for (ri, _) in thumb.rows.iter().enumerate() {
+                out.push(ThreadLine {
+                    kind: ThreadLineKind::ImageRow {
+                        is_from_me: b.is_from_me,
+                        row_index: ri,
+                    },
+                    text: String::new(),
+                    item_index,
+                });
+            }
+        } else if b.image_loading {
             out.push(ThreadLine {
                 kind: ThreadLineKind::BubbleLine {
                     is_from_me: b.is_from_me,
-                    line_index: li,
+                    line_index: 0,
                 },
-                text: line,
+                text: "Loading image…".into(),
                 item_index,
             });
+        }
+
+        if bubble_shows_text_body(b) {
+            let body = if b.text.is_empty() {
+                " "
+            } else {
+                b.text.as_str()
+            };
+            for (li, line) in wrap_lines(body, mw).into_iter().enumerate() {
+                out.push(ThreadLine {
+                    kind: ThreadLineKind::BubbleLine {
+                        is_from_me: b.is_from_me,
+                        line_index: li,
+                    },
+                    text: line,
+                    item_index,
+                });
+            }
         }
 
         let mut time = format_clock(b.sent_ms, self.offset_secs, ClockFormat::H24);
@@ -315,6 +351,15 @@ impl<'a> ThreadLayoutCtx<'a> {
         }
 
         out
+    }
+}
+
+/// Whether to render the bubble's text body (skip label-only when a thumb is shown).
+fn bubble_shows_text_body(b: &Bubble) -> bool {
+    if b.image_thumb.is_some() || b.image_loading {
+        !b.text.is_empty() && b.attachment_label.as_deref() != Some(b.text.as_str())
+    } else {
+        true
     }
 }
 

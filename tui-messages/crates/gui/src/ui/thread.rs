@@ -1,0 +1,789 @@
+use std::collections::HashMap;
+
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui};
+
+use tm_shell::media::ThumbStatus;
+use tm_shell::{Action, AppState, Bubble, BubbleStatus, Focus, ThreadItem, ViewModel};
+
+use crate::persist::GuiLayout;
+use crate::theme::Theme;
+use crate::time::{format_clock, format_day};
+
+use super::helpers::{ghost_button, hairline};
+use super::one_line;
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_thread(
+    ui: &mut Ui,
+    vm: &ViewModel,
+    state: &mut AppState,
+    theme: &Theme,
+    textures: &HashMap<String, egui::TextureHandle>,
+    scroll_selected: bool,
+    focus_composer: &mut bool,
+    layout: &mut GuiLayout,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let Some(thread) = vm.thread.as_ref() else {
+        ui.centered_and_justified(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Select a conversation")
+                        .size(16.0)
+                        .strong()
+                        .color(theme.text),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Pick a chat on the left, or press Ctrl-K to jump.")
+                        .size(12.5)
+                        .color(theme.muted),
+                );
+            });
+        });
+        return actions;
+    };
+
+    header(
+        ui,
+        thread.title.as_str(),
+        thread.subtitle.as_str(),
+        state,
+        theme,
+        &mut actions,
+    );
+    hairline(ui, theme);
+
+    // Dock composer (and AI) to the bottom first so buttons never clip under the status bar.
+    egui::TopBottomPanel::bottom("composer_dock")
+        .resizable(false)
+        .frame(Frame::NONE)
+        .show_inside(ui, |ui| {
+            // Gap between AI strip (panel above) and composer.
+            if vm.ai_strip.is_some() {
+                ui.add_space(12.0);
+            }
+            actions.extend(show_composer(ui, vm, state, theme, focus_composer));
+        });
+
+    if vm.ai_strip.is_some() {
+        let ai_resp = egui::TopBottomPanel::bottom("ai_dock")
+            .resizable(true)
+            .default_height(layout.ai_height)
+            .min_height(110.0)
+            .max_height(420.0)
+            .frame(Frame::NONE)
+            .show_inside(ui, |ui| {
+                if let Some(strip) = vm.ai_strip.as_ref() {
+                    actions.extend(show_ai_strip(ui, strip, theme));
+                }
+            });
+        layout.ai_height = ai_resp.response.rect.height().clamp(110.0, 420.0);
+    }
+
+    let stick = state.thread_sel_from_bottom == 0;
+    let scroll_out = ScrollArea::vertical()
+        .id_salt("thread")
+        .stick_to_bottom(stick)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            if thread.loading_older {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Loading earlier messages…")
+                            .small()
+                            .color(theme.muted),
+                    );
+                });
+            } else if thread.has_older
+                && ui
+                    .add(
+                        egui::Button::new(RichText::new("Load earlier").color(theme.muted))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0_f32, theme.hairline)),
+                    )
+                    .clicked()
+            {
+                actions.push(Action::LoadOlder(thread.chat_guid.clone()));
+            }
+
+            let bubble_count = thread
+                .items
+                .iter()
+                .filter(|it| matches!(it, ThreadItem::Bubble(_)))
+                .count();
+            let mut seen_bubbles = 0usize;
+            for (idx, item) in thread.items.iter().enumerate() {
+                match item {
+                    ThreadItem::DaySeparator { ms } => {
+                        ui.add_space(10.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(format_day(*ms))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(theme.muted),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ThreadItem::System { text } => {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(text)
+                                    .size(12.0)
+                                    .italics()
+                                    .color(theme.muted),
+                            );
+                        });
+                    }
+                    ThreadItem::Bubble(bubble) => {
+                        let from_bottom = bubble_count.saturating_sub(seen_bubbles + 1);
+                        seen_bubbles += 1;
+                        let selected = thread.selected_item_index == Some(idx);
+                        ui.add_space(4.0);
+                        if draw_bubble(
+                            ui,
+                            bubble,
+                            selected,
+                            theme,
+                            textures,
+                            state,
+                            scroll_selected && selected,
+                        ) {
+                            state.thread_sel_from_bottom = from_bottom;
+                            state.focus = Focus::Thread;
+                            actions.push(Action::MarkViewed(thread.chat_guid.clone()));
+                        }
+                    }
+                }
+            }
+            ui.add_space(8.0);
+        });
+
+    if thread.has_older
+        && !state.loading_older
+        && scroll_out.state.offset.y < 36.0
+        && scroll_out.content_size.y > scroll_out.inner_rect.height() + 48.0
+    {
+        actions.push(Action::LoadOlder(thread.chat_guid.clone()));
+    }
+
+    actions
+}
+
+fn header(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    state: &mut AppState,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title).strong().size(17.0).color(theme.text));
+            if !subtitle.is_empty() {
+                ui.label(
+                    RichText::new(one_line(subtitle, 72))
+                        .size(12.0)
+                        .color(theme.muted),
+                );
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ghost_button(ui, "?", theme)
+                .on_hover_text("Help")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Help);
+            }
+            if ghost_button(ui, "Facts", theme)
+                .on_hover_text("Saved facts for this chat")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Facts { selected: 0 });
+            }
+            if ghost_button(ui, "AI", theme)
+                .on_hover_text("Analyze this chat")
+                .clicked()
+            {
+                actions.push(Action::RequestAiAnalysis);
+            }
+            let guid = state.open_chat_guid.clone();
+            let starred = guid.as_deref().is_some_and(|g| state.is_favorite(g));
+            let star = if starred { "★" } else { "☆" };
+            let star_color = if starred { theme.favorite } else { theme.muted };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(star).color(star_color))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
+                )
+                .on_hover_text("Favorite")
+                .clicked()
+            {
+                if let Some(guid) = guid {
+                    let on = state.toggle_favorite(&guid);
+                    actions.push(Action::PersistFavorites);
+                    actions.push(Action::ShowToast(
+                        if on { "Favorited" } else { "Unfavorited" }.into(),
+                    ));
+                }
+            }
+        });
+    });
+}
+
+fn bubble_radius(from_me: bool) -> CornerRadius {
+    if from_me {
+        CornerRadius {
+            nw: 14,
+            ne: 14,
+            sw: 14,
+            se: 4,
+        }
+    } else {
+        CornerRadius {
+            nw: 14,
+            ne: 14,
+            sw: 4,
+            se: 14,
+        }
+    }
+}
+
+fn draw_bubble(
+    ui: &mut Ui,
+    bubble: &Bubble,
+    selected: bool,
+    theme: &Theme,
+    textures: &HashMap<String, egui::TextureHandle>,
+    state: &AppState,
+    scroll_to: bool,
+) -> bool {
+    let align = if bubble.is_from_me {
+        egui::Align::Max
+    } else {
+        egui::Align::Min
+    };
+    let fill = if bubble.is_from_me {
+        theme.outgoing
+    } else {
+        theme.incoming
+    };
+    let fg = if bubble.is_from_me {
+        theme.outgoing_fg
+    } else {
+        theme.text
+    };
+    let max_w = (ui.available_width() * 0.70).clamp(180.0, 540.0);
+    let mut clicked = false;
+    ui.with_layout(egui::Layout::top_down(align), |ui| {
+        ui.set_width(ui.available_width());
+        let mut frame = Frame::new()
+            .fill(fill)
+            .inner_margin(Margin::symmetric(12, 9))
+            .corner_radius(bubble_radius(bubble.is_from_me));
+        if selected {
+            frame = frame.stroke(Stroke::new(1.5_f32, theme.accent));
+        }
+        let inner = frame.show(ui, |ui| {
+            ui.set_max_width(max_w);
+            if let Some(sender) = bubble.sender_label.as_deref() {
+                ui.label(
+                    RichText::new(sender)
+                        .size(11.5)
+                        .strong()
+                        .color(theme.accent),
+                );
+                ui.add_space(2.0);
+            }
+            if !bubble.text.trim().is_empty() {
+                ui.label(RichText::new(&bubble.text).size(14.0).color(fg));
+            }
+            clicked |= show_attachment(ui, bubble, selected, theme, textures, state);
+            let mut meta = format_clock(bubble.sent_ms);
+            if let Some(status) = status_label(&bubble.status) {
+                if !meta.is_empty() {
+                    meta.push_str(" · ");
+                }
+                meta.push_str(&status);
+            }
+            if bubble.edited {
+                meta.push_str(" · edited");
+            }
+            if !meta.is_empty() {
+                ui.add_space(3.0);
+                let color = if matches!(bubble.status, BubbleStatus::Failed { .. }) {
+                    theme.err
+                } else {
+                    theme.muted
+                };
+                ui.label(RichText::new(meta).size(11.0).color(color));
+            }
+        });
+        if inner.response.interact(egui::Sense::click()).clicked() {
+            clicked = true;
+        }
+        if scroll_to {
+            inner.response.scroll_to_me(Some(egui::Align::Center));
+        }
+        // Tapbacks sit under the bubble as chips (iMessage-style), not inside the text.
+        if !bubble.reactions.is_empty() {
+            ui.add_space(-6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for r in &bubble.reactions {
+                    reaction_chip(ui, r, theme);
+                }
+            });
+            ui.add_space(2.0);
+        }
+    });
+    clicked
+}
+
+fn reaction_chip(ui: &mut Ui, reaction: &tm_shell::ReactionChip, theme: &Theme) {
+    let glyph = reaction_display_glyph(reaction);
+    let label = if reaction.count > 1 {
+        format!("{glyph} {}", reaction.count)
+    } else {
+        glyph
+    };
+    Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0_f32, theme.hairline))
+        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(255))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .size(15.0)
+                    .color(theme.text),
+            );
+        });
+}
+
+/// Prefer glyphs egui's bundled NotoEmoji can draw; keep a text fallback.
+fn reaction_display_glyph(reaction: &tm_shell::ReactionChip) -> String {
+    match reaction.kind.as_str() {
+        "love" => "❤".into(),
+        "like" => "👍".into(),
+        "dislike" => "👎".into(),
+        "laugh" => "😂".into(),
+        "emphasis" => "‼".into(),
+        "question" => "?".into(),
+        other if other.starts_with("emoji:") => {
+            let emoji = other.trim_start_matches("emoji:");
+            if emoji.is_empty() {
+                reaction.glyph.clone()
+            } else {
+                emoji.to_string()
+            }
+        }
+        _ => {
+            // Strip variation selectors that often missing-glyph in monochrome emoji fonts.
+            reaction
+                .glyph
+                .chars()
+                .filter(|c| *c != '\u{FE0F}' && *c != '\u{FE0E}')
+                .collect()
+        }
+    }
+}
+
+fn show_attachment(
+    ui: &mut Ui,
+    bubble: &Bubble,
+    selected: bool,
+    theme: &Theme,
+    textures: &HashMap<String, egui::TextureHandle>,
+    state: &AppState,
+) -> bool {
+    let Some(id) = bubble.attachment_ids.first() else {
+        if let Some(label) = bubble.attachment_label.as_deref() {
+            ui.label(RichText::new(label).italics().color(theme.muted));
+        }
+        return false;
+    };
+    if !bubble.attachment_is_image {
+        let label = bubble.attachment_label.as_deref().unwrap_or("Attachment");
+        ui.label(RichText::new(label).italics().color(theme.muted));
+        return false;
+    }
+    if let Some(tex) = textures.get(id) {
+        let max = if selected {
+            egui::vec2(480.0, 480.0)
+        } else {
+            egui::vec2(240.0, 200.0)
+        };
+        ui.add_space(4.0);
+        ui.add(
+            egui::Image::from_texture(tex)
+                .maintain_aspect_ratio(true)
+                .fit_to_original_size(1.0_f32)
+                .max_size(max)
+                .corner_radius(CornerRadius::same(10)),
+        );
+        return false;
+    }
+    match state.images.get(id) {
+        Some(ThumbStatus::Failed(err)) => {
+            ui.label(
+                RichText::new(format!("Image failed: {err}"))
+                    .small()
+                    .color(theme.err),
+            );
+        }
+        Some(ThumbStatus::Pending) | None if bubble.image_loading || selected => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Loading image…").small().color(theme.muted));
+            });
+        }
+        _ => {
+            let label = bubble.attachment_label.as_deref().unwrap_or("Image");
+            ui.label(RichText::new(label).italics().color(theme.muted));
+        }
+    }
+    false
+}
+
+fn status_label(status: &BubbleStatus) -> Option<String> {
+    match status {
+        BubbleStatus::None => None,
+        BubbleStatus::Pending => Some("Sending…".into()),
+        BubbleStatus::Sent => Some("Sent".into()),
+        BubbleStatus::Delivered => Some("Delivered".into()),
+        BubbleStatus::Read => Some("Read".into()),
+        BubbleStatus::Failed { reason } => {
+            let reason = one_line(reason, 80);
+            Some(format!("Failed: {reason}"))
+        }
+    }
+}
+
+fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> Vec<Action> {
+    let mut actions = Vec::new();
+    Frame::new()
+        .fill(theme.ai_bg)
+        .stroke(Stroke::new(1.0_f32, theme.hairline))
+        .inner_margin(Margin::symmetric(14, 12))
+        .corner_radius(CornerRadius::same(10))
+        .show(ui, |ui| {
+            ui.set_min_height(ui.available_height().max(80.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("AI").strong().size(14.0).color(theme.accent));
+                ui.label(
+                    RichText::new("drag edge to resize")
+                        .size(11.0)
+                        .color(theme.muted),
+                );
+                if strip.loading {
+                    ui.spinner();
+                    ui.label(RichText::new("Analyzing…").size(13.0).color(theme.muted));
+                }
+            });
+            ui.add_space(6.0);
+
+            // Dock suggestion chips first so the summary ScrollArea can't eat their space.
+            if !strip.suggested_replies.is_empty() {
+                egui::TopBottomPanel::bottom("ai_replies")
+                    .resizable(false)
+                    .frame(Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            for reply in &strip.suggested_replies {
+                                let label = one_line(reply, 48);
+                                let button = egui::Button::new(
+                                    RichText::new(label).size(13.0).color(theme.text),
+                                )
+                                .fill(theme.ai_chip)
+                                .corner_radius(CornerRadius::same(255));
+                                if ui.add(button).on_hover_text(reply).clicked() {
+                                    actions.push(Action::FillComposer(reply.clone()));
+                                }
+                            }
+                        });
+                    });
+            }
+
+            if let Some(hint) = strip.setup_hint.as_deref() {
+                ui.label(RichText::new(hint).size(14.0).color(theme.warn));
+            } else if let Some(err) = strip.error.as_deref() {
+                ui.label(RichText::new(err).size(14.0).color(theme.err));
+            } else if !strip.summary.is_empty() {
+                ScrollArea::vertical()
+                    .id_salt("ai-summary")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (i, block) in summary_blocks(&strip.summary).into_iter().enumerate() {
+                            if i > 0 {
+                                ui.add_space(12.0);
+                            }
+                            ui.label(RichText::new(block).size(15.5).color(theme.text));
+                        }
+                        ui.add_space(4.0);
+                    });
+            }
+        });
+    actions
+}
+
+/// Split AI summary into readable blocks (blank lines or bullet beats).
+fn summary_blocks(summary: &str) -> Vec<String> {
+    let normalized = tm_shell::ai::normalize_model_text(summary);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut blocks = Vec::new();
+    let mut para = String::new();
+    for raw in trimmed.lines() {
+        // A single physical line may still jam several "* beat" segments together.
+        for line in split_inline_beats(raw.trim()) {
+            if line.is_empty() {
+                if !para.is_empty() {
+                    blocks.push(std::mem::take(&mut para));
+                }
+                continue;
+            }
+            let bullet = line.starts_with("* ")
+                || line.starts_with("- ")
+                || line.starts_with("• ")
+                || line.starts_with('*')
+                || line.starts_with('•');
+            if bullet {
+                if !para.is_empty() {
+                    blocks.push(std::mem::take(&mut para));
+                }
+                let body = line
+                    .trim_start_matches(['*', '-', '•'])
+                    .trim_start()
+                    .to_string();
+                if !body.is_empty() {
+                    blocks.push(body);
+                }
+            } else if para.is_empty() {
+                para = line.to_string();
+            } else {
+                para.push(' ');
+                para.push_str(&line);
+            }
+        }
+    }
+    if !para.is_empty() {
+        blocks.push(para);
+    }
+    if blocks.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        blocks
+    }
+}
+
+/// Split `"intro. * Beat * Beat2"` style lines into separate chunks.
+fn split_inline_beats(line: &str) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    // Fast path: already a single beat or plain prose.
+    if !line.contains(" * ") && !line.contains(" • ") {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(idx) = rest.find(" * ").or_else(|| rest.find(" • ")) {
+        let (head, tail) = rest.split_at(idx);
+        let head = head.trim();
+        if !head.is_empty() {
+            out.push(head.to_string());
+        }
+        rest = tail.trim_start();
+    }
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
+    if out.is_empty() {
+        vec![line.to_string()]
+    } else {
+        out
+    }
+}
+
+fn show_composer(
+    ui: &mut Ui,
+    vm: &ViewModel,
+    state: &mut AppState,
+    theme: &Theme,
+    focus_composer: &mut bool,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    Frame::new()
+        .fill(theme.composer_bg)
+        .stroke(Stroke::new(1.0_f32, theme.hairline))
+        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(CornerRadius::same(12))
+        .show(ui, |ui| {
+            let editor = TextEdit::multiline(&mut state.composer_text)
+                .id(egui::Id::new("composer"))
+                .desired_rows(2)
+                .hint_text(if vm.composer.placeholder.is_empty() {
+                    "Write a message"
+                } else {
+                    vm.composer.placeholder.as_str()
+                })
+                .frame(false)
+                .desired_width(f32::INFINITY)
+                .interactive(vm.composer.enabled);
+            let response = ui.add(editor);
+            if *focus_composer {
+                response.request_focus();
+                *focus_composer = false;
+            }
+            if response.changed() {
+                state.composer_cursor = state.composer_text.chars().count();
+                state.focus = Focus::Composer;
+            }
+            if response.has_focus() {
+                state.focus = Focus::Composer;
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can_send = vm.composer.enabled && !state.composer_text.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        can_send,
+                        egui::Button::new(RichText::new("Send").strong().color(theme.accent_fg))
+                            .fill(theme.accent)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::vec2(72.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    actions.extend(queue_send(state));
+                }
+                if ui
+                    .add_enabled(
+                        vm.composer.enabled && state.open_chat_guid.is_some(),
+                        egui::Button::new(RichText::new("Attach").color(theme.text))
+                            .fill(theme.surface)
+                            .stroke(Stroke::new(1.0_f32, theme.hairline))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .on_hover_text("Attach a file from disk (or drag & drop)")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Images",
+                            &["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"],
+                        )
+                        .add_filter("All files", &["*"])
+                        .pick_file()
+                    {
+                        actions.push(Action::AttachFile(path.display().to_string()));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        vm.composer.enabled,
+                        egui::Button::new(RichText::new("Critique").color(theme.text))
+                            .fill(theme.surface)
+                            .stroke(Stroke::new(1.0_f32, theme.hairline))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .on_hover_text("Ctrl-G — critique this draft")
+                    .clicked()
+                {
+                    actions.push(Action::RequestDraftCritique);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Copy").color(theme.muted))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                    )
+                    .on_hover_text("Copy selected message")
+                    .clicked()
+                {
+                    actions.push(Action::CopySelectedMessage);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Enter send · Shift+Enter newline · drop files")
+                            .size(11.0)
+                            .color(theme.muted),
+                    );
+                });
+            });
+        });
+    actions
+}
+
+pub fn queue_send(state: &mut AppState) -> Vec<Action> {
+    let text = state.composer_text.trim().to_string();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let target = if let Some(guid) = state.open_chat_guid.clone() {
+        tm_client::SendTarget::Chat(guid)
+    } else if let Some(to) = state.draft_to.clone() {
+        tm_client::SendTarget::To(to)
+    } else {
+        return vec![Action::ShowToast("Open a chat first".into())];
+    };
+    state.composer_text.clear();
+    state.composer_cursor = 0;
+    vec![Action::SendMessage { target, text }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reaction_display_glyph, summary_blocks};
+
+    #[test]
+    fn splits_bullet_beats() {
+        let blocks = summary_blocks("* one topic\n* two topic\n\nClosing note.");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], "one topic");
+        assert_eq!(blocks[1], "two topic");
+        assert_eq!(blocks[2], "Closing note.");
+    }
+
+    #[test]
+    fn splits_literal_escaped_newlines() {
+        let blocks = summary_blocks(
+            "Intro logistics.\\n* Marcus is the hub.\\n* Best message about pets.",
+        );
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].contains("Intro logistics"));
+        assert_eq!(blocks[1], "Marcus is the hub.");
+        assert_eq!(blocks[2], "Best message about pets.");
+    }
+
+    #[test]
+    fn reaction_glyphs_prefer_simple_forms() {
+        let love = tm_shell::ReactionChip {
+            kind: "love".into(),
+            glyph: "❤️".into(),
+            count: 1,
+        };
+        assert_eq!(reaction_display_glyph(&love), "❤");
+        let custom = tm_shell::ReactionChip {
+            kind: "emoji:🎉".into(),
+            glyph: "🎉".into(),
+            count: 2,
+        };
+        assert_eq!(reaction_display_glyph(&custom), "🎉");
+    }
+}

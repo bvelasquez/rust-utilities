@@ -1,0 +1,22 @@
+mod chat_list;
+mod helpers;
+mod overlays;
+mod status;
+mod thread;
+
+pub use chat_list::show_chat_list;
+pub use overlays::show_overlays;
+pub use status::show_status;
+pub use thread::{queue_send, show_thread};
+
+pub fn one_line(text: &str, max_chars: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}

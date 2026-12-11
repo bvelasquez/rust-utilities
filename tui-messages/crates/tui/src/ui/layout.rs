@@ -12,7 +12,7 @@ pub const LIST_MIN: u16 = 22;
 pub const LIST_MAX: u16 = 48;
 /// Vertical hairline between chat list and thread.
 pub const DIVIDER_COLS: u16 = 1;
-/// Blank row between thread body and composer.
+/// Blank row between thread body and composer / AI strip.
 pub const COMPOSER_GAP: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,14 +27,17 @@ pub struct UiLayout {
     /// 1-col separator between list and thread (wide layout only).
     pub divider: Option<Rect>,
     pub thread: Option<Rect>,
+    pub ai_strip: Option<Rect>,
     pub composer: Option<Rect>,
     pub composer_height: u16,
+    pub ai_strip_height: u16,
 }
 
 pub fn compute_layout(
     area: Rect,
     focus: crate::viewmodel::Focus,
     composer_height: u16,
+    ai_strip_height: u16,
 ) -> UiLayout {
     if area.width < MIN_COLS || area.height < MIN_ROWS {
         let status = Rect::default();
@@ -48,8 +51,10 @@ pub fn compute_layout(
             list: None,
             divider: None,
             thread: None,
+            ai_strip: None,
             composer: None,
             composer_height,
+            ai_strip_height,
         };
     }
 
@@ -83,30 +88,53 @@ pub fn compute_layout(
         (Some(h[0]), Some(h[1]), Some(h[2]))
     };
 
-    let (thread, composer) = if let Some(tb) = thread_block {
-        if composer_height == 0 {
-            (Some(tb), None)
-        } else if composer_height >= tb.height {
-            (None, Some(tb))
+    let (thread, ai_strip, composer) = if let Some(tb) = thread_block {
+        let dock_h = composer_height.saturating_add(ai_strip_height);
+        if composer_height == 0 && ai_strip_height == 0 {
+            (Some(tb), None, None)
+        } else if dock_h >= tb.height {
+            // Prefer composer; collapse strip if needed.
+            if composer_height >= tb.height {
+                (None, None, Some(tb))
+            } else {
+                let strip_h = ai_strip_height.min(tb.height.saturating_sub(composer_height));
+                let v = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(strip_h),
+                        Constraint::Length(composer_height.min(tb.height.saturating_sub(strip_h))),
+                    ])
+                    .split(tb);
+                (
+                    None,
+                    if strip_h > 0 { Some(v[0]) } else { None },
+                    Some(v[1]),
+                )
+            }
         } else {
             let wanted_gap = if Theme::current().list_row_height() >= 4 {
                 COMPOSER_GAP.saturating_add(1)
             } else {
                 COMPOSER_GAP
             };
-            let gap = wanted_gap.min(tb.height.saturating_sub(composer_height + 1));
+            let gap = wanted_gap.min(tb.height.saturating_sub(dock_h + 1));
             let v = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Min(1),
                     Constraint::Length(gap),
+                    Constraint::Length(ai_strip_height),
                     Constraint::Length(composer_height),
                 ])
                 .split(tb);
-            (Some(v[0]), Some(v[2]))
+            (
+                Some(v[0]),
+                if ai_strip_height > 0 { Some(v[2]) } else { None },
+                if composer_height > 0 { Some(v[3]) } else { None },
+            )
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     UiLayout {
@@ -119,8 +147,10 @@ pub fn compute_layout(
         list,
         divider,
         thread,
+        ai_strip,
         composer,
         composer_height,
+        ai_strip_height,
     }
 }
 
@@ -128,4 +158,30 @@ pub fn list_width(total: u16) -> u16 {
     let pct = Theme::current().list_width_pct;
     let w = (total as u32 * pct as u32 / 100) as u16;
     w.clamp(LIST_MIN, LIST_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewmodel::Focus;
+
+    #[test]
+    fn collapsed_ai_strip_has_no_rect() {
+        let area = Rect::new(0, 0, 120, 40);
+        let ui = compute_layout(area, Focus::Composer, 4, 0);
+        assert!(ui.ai_strip.is_none());
+        assert!(ui.composer.is_some());
+        assert!(ui.thread.is_some());
+    }
+
+    #[test]
+    fn visible_ai_strip_sits_above_composer() {
+        let area = Rect::new(0, 0, 120, 40);
+        let ui = compute_layout(area, Focus::Composer, 4, 5);
+        let strip = ui.ai_strip.expect("strip");
+        let comp = ui.composer.expect("composer");
+        assert_eq!(strip.height, 5);
+        assert_eq!(comp.height, 4);
+        assert!(strip.y + strip.height <= comp.y);
+    }
 }

@@ -328,6 +328,8 @@ mod tests {
             ui_scale: 125,
             font_size: None,
             noise_filter: crate::NoiseFilterMode::default(),
+            favorite_guids: Vec::new(),
+            ai: None,
         };
         let r = diagnose(Some(&cfg)).await;
         assert_eq!(r[0].status, CheckStatus::Pass);

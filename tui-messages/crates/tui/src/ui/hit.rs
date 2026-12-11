@@ -5,6 +5,8 @@ use ratatui::layout::Rect;
 
 use crate::viewmodel::{Focus, ThreadItem, ThreadView, ViewModel};
 
+use super::ai_strip;
+use super::chat_list;
 use super::composer_rows;
 use super::layout::{self, UiLayout};
 use super::theme::Theme;
@@ -24,6 +26,10 @@ pub enum HitTarget {
         item_index: usize,
     },
     Composer,
+    AiStrip,
+    AiReplyChip {
+        index: usize,
+    },
     Status,
     Outside,
 }
@@ -31,24 +37,8 @@ pub enum HitTarget {
 /// Map a screen cell to a UI target.
 pub fn hit_test(vm: &ViewModel, area: Rect, column: u16, row: u16) -> HitTarget {
     let theme = Theme::current();
-    let composer_h = if vm.thread.is_some() && area.width >= layout::MIN_COLS {
-        let list_w = if area.width < layout::NARROW_BREAK {
-            area.width
-        } else {
-            layout::list_width(area.width)
-        };
-        let composer_w = if area.width < layout::NARROW_BREAK {
-            area.width
-        } else {
-            area.width
-                .saturating_sub(list_w)
-                .saturating_sub(layout::DIVIDER_COLS)
-        };
-        composer_rows(vm, composer_w)
-    } else {
-        0
-    };
-    let ui = layout::compute_layout(area, vm.focus, composer_h);
+    let (composer_h, ai_h) = dock_heights(vm, area);
+    let ui = layout::compute_layout(area, vm.focus, composer_h, ai_h);
     if ui.too_small {
         return HitTarget::Outside;
     }
@@ -59,6 +49,16 @@ pub fn hit_test(vm: &ViewModel, area: Rect, column: u16, row: u16) -> HitTarget 
     if let Some(comp) = ui.composer {
         if contains(comp, column, row) {
             return HitTarget::Composer;
+        }
+    }
+    if let Some(strip) = ui.ai_strip {
+        if contains(strip, column, row) {
+            if let Some(ref s) = vm.ai_strip {
+                if let Some(idx) = ai_strip::chip_at(s, strip, column, row) {
+                    return HitTarget::AiReplyChip { index: idx };
+                }
+            }
+            return HitTarget::AiStrip;
         }
     }
     if let Some(list) = ui.list {
@@ -72,6 +72,27 @@ pub fn hit_test(vm: &ViewModel, area: Rect, column: u16, row: u16) -> HitTarget 
         }
     }
     HitTarget::Outside
+}
+
+fn dock_heights(vm: &ViewModel, area: Rect) -> (u16, u16) {
+    if vm.thread.is_none() || area.width < layout::MIN_COLS {
+        return (0, 0);
+    }
+    let composer_w = if area.width < layout::NARROW_BREAK {
+        area.width
+    } else {
+        let list_w = layout::list_width(area.width);
+        area.width
+            .saturating_sub(list_w)
+            .saturating_sub(layout::DIVIDER_COLS)
+    };
+    let composer_h = composer_rows(vm, composer_w);
+    let ai_h = vm
+        .ai_strip
+        .as_ref()
+        .map(|s| ai_strip::ai_strip_row_count(s, composer_w))
+        .unwrap_or(0);
+    (composer_h, ai_h)
 }
 
 fn hit_thread(vm: &ViewModel, thread_rect: Rect, column: u16, row: u16) -> HitTarget {
@@ -107,7 +128,6 @@ fn hit_thread(vm: &ViewModel, thread_rect: Rect, column: u16, row: u16) -> HitTa
     let slice = ctx.slice_lines(line_idx, line_idx + 1);
     match slice.first() {
         Some(line) if line.item_index != usize::MAX => {
-            // Only treat real bubbles as copy/select targets.
             if matches!(
                 thread.items.get(line.item_index),
                 Some(ThreadItem::Bubble(_))
@@ -131,38 +151,9 @@ fn hit_list_row(
     row: u16,
     theme: &Theme,
 ) -> HitTarget {
-    let mut inner = list;
-    let show_header = !ui.narrow && inner.height > 2;
-    if show_header {
-        let header_h = 1u16.min(inner.height);
-        if row < inner.y.saturating_add(header_h) {
-            return HitTarget::Outside;
-        }
-        inner.y = inner.y.saturating_add(header_h);
-        inner.height = inner.height.saturating_sub(header_h);
-    }
-    if inner.height == 0 || vm.chats.is_empty() {
-        return HitTarget::Outside;
-    }
-
-    let row_h = theme.list_row_height().max(2);
-    let selected = vm
-        .selected_chat
-        .unwrap_or(0)
-        .min(vm.chats.len().saturating_sub(1));
-    let visible_rows = (inner.height / row_h).max(1) as usize;
-    let scroll_row = selected.saturating_sub(visible_rows.saturating_sub(1));
-
-    if row < inner.y {
-        return HitTarget::Outside;
-    }
-    let rel = row.saturating_sub(inner.y);
-    let idx_in_view = (rel / row_h) as usize;
-    let index = scroll_row + idx_in_view;
-    if index < vm.chats.len() {
-        HitTarget::ListRow { index }
-    } else {
-        HitTarget::Outside
+    match chat_list::chat_index_at_y(vm, list, row, theme, ui.narrow) {
+        Some(index) => HitTarget::ListRow { index },
+        None => HitTarget::Outside,
     }
 }
 
@@ -183,11 +174,14 @@ pub fn thread_body_area(thread: Rect) -> Rect {
     }
 }
 
+#[allow(dead_code)]
 pub fn focus_for_hit(hit: HitTarget) -> Option<Focus> {
     match hit {
         HitTarget::ListRow { .. } => Some(Focus::ChatList),
         HitTarget::ThreadBody | HitTarget::ThreadMessage { .. } => Some(Focus::Thread),
-        HitTarget::Composer => Some(Focus::Composer),
+        HitTarget::Composer | HitTarget::AiStrip | HitTarget::AiReplyChip { .. } => {
+            Some(Focus::Composer)
+        }
         HitTarget::Status | HitTarget::Outside => None,
     }
 }

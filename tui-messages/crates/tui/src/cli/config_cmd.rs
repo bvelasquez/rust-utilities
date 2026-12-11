@@ -43,6 +43,13 @@ pub(crate) struct ConfigReport {
     pub font_size: Option<f32>,
     /// Chat-list noise filter (`all` / `hide` / `only`).
     pub noise_filter: String,
+    pub favorite_count: usize,
+    pub ai_enabled: bool,
+    pub ai_configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_draft_model: Option<String>,
     /// Resolved theme after load (built-in or file).
     pub theme_active: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,6 +102,11 @@ pub(crate) fn load_report() -> Result<ConfigReport, CliError> {
                 ui_scale: cfg.ui_scale,
                 font_size: cfg.font_size,
                 noise_filter: cfg.noise_filter.as_str().to_string(),
+                favorite_count: cfg.favorite_guids.len(),
+                ai_enabled: cfg.ai_enabled(),
+                ai_configured: cfg.ai.as_ref().is_some_and(|a| a.has_credentials()),
+                ai_model: cfg.ai.as_ref().map(|a| a.effective_model()),
+                ai_draft_model: cfg.ai.as_ref().map(|a| a.effective_draft_model()),
                 theme_active: loaded.theme.name,
                 theme_warning: loaded.warning,
                 theme_path: loaded.theme.path.map(|p| p.display().to_string()),
@@ -119,6 +131,11 @@ pub(crate) fn load_report() -> Result<ConfigReport, CliError> {
                 ui_scale: tm_client::default_ui_scale(),
                 font_size: None,
                 noise_filter: tm_client::NoiseFilterMode::default().as_str().to_string(),
+                favorite_count: 0,
+                ai_enabled: false,
+                ai_configured: false,
+                ai_model: None,
+                ai_draft_model: None,
                 theme_active: loaded.theme.name,
                 theme_warning: loaded.warning,
                 theme_path: loaded.theme.path.map(|p| p.display().to_string()),
@@ -154,6 +171,14 @@ fn format_report(report: &ConfigReport) -> String {
         lines.push(format!("font_size: {pt}pt"));
     }
     lines.push(format!("noise_filter: {}", report.noise_filter));
+    lines.push(format!("favorites: {}", report.favorite_count));
+    lines.push(format!(
+        "ai: enabled={} configured={} model={} draft_model={}",
+        report.ai_enabled,
+        report.ai_configured,
+        report.ai_model.as_deref().unwrap_or("-"),
+        report.ai_draft_model.as_deref().unwrap_or("-")
+    ));
     if let Some(w) = &report.theme_warning {
         lines.push(format!("theme warning: {w}"));
     }

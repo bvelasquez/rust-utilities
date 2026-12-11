@@ -28,6 +28,15 @@ pub fn draw_status_bar(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Th
         spans.push(Span::raw(" · "));
         spans.push(Span::styled(label.clone(), theme.style_status()));
     }
+    if vm.ai_configured {
+        spans.push(Span::raw(" · "));
+        let ai_label = if vm.ai_strip.is_some() {
+            "AI"
+        } else {
+            "AI off"
+        };
+        spans.push(Span::styled(ai_label, theme.style_status()));
+    }
 
     if let Some(ref toast) = vm.toast {
         spans.push(Span::raw(" · "));
@@ -107,8 +116,8 @@ fn context_hints(focus: Focus, overlay: bool) -> String {
         return "↑↓ · Enter · Esc".into();
     }
     match focus {
-        Focus::ChatList => "j/k · / · f noise · R refresh · ? · q".into(),
-        Focus::Thread => "click/j/k · dbl/right-click copy · y · o · Tab".into(),
-        Focus::Composer => "Enter send · middle-click/^V paste · ^T file · Esc".into(),
+        Focus::ChatList => "j/k · * fav · a AI · F facts · / · f noise · ?".into(),
+        Focus::Thread => "j/k · y · a AI · wheel=AI scroll · 1-3 · Tab".into(),
+        Focus::Composer => "Enter send · 1-3 chip · wheel on AI · Esc".into(),
     }
 }

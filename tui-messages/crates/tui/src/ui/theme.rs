@@ -70,6 +70,22 @@ pub struct ThemeColors {
     pub warn: String,
     pub err: String,
     pub header_bg: String,
+    #[serde(default = "default_ai_strip_bg")]
+    pub ai_strip_bg: String,
+    #[serde(default = "default_ai_chip_bg")]
+    pub ai_chip_bg: String,
+    #[serde(default = "default_favorite")]
+    pub favorite: String,
+}
+
+fn default_ai_strip_bg() -> String {
+    "#1C2733".into()
+}
+fn default_ai_chip_bg() -> String {
+    "#2B5278".into()
+}
+fn default_favorite() -> String {
+    "#E5A219".into()
 }
 
 impl Default for ThemeColors {
@@ -107,6 +123,9 @@ pub struct Theme {
     pub warn: Color,
     pub err: Color,
     pub header_bg: Color,
+    pub ai_strip_bg: Color,
+    pub ai_chip_bg: Color,
+    pub favorite: Color,
 }
 
 impl Theme {
@@ -331,6 +350,14 @@ impl Theme {
         }
     }
 
+    pub fn style_favorite(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.favorite)
+        }
+    }
+
     // Compatibility aliases used by older call sites during the rewrite.
     pub fn style_outgoing_bubble_legacy_alias(&self) -> Style {
         self.style_outgoing_bubble()
@@ -499,6 +526,9 @@ fn theme_from_file(
         warn: parse(&file.colors.warn, Color::Yellow),
         err: parse(&file.colors.err, Color::Red),
         header_bg: parse(&file.colors.header_bg, Color::Black),
+        ai_strip_bg: parse(&file.colors.ai_strip_bg, Color::DarkGray),
+        ai_chip_bg: parse(&file.colors.ai_chip_bg, Color::Blue),
+        favorite: parse(&file.colors.favorite, Color::Yellow),
     }
 }
 
@@ -522,6 +552,9 @@ fn strip_colors(mut t: Theme) -> Theme {
     t.warn = Color::Reset;
     t.err = Color::Reset;
     t.header_bg = Color::Reset;
+    t.ai_strip_bg = Color::Reset;
+    t.ai_chip_bg = Color::Reset;
+    t.favorite = Color::Reset;
     t
 }
 
@@ -603,6 +636,9 @@ fn telegram_dark_file() -> ThemeFile {
             warn: "#E5A219".into(),
             err: "#E53935".into(),
             header_bg: "#17212B".into(),
+            ai_strip_bg: "#1C2733".into(),
+            ai_chip_bg: "#2B5278".into(),
+            favorite: "#E5A219".into(),
         },
         border: BorderStyleKind::Rounded,
         density: Density::Comfortable,
@@ -634,6 +670,9 @@ fn telegram_light_file() -> ThemeFile {
             warn: "#E5A219".into(),
             err: "#E53935".into(),
             header_bg: "#FFFFFF".into(),
+            ai_strip_bg: "#E8EEF4".into(),
+            ai_chip_bg: "#D6E9F8".into(),
+            favorite: "#C47F00".into(),
         },
         border: BorderStyleKind::Rounded,
         density: Density::Comfortable,
@@ -665,6 +704,9 @@ fn high_contrast_file() -> ThemeFile {
             warn: "#FFFF00".into(),
             err: "#FF0000".into(),
             header_bg: "#000000".into(),
+            ai_strip_bg: "#111111".into(),
+            ai_chip_bg: "#0044AA".into(),
+            favorite: "#FFFF00".into(),
         },
         border: BorderStyleKind::Plain,
         density: Density::Compact,

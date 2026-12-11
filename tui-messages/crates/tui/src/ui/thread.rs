@@ -1,11 +1,11 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use crate::viewmodel::{Focus, ThreadView, ViewModel};
+use crate::viewmodel::{Focus, ImageThumbView, ThreadItem, ThreadView, ViewModel};
 
 use super::layout::UiLayout;
 use super::paint::fill_rect;
@@ -15,6 +15,8 @@ use super::thread_layout::{ThreadLayoutCtx, ThreadLineKind};
 /// Title row + hairline under the header.
 pub const THREAD_HEADER_ROWS: u16 = 2;
 
+/// Draw the thread pane. Returns the cell rect covering the selected image's
+/// placeholder rows when a pixel-protocol overlay should paint there.
 pub fn draw_thread(
     frame: &mut Frame,
     vm: &ViewModel,
@@ -23,9 +25,9 @@ pub fn draw_thread(
     _layout: &UiLayout,
     theme: &Theme,
     offset_secs: i32,
-) {
+) -> Option<Rect> {
     if area.width == 0 || area.height == 0 {
-        return;
+        return None;
     }
 
     fill_rect(frame, area, ratatui::style::Style::default().bg(theme.bg));
@@ -47,7 +49,7 @@ pub fn draw_thread(
     draw_thread_header(frame, thread, header_area, theme);
 
     if body_area.height == 0 || body_area.width == 0 {
-        return;
+        return None;
     }
 
     let ctx = ThreadLayoutCtx::new(thread, body_area.width, vm.unicode, vm.now_ms, offset_secs);
@@ -61,9 +63,37 @@ pub fn draw_thread(
     let selected = thread.selected_item_index;
     let visible = ctx.slice_lines(start, end);
     let mut lines: Vec<Line<'_>> = Vec::with_capacity(visible.len());
-    for row in visible {
+    let mut pixel_band: Option<(u16, u16)> = None; // (first_row_y, last_row_y inclusive)
+    let mut pixel_is_me = false;
+    let gutter = theme.bubble_side_gutter();
+
+    for (vis_i, row) in visible.iter().enumerate() {
         let is_sel = selected == Some(row.item_index);
-        let line = render_thread_line_styled(&row, body_area.width, theme, is_sel);
+        let thumb = thumb_for_item(thread, row.item_index);
+        let pixel_slot = is_sel
+            && matches!(row.kind, ThreadLineKind::ImageRow { .. })
+            && thread
+                .items
+                .get(row.item_index)
+                .and_then(|it| match it {
+                    ThreadItem::Bubble(b) => Some(b.image_pixel_slot),
+                    _ => None,
+                })
+                .unwrap_or(false);
+        let line = if pixel_slot {
+            // Leave blank cells for Kitty/Sixel/iTerm to paint into.
+            if let ThreadLineKind::ImageRow { is_from_me, .. } = row.kind {
+                pixel_is_me = is_from_me;
+            }
+            let y = body_area.y.saturating_add(vis_i as u16);
+            pixel_band = Some(match pixel_band {
+                Some((y0, _)) => (y0, y),
+                None => (y, y),
+            });
+            blank_image_row(body_area.width as usize, pixel_is_me, theme)
+        } else {
+            render_thread_line_styled(row, body_area.width, theme, is_sel, thumb)
+        };
         lines.push(line);
     }
 
@@ -71,6 +101,32 @@ pub fn draw_thread(
     frame.render_widget(p, body_area);
 
     let _focused = vm.focus == Focus::Thread && vm.overlay.is_none();
+
+    let (y0, y1) = pixel_band?;
+    let height = y1.saturating_sub(y0).saturating_add(1);
+    // Match bubble horizontal alignment roughly.
+    let (x, width) = if pixel_is_me {
+        let w = body_area.width.saturating_sub(gutter.saturating_mul(2)).min(crate::media::PREVIEW_MAX_COLS);
+        let x = body_area
+            .x
+            .saturating_add(body_area.width.saturating_sub(w.saturating_add(gutter)));
+        (x, w)
+    } else {
+        let w = body_area.width.saturating_sub(gutter.saturating_mul(2)).min(crate::media::PREVIEW_MAX_COLS);
+        (body_area.x.saturating_add(gutter), w)
+    };
+    Some(Rect {
+        x,
+        y: y0,
+        width: width.max(1),
+        height,
+    })
+}
+
+fn blank_image_row(width: usize, is_from_me: bool, theme: &Theme) -> Line<'static> {
+    // Transparent-ish empty line; pixel protocol draws on top.
+    let _ = (width, is_from_me, theme);
+    Line::from("")
 }
 
 fn draw_thread_header(frame: &mut Frame, thread: &ThreadView, area: Rect, theme: &Theme) {
@@ -119,11 +175,19 @@ fn draw_thread_header(frame: &mut Frame, thread: &ThreadView, area: Rect, theme:
     );
 }
 
+fn thumb_for_item(thread: &ThreadView, item_index: usize) -> Option<&ImageThumbView> {
+    thread.items.get(item_index).and_then(|it| match it {
+        ThreadItem::Bubble(b) => b.image_thumb.as_ref(),
+        _ => None,
+    })
+}
+
 pub(crate) fn render_thread_line_styled(
     row: &super::thread_layout::ThreadLine,
     width: u16,
     theme: &Theme,
     selected: bool,
+    thumb: Option<&ImageThumbView>,
 ) -> Line<'static> {
     let w = width as usize;
     match row.kind {
@@ -140,6 +204,10 @@ pub(crate) fn render_thread_line_styled(
                 theme.style_muted().add_modifier(Modifier::BOLD),
             ),
         ]),
+        ThreadLineKind::ImageRow {
+            is_from_me,
+            row_index,
+        } => render_image_row(thumb, row_index, is_from_me, w, theme, selected),
         ThreadLineKind::BubbleLine { is_from_me, .. } => {
             let mut style = if row.text == "Message retracted" {
                 theme.style_muted().add_modifier(Modifier::ITALIC)
@@ -192,6 +260,44 @@ pub(crate) fn render_thread_line_styled(
 fn day_pill_line(text: &str, width: usize, theme: &Theme) -> Line<'static> {
     let pill = format!(" {text} ");
     center_line(&pill, width, theme.style_day_pill())
+}
+
+fn render_image_row(
+    thumb: Option<&ImageThumbView>,
+    row_index: usize,
+    is_from_me: bool,
+    width: usize,
+    theme: &Theme,
+    selected: bool,
+) -> Line<'static> {
+    let Some(thumb) = thumb else {
+        return Line::from("");
+    };
+    let Some(cells) = thumb.rows.get(row_index) else {
+        return Line::from("");
+    };
+    let gutter = theme.bubble_side_gutter() as usize;
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(cells.len() + 2);
+    let content_w = cells.len();
+    if is_from_me {
+        let pad = width.saturating_sub(content_w.saturating_add(gutter));
+        spans.push(Span::raw(" ".repeat(pad)));
+    } else {
+        spans.push(Span::raw(" ".repeat(gutter.min(width))));
+    }
+    for cell in cells {
+        let mut style = Style::default()
+            .fg(Color::Rgb(cell.fg[0], cell.fg[1], cell.fg[2]))
+            .bg(Color::Rgb(cell.bg[0], cell.bg[1], cell.bg[2]));
+        if selected {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        spans.push(Span::styled(cell.ch.to_string(), style));
+    }
+    if is_from_me {
+        spans.push(Span::raw(" ".repeat(gutter)));
+    }
+    Line::from(spans)
 }
 
 fn center_line(text: &str, width: usize, style: Style) -> Line<'static> {

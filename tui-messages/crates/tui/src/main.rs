@@ -25,6 +25,7 @@ async fn main() {
             Some(Command::Send(ref args)) => tm_tui::cli::send::run(args, cli.json).await,
             Some(Command::Capabilities) => tm_tui::cli::capabilities::run(cli.json).await,
             Some(Command::Config) => tm_tui::cli::config_cmd::run(cli.json).await,
+            Some(Command::Facts(ref args)) => tm_tui::cli::facts::run(args, cli.json).await,
         }
     }
     .await;

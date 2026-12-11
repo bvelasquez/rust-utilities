@@ -82,6 +82,14 @@ impl Glyphs {
         }
     }
 
+    pub fn favorite(&self) -> &'static str {
+        if self.unicode {
+            "★"
+        } else {
+            "*"
+        }
+    }
+
     pub fn scroll_up(&self) -> &'static str {
         if self.unicode {
             "↑"

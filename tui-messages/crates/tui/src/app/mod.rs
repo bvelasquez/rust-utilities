@@ -13,13 +13,16 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 use tm_client::SyncUpdate;
 
+use crate::ai::{self, AiSession};
+use crate::media::{self, GraphicsHost};
 use crate::onboarding;
 use crate::state::overlay;
 use crate::state::OverlayState;
 use crate::state::{
-    apply_paste, build_view_model, handle_key, sync_list_selection, Action, AppState, DataSnapshot,
-    KeyContext, OverlayChoice,
+    apply_paste, build_view_model_with_ai, handle_key, selected_image_for_graphics,
+    sync_list_selection, Action, AppState, DataSnapshot, KeyContext, OverlayChoice,
 };
+use image::DynamicImage;
 use crate::sync_bridge::{self, Bridge};
 use crate::ui;
 use crate::viewmodel::Focus;
@@ -27,6 +30,26 @@ use crate::viewmodel::Focus;
 const FRAME_MIN_MS: u64 = 16;
 const TOAST_MS: i64 = 4_000;
 const MIN_MESSAGES: usize = 40;
+const AI_DEBOUNCE_MS: u64 = 1_200;
+
+#[derive(Debug, Clone)]
+enum AiResultMsg {
+    Analysis {
+        generation: u64,
+        chat_guid: String,
+        result: Result<tm_client::ThreadAnalysis, String>,
+    },
+    DraftCritique {
+        generation: u64,
+        result: Result<tm_client::DraftCritique, String>,
+    },
+}
+
+#[derive(Debug)]
+struct ImageResultMsg {
+    attachment_id: String,
+    result: Result<DynamicImage, String>,
+}
 
 pub use terminal::{init_terminal, restore_terminal};
 
@@ -59,8 +82,11 @@ pub async fn run(json: bool) -> anyhow::Result<()> {
     let (bridge, mut updates) = sync_bridge::start(&config).await?;
     terminal::install_panic_hook();
     terminal::init_terminal()?;
+    // Probe Kitty/Sixel/iTerm after raw mode so capability queries work.
+    let graphics = GraphicsHost::probe();
+    tracing::info!("image preview via {}", graphics.protocol_name());
 
-    let run_result = run_loop(bridge, &mut updates, config).await;
+    let run_result = run_loop(bridge, &mut updates, config, graphics).await;
     let _ = terminal::restore_terminal();
     // Background sync/outbox/event-reader tasks can outlive the UI loop; leave
     // the process immediately after a clean quit so the shell prompt returns.
@@ -74,18 +100,24 @@ async fn run_loop(
     bridge: Bridge,
     updates: &mut tokio::sync::mpsc::UnboundedReceiver<SyncUpdate>,
     mut config: tm_client::Config,
+    mut graphics: GraphicsHost,
 ) -> anyhow::Result<()> {
     let mut state = AppState {
         sync_status: bridge.initial_status(),
         noise_filter: config.noise_filter,
+        favorite_guids: config.favorite_guids.clone(),
+        ai: AiSession::from_config(config.ai.as_ref()),
         ..AppState::default()
     };
 
     let (evt_tx, mut evt_rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
     tokio::task::spawn_blocking(move || event_reader_loop(evt_tx));
+    let (ai_tx, mut ai_rx) = tokio::sync::mpsc::unbounded_channel::<AiResultMsg>();
+    let (img_tx, mut img_rx) = tokio::sync::mpsc::unbounded_channel::<ImageResultMsg>();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut dirty = true;
     let mut last_draw = Instant::now();
+    let mut ai_debounce: Option<(String, Instant)> = None;
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut term = Terminal::new(backend)?;
@@ -95,7 +127,7 @@ async fn run_loop(
         tokio::select! {
             maybe_evt = evt_rx.recv() => {
                 if let Some(evt) = maybe_evt {
-                    match handle_crossterm_event(&mut state, &bridge, &mut config, evt).await? {
+                    match handle_crossterm_event(&mut state, &bridge, &mut config, &ai_tx, evt).await? {
                         EventOutcome::Quit => {
                             bridge.shutdown();
                             // Drop the receiver so the event-reader thread observes
@@ -110,14 +142,43 @@ async fn run_loop(
             }
             maybe_upd = updates.recv() => {
                 if let Some(upd) = maybe_upd {
-                    on_sync_update(&mut state, &bridge, upd);
+                    on_sync_update(&mut state, &bridge, &config, &mut ai_debounce, upd);
                     dirty = true;
                 } else {
                     break;
                 }
             }
+            maybe_ai = ai_rx.recv() => {
+                if let Some(msg) = maybe_ai {
+                    apply_ai_result(&mut state, &msg);
+                    dirty = true;
+                }
+            }
+            maybe_img = img_rx.recv() => {
+                if let Some(msg) = maybe_img {
+                    match msg.result {
+                        Ok(img) => state.images.finish_ok(msg.attachment_id, img),
+                        Err(err) => state.images.finish_err(msg.attachment_id, err),
+                    }
+                    dirty = true;
+                }
+            }
             _ = tick.tick() => {
                 dirty = true;
+            }
+        }
+
+        if state.ai_request_pending {
+            state.ai_request_pending = false;
+            if let Some(guid) = state.open_chat_guid.clone() {
+                ai_debounce = Some((guid, Instant::now()));
+            }
+        }
+        if let Some((ref guid, at)) = ai_debounce {
+            if at.elapsed() >= Duration::from_millis(AI_DEBOUNCE_MS) {
+                let g = guid.clone();
+                ai_debounce = None;
+                maybe_spawn_ai_analysis(&mut state, &bridge, &config, &ai_tx, &g);
             }
         }
 
@@ -133,10 +194,21 @@ async fn run_loop(
         state.clear_toast_if_expired(now_ms);
 
         let snapshot = build_snapshot(&bridge, &state)?;
+        mark_open_chat_viewed(&mut state, &snapshot);
         let filtered = filtered_guids(&state, &snapshot);
         sync_list_selection(&mut state, &filtered);
+        maybe_prefetch_images(&mut state, &bridge, &snapshot.open_messages, &img_tx);
 
-        let mut vm = build_view_model(&state, &snapshot, now_ms, local_offset_secs(), unicode);
+        let (ai_hint, ai_configured) = ai_ui_flags(&config);
+        let mut vm = build_view_model_with_ai(
+            &state,
+            &snapshot,
+            now_ms,
+            local_offset_secs(),
+            unicode,
+            ai_hint,
+            ai_configured,
+        );
         let size = term.size()?;
         let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
         let metrics = ui::thread_metrics(&vm, area);
@@ -160,7 +232,26 @@ async fn run_loop(
             }
         }
 
-        term.draw(|f| ui::draw(f, &vm))?;
+        if graphics.pixel_capable {
+            if let Some(ref mut thread) = vm.thread {
+                if let Some((id, img)) = selected_image_for_graphics(thread, &state.images) {
+                    graphics.bind(&id, img.as_ref());
+                } else {
+                    graphics.clear();
+                }
+            } else {
+                graphics.clear();
+            }
+        }
+
+        term.draw(|f| {
+            let graphics_area = ui::draw(f, &vm);
+            if let Some(area) = graphics_area {
+                if graphics.pixel_capable {
+                    graphics.render(f, area);
+                }
+            }
+        })?;
         last_draw = Instant::now();
         dirty = false;
     }
@@ -173,6 +264,7 @@ async fn handle_crossterm_event(
     state: &mut AppState,
     bridge: &Bridge,
     config: &mut tm_client::Config,
+    ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
     evt: Event,
 ) -> anyhow::Result<EventOutcome> {
     match evt {
@@ -182,10 +274,10 @@ async fn handle_crossterm_event(
             sync_list_selection(state, &filtered);
             let ctx = build_key_context(state, &snapshot);
             let actions = handle_key(state, key, &ctx);
-            return execute_actions(state, bridge, config, actions).await;
+            return execute_actions(state, bridge, config, ai_tx, actions).await;
         }
         Event::Mouse(me) => {
-            return handle_mouse_event(state, bridge, config, me).await;
+            return handle_mouse_event(state, bridge, config, ai_tx, me).await;
         }
         Event::Paste(text) => {
             apply_paste(state, &text);
@@ -201,6 +293,7 @@ async fn handle_mouse_event(
     state: &mut AppState,
     bridge: &Bridge,
     config: &mut tm_client::Config,
+    ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
     me: MouseEvent,
 ) -> anyhow::Result<EventOutcome> {
     // Mouse capture emits a flood of Moved events; never build a ViewModel for them.
@@ -230,7 +323,16 @@ async fn handle_mouse_event(
     let (cols, rows) = crossterm::terminal::size()?;
     let area = Rect::new(0, 0, cols, rows);
     let unicode = terminal_supports_unicode();
-    let mut vm = build_view_model(state, &snapshot, now_ms(), local_offset_secs(), unicode);
+    let (ai_hint, ai_configured) = ai_ui_flags(config);
+    let mut vm = build_view_model_with_ai(
+        state,
+        &snapshot,
+        now_ms(),
+        local_offset_secs(),
+        unicode,
+        ai_hint,
+        ai_configured,
+    );
     let metrics = ui::thread_metrics(&vm, area);
     if let Some(ref mut thread) = vm.thread {
         thread.scroll_from_bottom = state.scroll_from_bottom.min(metrics.max_scroll);
@@ -297,11 +399,17 @@ async fn handle_mouse_event(
                     changed = true;
                 }
             }
-            ui::HitTarget::Composer => {
+            ui::HitTarget::Composer | ui::HitTarget::AiStrip => {
                 if (state.open_chat_guid.is_some() || state.draft_to.is_some())
                     && state.focus != Focus::Composer
                 {
                     state.focus = Focus::Composer;
+                    changed = true;
+                }
+            }
+            ui::HitTarget::AiReplyChip { index } => {
+                if let Some(text) = state.ai.suggested_replies.get(index).cloned() {
+                    actions.push(Action::FillComposer(text));
                     changed = true;
                 }
             }
@@ -316,6 +424,12 @@ async fn handle_mouse_event(
                     }
                     changed = true;
                 }
+            }
+            ui::HitTarget::AiStrip | ui::HitTarget::AiReplyChip { .. } => {
+                let max = ai_strip_scroll_max(&vm, area.width);
+                let prev = state.ai.summary_scroll.min(max);
+                state.ai.scroll_summary(-1, max);
+                changed = state.ai.summary_scroll != prev;
             }
             ui::HitTarget::ThreadBody | ui::HitTarget::ThreadMessage { .. } => {
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(3);
@@ -337,6 +451,12 @@ async fn handle_mouse_event(
                     }
                 }
             }
+            ui::HitTarget::AiStrip | ui::HitTarget::AiReplyChip { .. } => {
+                let max = ai_strip_scroll_max(&vm, area.width);
+                let prev = state.ai.summary_scroll.min(max);
+                state.ai.scroll_summary(1, max);
+                changed = state.ai.summary_scroll != prev;
+            }
             ui::HitTarget::ThreadBody | ui::HitTarget::ThreadMessage { .. } => {
                 let prev = state.scroll_from_bottom;
                 state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(3);
@@ -351,7 +471,7 @@ async fn handle_mouse_event(
     }
 
     if !actions.is_empty() {
-        return execute_actions(state, bridge, config, actions).await;
+        return execute_actions(state, bridge, config, ai_tx, actions).await;
     }
     Ok(if changed {
         EventOutcome::Dirty
@@ -364,6 +484,7 @@ async fn execute_actions(
     state: &mut AppState,
     bridge: &Bridge,
     config: &mut tm_client::Config,
+    ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
     actions: Vec<Action>,
 ) -> anyhow::Result<EventOutcome> {
     let mut quit = false;
@@ -384,12 +505,29 @@ async fn execute_actions(
                 state.toast = Some(("Refreshing…".into(), now_ms() + TOAST_MS));
             }
             Action::OpenChat(guid) => {
+                let switched = state.open_chat_guid.as_deref() != Some(guid.as_str());
                 state.open_chat_guid = Some(guid.clone());
                 state.draft_to = None;
                 state.scroll_from_bottom = 0;
                 state.thread_sel_from_bottom = 0;
                 state.loading_older = false;
+                if switched {
+                    state.ai.generation = state.ai.generation.saturating_add(1);
+                    state.ai.chat_guid = Some(guid.clone());
+                    state.ai.clear_display();
+                }
+                mark_chat_viewed_from_cache(state, bridge, &guid);
                 maybe_prefetch_history(bridge, &guid).await;
+                let _ = std::fs::write(
+                    tm_client::data_dir().join("last_open_chat"),
+                    guid.as_bytes(),
+                );
+                if state.ai.strip_visible {
+                    // Restore from cache when possible; only hit the API if messages changed.
+                    if !restore_ai_from_cache(state, bridge, config, &guid) {
+                        state.ai_request_pending = true;
+                    }
+                }
             }
             Action::SendMessage { target, text } => {
                 let _ = bridge.outbox.send(target, &text).map_err(log_client_err);
@@ -404,7 +542,9 @@ async fn execute_actions(
             Action::RetrySend(client_id) => {
                 let _ = bridge.outbox.retry(&client_id).map_err(log_client_err);
             }
-            Action::MarkViewed(_guid) => {}
+            Action::MarkViewed(guid) => {
+                mark_chat_viewed_from_cache(state, bridge, &guid);
+            }
             Action::ShowToast(msg) => {
                 state.toast = Some((msg, now_ms() + TOAST_MS));
             }
@@ -412,6 +552,19 @@ async fn execute_actions(
                 config.noise_filter = state.noise_filter;
                 if let Err(e) = config.save() {
                     state.toast = Some((format!("noise filter save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::PersistFavorites => {
+                config.favorite_guids = state.favorite_guids.clone();
+                if let Err(e) = config.save() {
+                    state.toast = Some((format!("favorites save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::PersistAiStripVisible => {
+                let ai = config.ai.get_or_insert_with(tm_client::AiConfig::default);
+                ai.strip_visible = state.ai.strip_visible;
+                if let Err(e) = config.save() {
+                    state.toast = Some((format!("AI prefs save failed: {e}"), now_ms() + TOAST_MS));
                 }
             }
             Action::OpenAttachment => {
@@ -431,6 +584,31 @@ async fn execute_actions(
             }
             Action::PasteClipboard => {
                 paste_clipboard(state);
+            }
+            Action::FillComposer(text) => {
+                state.composer_text = text;
+                state.composer_cursor = state.composer_text.chars().count();
+                state.focus = Focus::Composer;
+            }
+            Action::RequestAiAnalysis => {
+                state.ai_request_pending = true;
+            }
+            Action::RequestDraftCritique => {
+                spawn_draft_critique(state, bridge, config, ai_tx);
+            }
+            Action::ApplyDraftRewrite => {
+                if let Some(rewrite) = state.ai.draft_review.rewrite.clone() {
+                    let text = rewrite.trim().to_string();
+                    if !text.is_empty() {
+                        state.composer_text = text;
+                        state.composer_cursor = state.composer_text.chars().count();
+                        state.focus = Focus::Composer;
+                        state.toast = Some(("Rewrite applied".into(), now_ms() + TOAST_MS));
+                    }
+                }
+            }
+            Action::CopySelectedFact => {
+                copy_selected_fact(state);
             }
         }
     }
@@ -473,13 +651,26 @@ async fn apply_font_bump(state: &mut AppState, config: &mut tm_client::Config, s
     }
 }
 
-fn on_sync_update(state: &mut AppState, bridge: &Bridge, upd: SyncUpdate) {
+fn on_sync_update(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &tm_client::Config,
+    ai_debounce: &mut Option<(String, Instant)>,
+    upd: SyncUpdate,
+) {
     match upd {
         SyncUpdate::Status(st) => state.sync_status = st,
         SyncUpdate::ChatsChanged => {}
         SyncUpdate::MessagesChanged { chat_guid } => {
             if state.open_chat_guid.as_deref() == Some(chat_guid.as_str()) {
                 state.loading_older = false;
+                let auto = config
+                    .ai
+                    .as_ref()
+                    .is_some_and(|a| a.enabled && a.auto_refresh);
+                if auto && state.ai.strip_visible {
+                    *ai_debounce = Some((chat_guid, Instant::now()));
+                }
             }
         }
         SyncUpdate::OutboxChanged { .. } => {}
@@ -503,15 +694,34 @@ fn build_snapshot(bridge: &Bridge, state: &AppState) -> anyhow::Result<DataSnaps
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
-    let filtered_guids: Vec<String> = data
-        .chats
-        .iter()
-        .filter(|c| {
-            crate::state::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
+fn mark_open_chat_viewed(state: &mut AppState, snap: &DataSnapshot) {
+    let Some(guid) = state.open_chat_guid.clone() else {
+        return;
+    };
+    if let Some(chat) = snap.chats.iter().find(|c| c.guid == guid) {
+        state.mark_chat_viewed(&guid, chat.last_activity_ms);
+    }
+}
+
+fn mark_chat_viewed_from_cache(state: &mut AppState, bridge: &Bridge, guid: &str) {
+    let activity = bridge
+        .cache
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard.chats().ok().and_then(|chats| {
+                chats
+                    .into_iter()
+                    .find(|c| c.guid == guid)
+                    .map(|c| c.last_activity_ms)
+            })
         })
-        .map(|c| c.guid.clone())
-        .collect();
+        .unwrap_or(0);
+    state.mark_chat_viewed(guid, activity);
+}
+
+fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
+    let filtered_guids = filtered_guids(state, data);
     let chat_count = filtered_guids.len();
 
     let overlay_choices = match &state.overlay {
@@ -550,15 +760,321 @@ fn overlay_choices_from_picker(items: Vec<crate::viewmodel::PickerItem>) -> Vec<
 }
 
 fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
-    let mut rows: Vec<_> = data
+    let mut rows: Vec<crate::viewmodel::ChatRow> = data
         .chats
         .iter()
         .filter(|c| {
             crate::state::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
         })
+        .map(|c| crate::viewmodel::ChatRow {
+            guid: c.guid.clone(),
+            title: c.name.clone(),
+            preview: String::new(),
+            preview_from_me: false,
+            last_activity_ms: c.last_activity_ms,
+            unread: 0,
+            is_group: false,
+            favorited: state.is_favorite(&c.guid),
+        })
         .collect();
-    rows.sort_by_key(|c| std::cmp::Reverse(c.last_activity_ms));
-    rows.into_iter().map(|c| c.guid.clone()).collect()
+    crate::state::sort_chats_favorites_first(&mut rows);
+    rows.into_iter().map(|c| c.guid).collect()
+}
+
+fn ai_strip_scroll_max(vm: &crate::viewmodel::ViewModel, area_width: u16) -> usize {
+    let dock_w = if area_width < ui::layout_narrow_break {
+        area_width
+    } else {
+        area_width
+            .saturating_sub(ui::list_width_for_area(area_width))
+            .saturating_sub(1)
+    };
+    vm.ai_strip
+        .as_ref()
+        .map(|s| ui::ai_strip_max_scroll(s, dock_w))
+        .unwrap_or(0)
+}
+
+fn ai_ui_flags(config: &tm_client::Config) -> (Option<String>, bool) {
+    let Some(ai) = config.ai.as_ref() else {
+        return (None, false);
+    };
+    if !ai.enabled {
+        return (None, false);
+    }
+    let configured = ai.has_credentials();
+    let hint = if configured {
+        None
+    } else {
+        Some("Set [ai] api_key / api_key_cmd or TM_AI_API_KEY in ~/.config/tm/config.toml".into())
+    };
+    (hint, true)
+}
+
+fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
+    match msg {
+        AiResultMsg::Analysis {
+            generation,
+            chat_guid,
+            result,
+        } => {
+            if *generation != state.ai.generation {
+                return;
+            }
+            if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
+                return;
+            }
+            state.ai.loading = false;
+            match result {
+                Ok(analysis) => {
+                    let analysis = ai::normalize_analysis(analysis.clone());
+                    state.ai.error = None;
+                    state.ai.summary = analysis.summary.clone();
+                    state.ai.suggested_replies = analysis.suggested_replies.clone();
+                    // Chronological beats; keep the newest visible after each refresh.
+                    state.ai.pin_summary_to_end();
+                    if let Some(ref fp) = state.ai.last_fingerprint {
+                        let _ = ai::save_analysis(
+                            chat_guid,
+                            &ai::CachedAnalysis {
+                                fingerprint: fp.clone(),
+                                summary: analysis.summary.clone(),
+                                suggested_replies: analysis.suggested_replies.clone(),
+                                updated_ms: now_ms(),
+                            },
+                        );
+                    }
+                    let _ = ai::merge_and_save_facts(chat_guid, &analysis.facts, now_ms());
+                }
+                Err(e) => {
+                    state.ai.error = Some(e.clone());
+                }
+            }
+        }
+        AiResultMsg::DraftCritique { generation, result } => {
+            if *generation != state.ai.draft_review.generation {
+                return;
+            }
+            state.ai.draft_review.loading = false;
+            match result {
+                Ok(critique) => {
+                    state.ai.draft_review.error = None;
+                    state.ai.draft_review.score = Some(critique.score);
+                    state.ai.draft_review.fit = critique.fit.clone();
+                    state.ai.draft_review.summary = critique.summary.clone();
+                    state.ai.draft_review.issues = critique.issues.clone();
+                    state.ai.draft_review.rewrite = critique
+                        .rewrite
+                        .clone()
+                        .filter(|s| !s.trim().is_empty());
+                    if !matches!(state.overlay, Some(OverlayState::DraftReview)) {
+                        state.overlay = Some(OverlayState::DraftReview);
+                    }
+                }
+                Err(e) => {
+                    state.ai.draft_review.error = Some(e.clone());
+                    if !matches!(state.overlay, Some(OverlayState::DraftReview)) {
+                        state.overlay = Some(OverlayState::DraftReview);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Restore cached commentary when the message fingerprint is unchanged.
+/// Returns true if the strip is already up to date (no API call needed).
+fn restore_ai_from_cache(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &tm_client::Config,
+    chat_guid: &str,
+) -> bool {
+    let Some(ai_cfg) = config.ai.as_ref() else {
+        return true;
+    };
+    if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+        return true;
+    }
+    let messages = {
+        let Ok(guard) = bridge.cache.lock() else {
+            return false;
+        };
+        guard
+            .messages(chat_guid, ai_cfg.message_window as usize, None)
+            .unwrap_or_default()
+    };
+    let fp = ai::message_fingerprint(&messages);
+    if state.ai.chat_guid.as_deref() == Some(chat_guid)
+        && state.ai.last_fingerprint.as_deref() == Some(fp.as_str())
+        && !state.ai.summary.is_empty()
+        && state.ai.error.is_none()
+    {
+        return true;
+    }
+    if let Some(cached) = ai::load_if_fingerprint(chat_guid, &fp) {
+        state.ai.chat_guid = Some(chat_guid.to_string());
+        state.ai.apply_cached(&cached);
+        return true;
+    }
+    false
+}
+
+fn maybe_spawn_ai_analysis(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &tm_client::Config,
+    ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
+    chat_guid: &str,
+) {
+    if !state.ai.strip_visible {
+        return;
+    }
+    let Some(ai_cfg) = config.ai.clone() else {
+        return;
+    };
+    if !ai_cfg.enabled {
+        return;
+    }
+    if !ai_cfg.has_credentials() {
+        state.ai.loading = false;
+        state.ai.error = None;
+        return;
+    }
+
+    if restore_ai_from_cache(state, bridge, config, chat_guid) {
+        return;
+    }
+
+    let messages = {
+        let Ok(guard) = bridge.cache.lock() else {
+            return;
+        };
+        guard
+            .messages(chat_guid, ai_cfg.message_window as usize, None)
+            .unwrap_or_default()
+    };
+    let fp = ai::message_fingerprint(&messages);
+    // Another in-flight request already claimed this fingerprint.
+    if state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
+        return;
+    }
+    state.ai.last_fingerprint = Some(fp.clone());
+    state.ai.loading = true;
+    state.ai.error = None;
+    state.ai.chat_guid = Some(chat_guid.to_string());
+
+    let title = bridge
+        .cache
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .chats()
+                .ok()
+                .and_then(|cs| cs.into_iter().find(|c| c.guid == chat_guid).map(|c| c.name))
+        })
+        .unwrap_or_else(|| chat_guid.to_string());
+
+    let generation = state.ai.generation;
+    let guid = chat_guid.to_string();
+    let tx = ai_tx.clone();
+    tokio::spawn(async move {
+        let result = ai::analyze(&ai_cfg, &messages, &title).await;
+        let _ = tx.send(AiResultMsg::Analysis {
+            generation,
+            chat_guid: guid,
+            result,
+        });
+    });
+}
+
+fn spawn_draft_critique(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &tm_client::Config,
+    ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
+) {
+    let draft = state.composer_text.trim().to_string();
+    if draft.is_empty() {
+        state.ai.draft_review.loading = false;
+        state.ai.draft_review.error = Some("Composer is empty".into());
+        return;
+    }
+    let Some(ai_cfg) = config.ai.clone() else {
+        state.ai.draft_review.loading = false;
+        state.ai.draft_review.error =
+            Some("Enable [ai] in ~/.config/tm/config.toml".into());
+        return;
+    };
+    if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+        state.ai.draft_review.loading = false;
+        state.ai.draft_review.error =
+            Some("AI credentials missing ([ai] api_key / api_key_cmd)".into());
+        return;
+    }
+
+    let model = ai_cfg.effective_draft_model();
+    state.ai.draft_review.model = model;
+    state.ai.draft_review.generation = state.ai.draft_review.generation.saturating_add(1);
+    state.ai.draft_review.loading = true;
+    state.ai.draft_review.error = None;
+    let generation = state.ai.draft_review.generation;
+
+    let (messages, title) = if let Some(guid) = state.open_chat_guid.clone() {
+        let messages = {
+            let Ok(guard) = bridge.cache.lock() else {
+                state.ai.draft_review.loading = false;
+                state.ai.draft_review.error = Some("Cache lock failed".into());
+                return;
+            };
+            guard
+                .messages(&guid, ai_cfg.message_window.clamp(6, 20) as usize, None)
+                .unwrap_or_default()
+        };
+        let title = bridge
+            .cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .chats()
+                    .ok()
+                    .and_then(|cs| cs.into_iter().find(|c| c.guid == guid).map(|c| c.name))
+            })
+            .unwrap_or(guid);
+        (messages, title)
+    } else {
+        (Vec::new(), state.draft_to.clone().unwrap_or_else(|| "Draft".into()))
+    };
+
+    let tx = ai_tx.clone();
+    tokio::spawn(async move {
+        let result = ai::critique_draft(&ai_cfg, &messages, &title, &draft).await;
+        let _ = tx.send(AiResultMsg::DraftCritique { generation, result });
+    });
+}
+
+fn copy_selected_fact(state: &mut AppState) {
+    let Some(OverlayState::Facts { selected }) = state.overlay.as_ref() else {
+        return;
+    };
+    let Some(guid) = state.open_chat_guid.as_deref() else {
+        return;
+    };
+    let facts = ai::load_facts(guid);
+    let Some(fact) = facts.get(*selected) else {
+        state.toast = Some(("No fact selected".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    match crate::clipboard::copy_text(&fact.text) {
+        Ok(()) => {
+            state.toast = Some(("Fact copied".into(), now_ms() + TOAST_MS));
+        }
+        Err(e) => {
+            state.toast = Some((format!("Copy failed: {e}"), now_ms() + TOAST_MS));
+        }
+    }
 }
 
 async fn maybe_prefetch_history(bridge: &Bridge, guid: &str) {
@@ -582,6 +1098,56 @@ fn spawn_load_older(bridge: &Bridge, guid: String) {
     tokio::spawn(async move {
         let _ = sync.load_older(&guid).await;
     });
+}
+
+fn maybe_prefetch_images(
+    state: &mut AppState,
+    bridge: &Bridge,
+    messages: &[tm_proto::Message],
+    img_tx: &tokio::sync::mpsc::UnboundedSender<ImageResultMsg>,
+) {
+    const MAX_NEW_PER_FRAME: usize = 2;
+    let mut spawned = 0usize;
+    // Prefer newest messages first (likely on screen).
+    for msg in messages.iter().rev() {
+        if spawned >= MAX_NEW_PER_FRAME {
+            break;
+        }
+        let Some(att) = msg.attachments.first() else {
+            continue;
+        };
+        if !media::looks_like_image(att.mime.as_deref(), att.name.as_deref()) {
+            continue;
+        }
+        if state.images.is_pending_or_ready(&att.id) {
+            continue;
+        }
+        state.images.mark_pending(&att.id);
+        let id = att.id.clone();
+        let mime = att.mime.clone();
+        let client = bridge.client.clone();
+        let tx = img_tx.clone();
+        spawned += 1;
+        tokio::spawn(async move {
+            let result = match client.download_attachment(&id).await {
+                Ok(path) => {
+                    match tokio::task::spawn_blocking(move || {
+                        media::decode_image_path(&path, mime.as_deref())
+                    })
+                    .await
+                    {
+                        Ok(inner) => inner,
+                        Err(e) => Err(format!("image decode task: {e}")),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(ImageResultMsg {
+                attachment_id: id,
+                result,
+            });
+        });
+    }
 }
 
 fn spawn_refresh_messages(bridge: &Bridge, guid: String) {
@@ -782,7 +1348,7 @@ fn open_local_path(path: &std::path::Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

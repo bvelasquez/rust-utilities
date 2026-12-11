@@ -30,6 +30,12 @@ pub struct ViewModel {
     pub unicode: bool,
     /// When set, status bar shows the active noise filter (e.g. `Noise:hide`).
     pub noise_filter_label: Option<String>,
+    /// How many leading `chats` rows are favorites (for section headers).
+    pub favorite_count: usize,
+    /// Sticky AI strip above the composer (None / collapsed → not drawn).
+    pub ai_strip: Option<AiStripView>,
+    /// True when AI is configured enough to show `a AI` in the status bar.
+    pub ai_configured: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -69,6 +75,45 @@ pub struct ChatRow {
     pub last_activity_ms: i64,
     pub unread: u32,
     pub is_group: bool,
+    pub favorited: bool,
+}
+
+/// Sticky AI commentary strip above the composer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AiStripView {
+    pub loading: bool,
+    pub summary: String,
+    pub suggested_replies: Vec<String>,
+    pub error: Option<String>,
+    /// Shown when AI is enabled but credentials are missing.
+    pub setup_hint: Option<String>,
+    /// Lines scrolled down into the wrapped summary viewport.
+    pub summary_scroll: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactRow {
+    pub text: String,
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactsView {
+    pub chat_title: String,
+    pub facts: Vec<FactRow>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DraftReviewView {
+    pub loading: bool,
+    pub score: Option<u8>,
+    pub fit: String,
+    pub summary: String,
+    pub issues: Vec<String>,
+    pub rewrite: Option<String>,
+    pub error: Option<String>,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +134,7 @@ pub struct ThreadView {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Bubble carries many display fields by design.
 pub enum ThreadItem {
     DaySeparator {
         ms: i64,
@@ -119,6 +165,32 @@ pub struct Bubble {
     pub attachment_ids: Vec<String>,
     /// First attachment label for display (`Image: foo.jpg`), if any.
     pub attachment_label: Option<String>,
+    /// MIME of the first attachment (used for image detection).
+    pub attachment_mime: Option<String>,
+    /// Original filename of the first attachment, if any.
+    pub attachment_name: Option<String>,
+    /// True when the first attachment looks like an image.
+    pub attachment_is_image: bool,
+    /// Halfblock/braille thumbnail when decoded; none while loading / non-image.
+    pub image_thumb: Option<ImageThumbView>,
+    /// True while a thumbnail download/decode is in flight.
+    pub image_loading: bool,
+    /// When true, image rows are layout placeholders — pixel protocol paints over them.
+    pub image_pixel_slot: bool,
+}
+
+/// One Unicode halfblock cell (terminal-agnostic image preview).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageCellView {
+    pub ch: char,
+    pub fg: [u8; 3],
+    pub bg: [u8; 3],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageThumbView {
+    /// Row-major halfblock cells.
+    pub rows: Vec<Vec<ImageCellView>>,
 }
 
 /// One reaction kind with a count (e.g. thumbs-up × 2).
@@ -160,6 +232,8 @@ pub enum Overlay {
     QuickSwitcher(PickerView),
     NewMessage(NewMessageView),
     Help,
+    Facts(FactsView),
+    DraftReview(DraftReviewView),
 }
 
 /// Fuzzy picker (Ctrl-K).

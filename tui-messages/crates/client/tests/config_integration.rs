@@ -26,6 +26,8 @@ fn load_save_and_redact() {
         ui_scale: 125,
         font_size: None,
         noise_filter: tm_client::NoiseFilterMode::default(),
+        favorite_guids: Vec::new(),
+        ai: None,
     };
     cfg.save().unwrap();
     let loaded = Config::load().unwrap().unwrap();
@@ -79,6 +81,8 @@ fn resolve_token_cmd() {
         ui_scale: 125,
         font_size: None,
         noise_filter: tm_client::NoiseFilterMode::default(),
+        favorite_guids: Vec::new(),
+        ai: None,
     };
     assert_eq!(cfg.resolve_token().unwrap(), "tm_from_cmd");
 }

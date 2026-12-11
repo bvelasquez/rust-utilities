@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod cache;
 pub mod config;
 pub mod connect;
@@ -6,10 +7,11 @@ pub mod http;
 pub mod outbox;
 pub mod sync;
 
+pub use ai::{AiClient, AiFact, DraftCritique, ThreadAnalysis};
 pub use cache::Cache;
 pub use config::{
-    clamp_ui_scale, config_dir, data_dir, default_ui_scale, zoom_in_scale, zoom_out_scale, Config,
-    NoiseFilterMode,
+    clamp_ui_scale, config_dir, data_dir, default_ui_scale, zoom_in_scale, zoom_out_scale, AiConfig,
+    Config, NoiseFilterMode,
 };
 pub use error::{ClientError, Result};
 pub use http::Client;

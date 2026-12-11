@@ -4,7 +4,9 @@ members = [
     "crates/proto",
     "crates/server",
     "crates/client",
+    "crates/shell",
     "crates/tui",
+    "crates/gui",
 ]
 exclude = ["spike"]
 
@@ -18,7 +20,9 @@ authors = ["Barry Velasquez"]
 tm-proto = { path = "crates/proto" }
 tm-server = { path = "crates/server" }
 tm-client = { path = "crates/client" }
+tm-shell = { path = "crates/shell" }
 tm-tui = { path = "crates/tui" }
+tm-gui = { path = "crates/gui" }
 
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -56,6 +60,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 toml = "0.8"
 url = "2"
 
+eframe = { version = "0.31", default-features = true, features = ["persistence"] }
+egui = "0.31"
+kamadak-exif = "0.6"
+rfd = "0.15"
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 unicode-width = "0.2"
@@ -64,6 +72,8 @@ fuzzy-matcher = "0.3"
 ratatui-textarea = "0.9"
 serde_yaml = "0.9"
 arboard = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+ratatui-image = { version = "12.0", default-features = false, features = ["crossterm"] }
 
 http-body-util = "0.1"
 assert_cmd = "2"

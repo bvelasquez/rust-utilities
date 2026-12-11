@@ -28,3 +28,6 @@ colors:
   warn: "#E5A219"
   err: "#E53935"
   header_bg: "#17212B"
+  ai_strip_bg: "#1C2733"
+  ai_chip_bg: "#2B5278"
+  favorite: "#E5A219"

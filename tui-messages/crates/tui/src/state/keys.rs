@@ -1,8 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::actions::Action;
-use super::app_state::{AppState, OverlayState};
-use super::composer_edit;
+use super::{Action, AppState, OverlayState};
+use tm_shell::state::composer_edit;
 use tm_client::SendTarget;
 
 use crate::viewmodel::Focus;
@@ -54,6 +53,9 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
             KeyCode::Char('=') | KeyCode::Char('+') => return vec![Action::ZoomIn],
             KeyCode::Char('-') | KeyCode::Char('_') => return vec![Action::ZoomOut],
             KeyCode::Char('r') => return vec![Action::Refresh],
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                return request_draft_critique(state);
+            }
             _ => {}
         }
     }
@@ -148,6 +150,21 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
                 state.list_cursor = 0;
                 actions.push(Action::PersistNoiseFilter);
                 actions.push(Action::ShowToast(state.noise_filter.toast_label().into()));
+            }
+        }
+        (_, KeyCode::Char('*')) => {
+            if !typing_in_filter(state) {
+                actions.extend(toggle_favorite_action(state));
+            }
+        }
+        (_, KeyCode::Char('a')) => {
+            if !typing_in_filter(state) {
+                actions.extend(toggle_ai_strip(state));
+            }
+        }
+        (_, KeyCode::Char('F')) => {
+            if !typing_in_filter(state) {
+                actions.extend(open_facts_overlay(state));
             }
         }
         (_, KeyCode::Char('j') | KeyCode::Down) => {
@@ -277,6 +294,20 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
             // `c` = copy code / message (same as y smart yank).
             actions.push(Action::CopySelectedMessage);
         }
+        KeyCode::Char('*') => {
+            actions.extend(toggle_favorite_action(state));
+        }
+        KeyCode::Char('a') => {
+            actions.extend(toggle_ai_strip(state));
+        }
+        KeyCode::Char('F') => {
+            actions.extend(open_facts_overlay(state));
+        }
+        KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') => {
+            if let Some(idx) = reply_chip_index(key.code) {
+                actions.extend(fill_suggested_reply(state, idx));
+            }
+        }
         _ => {}
     }
     actions
@@ -360,6 +391,13 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         KeyCode::Enter if shift || alt || ctrl => {
             composer_edit::insert_newline(&mut state.composer_text, &mut state.composer_cursor)
         }
+        KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3')
+            if !ctrl && state.composer_text.is_empty() && state.ai.strip_visible =>
+        {
+            if let Some(idx) = reply_chip_index(key.code) {
+                actions.extend(fill_suggested_reply(state, idx));
+            }
+        }
         KeyCode::Char(c) if !ctrl => {
             composer_edit::insert_char(&mut state.composer_text, &mut state.composer_cursor, c);
             state.quit_armed = false;
@@ -371,6 +409,43 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
 fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
     let mut actions = Vec::new();
+    if matches!(state.overlay, Some(OverlayState::DraftReview)) {
+        match key.code {
+            KeyCode::Esc => {
+                state.overlay = None;
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if state
+                    .ai
+                    .draft_review
+                    .rewrite
+                    .as_ref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    actions.push(Action::ApplyDraftRewrite);
+                }
+                state.overlay = None;
+            }
+            _ => {}
+        }
+        return actions;
+    }
+    if matches!(state.overlay, Some(OverlayState::Facts { .. })) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => bump_overlay_selection(state, -1),
+            KeyCode::Down | KeyCode::Char('j') => bump_overlay_selection(state, 1),
+            KeyCode::Char('y') | KeyCode::Char('c') => {
+                actions.push(Action::CopySelectedFact);
+            }
+            KeyCode::Enter => {
+                actions.push(Action::CopySelectedFact);
+                state.overlay = None;
+            }
+            _ => {}
+        }
+        return actions;
+    }
     match key.code {
         KeyCode::Esc => {
             state.overlay = None;
@@ -425,7 +500,7 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
     let selected = match overlay {
         OverlayState::QuickSwitcher { selected, .. }
         | OverlayState::NewMessage { selected, .. } => *selected,
-        OverlayState::Help => {
+        OverlayState::Help | OverlayState::Facts { .. } | OverlayState::DraftReview => {
             state.overlay = None;
             return actions;
         }
@@ -479,14 +554,96 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
     };
     match overlay {
         OverlayState::QuickSwitcher { selected, .. }
-        | OverlayState::NewMessage { selected, .. } => {
+        | OverlayState::NewMessage { selected, .. }
+        | OverlayState::Facts { selected } => {
             if delta < 0 {
                 *selected = selected.saturating_sub(1);
             } else {
                 *selected = selected.saturating_add(1);
             }
         }
-        OverlayState::Help => {}
+        OverlayState::Help | OverlayState::DraftReview => {}
+    }
+}
+
+fn request_draft_critique(state: &mut AppState) -> Vec<Action> {
+    let draft = state.composer_text.trim().to_string();
+    if draft.is_empty() {
+        return vec![Action::ShowToast(
+            "Type a reply in the composer, then Ctrl-G to review".into(),
+        )];
+    }
+    if state.open_chat_guid.is_none() && state.draft_to.is_none() {
+        return vec![Action::ShowToast("Open a chat first".into())];
+    }
+    state.focus = Focus::Composer;
+    state.overlay = Some(OverlayState::DraftReview);
+    state.ai.draft_review.clear_result();
+    state.ai.draft_review.loading = true;
+    state.ai.draft_review.error = None;
+    vec![Action::RequestDraftCritique]
+}
+
+fn toggle_favorite_action(state: &mut AppState) -> Vec<Action> {
+    let Some(guid) = state
+        .open_chat_guid
+        .clone()
+        .or_else(|| state.selected_chat_guid.clone())
+    else {
+        return vec![Action::ShowToast("No chat to favorite".into())];
+    };
+    let now_fav = state.toggle_favorite(&guid);
+    vec![
+        Action::PersistFavorites,
+        Action::ShowToast(if now_fav {
+            "Favorited".into()
+        } else {
+            "Unfavorited".into()
+        }),
+    ]
+}
+
+fn toggle_ai_strip(state: &mut AppState) -> Vec<Action> {
+    state.ai.strip_visible = !state.ai.strip_visible;
+    let msg = if state.ai.strip_visible {
+        "AI strip on"
+    } else {
+        "AI strip off"
+    };
+    let mut actions = vec![
+        Action::PersistAiStripVisible,
+        Action::ShowToast(msg.into()),
+    ];
+    if state.ai.strip_visible && state.open_chat_guid.is_some() {
+        actions.push(Action::RequestAiAnalysis);
+    }
+    actions
+}
+
+fn open_facts_overlay(state: &mut AppState) -> Vec<Action> {
+    if state.open_chat_guid.is_none() {
+        return vec![Action::ShowToast("Open a chat to view facts".into())];
+    }
+    state.overlay = Some(OverlayState::Facts { selected: 0 });
+    Vec::new()
+}
+
+fn reply_chip_index(code: KeyCode) -> Option<usize> {
+    match code {
+        KeyCode::Char('1') => Some(0),
+        KeyCode::Char('2') => Some(1),
+        KeyCode::Char('3') => Some(2),
+        _ => None,
+    }
+}
+
+fn fill_suggested_reply(state: &AppState, index: usize) -> Vec<Action> {
+    if !state.ai.strip_visible {
+        return Vec::new();
+    }
+    match state.ai.suggested_replies.get(index) {
+        Some(text) if !text.is_empty() => vec![Action::FillComposer(text.clone())],
+        _ => Vec::new(),
     }
 }
 
@@ -593,6 +750,64 @@ mod tests {
         assert_eq!(st.noise_filter, NoiseFilterMode::All);
         handle_key(&mut st, key_char('f'), &KeyContext::default());
         assert_eq!(st.noise_filter, NoiseFilterMode::Hide);
+    }
+
+    #[test]
+    fn favorite_star_toggles_and_persists() {
+        let mut st = AppState::default();
+        st.selected_chat_guid = Some("c1".into());
+        let acts = handle_key(&mut st, key_char('*'), &KeyContext::default());
+        assert!(st.is_favorite("c1"));
+        assert!(acts.iter().any(|a| matches!(a, Action::PersistFavorites)));
+        let acts = handle_key(&mut st, key_char('*'), &KeyContext::default());
+        assert!(!st.is_favorite("c1"));
+        assert!(acts.iter().any(|a| matches!(a, Action::PersistFavorites)));
+    }
+
+    #[test]
+    fn ctrl_g_requests_draft_critique() {
+        let mut st = AppState::default();
+        st.open_chat_guid = Some("c1".into());
+        st.composer_text = "Sounds good, see you then.".into();
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &KeyContext::default(),
+        );
+        assert!(matches!(st.overlay, Some(OverlayState::DraftReview)));
+        assert!(st.ai.draft_review.loading);
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::RequestDraftCritique)));
+    }
+
+    #[test]
+    fn ctrl_g_empty_composer_toasts() {
+        let mut st = AppState::default();
+        st.open_chat_guid = Some("c1".into());
+        let acts = handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &KeyContext::default(),
+        );
+        assert!(st.overlay.is_none());
+        assert!(acts.iter().any(|a| matches!(a, Action::ShowToast(_))));
+    }
+
+    #[test]
+    fn ai_strip_toggle_requests_analysis() {
+        let mut st = AppState::default();
+        st.open_chat_guid = Some("c1".into());
+        st.ai.strip_visible = false;
+        st.focus = Focus::Thread;
+        let acts = handle_key(&mut st, key_char('a'), &KeyContext::default());
+        assert!(st.ai.strip_visible);
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::PersistAiStripVisible)));
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::RequestAiAnalysis)));
     }
 
     #[test]

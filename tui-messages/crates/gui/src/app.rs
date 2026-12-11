@@ -1,0 +1,1353 @@
+//! Desktop shell: tokio sync bridge polled from each egui frame.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use image::DynamicImage;
+use tm_client::{Client, SyncUpdate};
+use tm_proto::Chat;
+use tm_shell::media::{decode_image_path, ThumbStatus};
+use tm_shell::state::{build_view_model_with_ai, sort_chats_favorites_first};
+use tm_shell::sync_bridge::{self, Bridge};
+use tm_shell::{Action, AppState, ChatRow, DataSnapshot, Focus, OverlayState, ViewModel};
+
+use crate::persist::GuiLayout;
+use crate::theme::{self, Theme};
+use crate::time::{local_offset_secs, now_ms};
+use crate::ui::{self, queue_send};
+
+const TOAST_MS: i64 = 4_000;
+const MIN_MESSAGES: usize = 40;
+const AI_DEBOUNCE: Duration = Duration::from_millis(1_200);
+const REPAINT_IDLE: Duration = Duration::from_millis(500);
+
+enum Inbox {
+    Sync(SyncUpdate),
+    Ai(AiResultMsg),
+    Image(ImageResultMsg),
+    Toast(String),
+}
+
+struct AiResultMsg {
+    kind: AiKind,
+}
+
+enum AiKind {
+    Analysis {
+        generation: u64,
+        chat_guid: String,
+        result: Result<tm_client::ThreadAnalysis, String>,
+    },
+    DraftCritique {
+        generation: u64,
+        result: Result<tm_client::DraftCritique, String>,
+    },
+}
+
+struct ImageResultMsg {
+    attachment_id: String,
+    result: Result<DynamicImage, String>,
+}
+
+pub struct GuiApp {
+    rt: tokio::runtime::Handle,
+    bridge: Bridge,
+    config: tm_client::Config,
+    state: AppState,
+    inbox_tx: std::sync::mpsc::Sender<Inbox>,
+    inbox_rx: std::sync::mpsc::Receiver<Inbox>,
+    textures: HashMap<String, egui::TextureHandle>,
+    layout: GuiLayout,
+    ai_debounce: Option<(String, Instant)>,
+    load_older_at: Option<Instant>,
+    focus_filter: bool,
+    focus_composer: bool,
+    scroll_list: bool,
+    scroll_thread: bool,
+    quit: bool,
+}
+
+impl Drop for GuiApp {
+    fn drop(&mut self) {
+        self.bridge.shutdown();
+    }
+}
+
+pub fn run() -> anyhow::Result<()> {
+    let config = match tm_client::Config::load() {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            anyhow::bail!("No configuration. Run `tm connect` to pair with your Mac.");
+        }
+        Err(err) => anyhow::bail!("{err}"),
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (bridge, mut updates) = rt.block_on(sync_bridge::start(&config))?;
+    let handle = rt.handle().clone();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx_sync = tx.clone();
+    handle.spawn(async move {
+        while let Some(upd) = updates.recv().await {
+            if tx_sync.send(Inbox::Sync(upd)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let state = AppState {
+        sync_status: bridge.initial_status(),
+        noise_filter: config.noise_filter,
+        favorite_guids: config.favorite_guids.clone(),
+        ai: tm_shell::ai::AiSession::from_config(config.ai.as_ref()),
+        ..AppState::default()
+    };
+
+    let app_seed = GuiApp {
+        rt: handle,
+        bridge,
+        config,
+        state,
+        inbox_tx: tx,
+        inbox_rx: rx,
+        textures: HashMap::new(),
+        layout: GuiLayout::default(),
+        ai_debounce: None,
+        load_older_at: None,
+        focus_filter: false,
+        focus_composer: false,
+        scroll_list: false,
+        scroll_thread: false,
+        quit: false,
+    };
+
+    // `enter` lets `tokio::spawn` inside the outbox see this thread's runtime.
+    // `block_on` above must finish first; nesting it under `enter` panics.
+    let _guard = rt.enter();
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([760.0, 480.0])
+            .with_title("Messages")
+            .with_app_id("tm-gui"),
+        persist_window: true,
+        ..Default::default()
+    };
+    tracing::info!("opening tm-gui");
+    eframe::run_native(
+        "tm-gui",
+        native,
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            let mut app = app_seed;
+            app.layout = GuiLayout::load(cc.storage);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|err| anyhow::anyhow!("eframe: {err}"))?;
+    Ok(())
+}
+
+impl eframe::App for GuiApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.layout.save(storage);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_inbox();
+        self.state.clear_toast_if_expired(now_ms());
+        self.tick_load_older();
+        self.tick_ai();
+
+        let drop_actions = self.take_dropped_files(ctx);
+        if self.execute(drop_actions) {
+            ctx.request_repaint();
+        }
+
+        let mut snap = self.build_snapshot();
+        self.mark_open_chat_viewed(&snap);
+        let guids = filtered_guids(&self.state, &snap);
+        sync_list_selection(&mut self.state, &guids);
+        let key_actions = self.key_actions(ctx, &guids);
+        if self.execute(key_actions) {
+            snap = self.build_snapshot();
+        }
+        self.prefetch(snap.open_messages.as_slice());
+        let vm = self.make_vm(&snap);
+        self.sync_textures(ctx, &vm);
+
+        self.draw_drop_overlay(ctx, &vm);
+
+        let ui_actions = self.draw(ctx, &vm, &snap.chats);
+        if self.execute(ui_actions) {
+            ctx.request_repaint();
+        }
+        // Key and button handlers set `ai_request_pending` after the first tick.
+        self.tick_ai();
+        if self.quit {
+            self.bridge.shutdown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint_after(REPAINT_IDLE);
+    }
+}
+
+impl GuiApp {
+    fn drain_inbox(&mut self) {
+        while let Ok(msg) = self.inbox_rx.try_recv() {
+            match msg {
+                Inbox::Sync(upd) => self.on_sync(upd),
+                Inbox::Ai(msg) => apply_ai_result(&mut self.state, msg),
+                Inbox::Image(msg) => match msg.result {
+                    Ok(img) => self.state.images.finish_ok(msg.attachment_id, img),
+                    Err(err) => self.state.images.finish_err(msg.attachment_id, err),
+                },
+                Inbox::Toast(msg) => self.toast(msg),
+            }
+        }
+    }
+
+    fn on_sync(&mut self, upd: SyncUpdate) {
+        match upd {
+            SyncUpdate::Status(status) => self.state.sync_status = status,
+            SyncUpdate::ChatsChanged => {}
+            SyncUpdate::MessagesChanged { chat_guid } => {
+                if self.state.open_chat_guid.as_deref() == Some(chat_guid.as_str()) {
+                    self.state.loading_older = false;
+                    self.load_older_at = None;
+                    let auto = self
+                        .config
+                        .ai
+                        .as_ref()
+                        .is_some_and(|ai| ai.enabled && ai.auto_refresh);
+                    if auto && self.state.ai.strip_visible {
+                        self.ai_debounce = Some((chat_guid, Instant::now()));
+                    }
+                }
+            }
+            SyncUpdate::OutboxChanged { .. } => {}
+        }
+    }
+
+    fn tick_load_older(&mut self) {
+        if self.state.loading_older
+            && self
+                .load_older_at
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(8))
+        {
+            self.state.loading_older = false;
+            self.load_older_at = None;
+        }
+    }
+
+    fn tick_ai(&mut self) {
+        if self.state.ai_request_pending {
+            self.state.ai_request_pending = false;
+            if let Some(guid) = self.state.open_chat_guid.clone() {
+                self.ai_debounce = Some((guid, Instant::now()));
+            }
+        }
+        let ready = self
+            .ai_debounce
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= AI_DEBOUNCE);
+        if ready {
+            if let Some((guid, _)) = self.ai_debounce.take() {
+                self.spawn_analysis(&guid);
+            }
+        }
+    }
+
+    fn build_snapshot(&self) -> DataSnapshot {
+        let status = self.state.sync_status.clone();
+        let Ok(guard) = self.bridge.cache.lock() else {
+            tracing::warn!("cache lock poisoned");
+            return DataSnapshot {
+                status,
+                ..DataSnapshot::default()
+            };
+        };
+        match DataSnapshot::from_cache(
+            &guard,
+            self.state.open_chat_guid.as_deref(),
+            status.clone(),
+            self.state.loading_older,
+            MIN_MESSAGES,
+        ) {
+            Ok(snap) => snap,
+            Err(err) => {
+                tracing::warn!("snapshot: {err}");
+                DataSnapshot {
+                    status,
+                    ..DataSnapshot::default()
+                }
+            }
+        }
+    }
+
+    fn make_vm(&self, snap: &DataSnapshot) -> ViewModel {
+        let (hint, configured) = ai_flags(&self.config);
+        build_view_model_with_ai(
+            &self.state,
+            snap,
+            now_ms(),
+            local_offset_secs(),
+            true,
+            hint,
+            configured,
+        )
+    }
+
+    fn draw(&mut self, ctx: &egui::Context, vm: &ViewModel, chats: &[Chat]) -> Vec<Action> {
+        let theme = Theme::dark();
+        let scroll_list = std::mem::take(&mut self.scroll_list);
+        let scroll_thread = std::mem::take(&mut self.scroll_thread);
+        let mut actions = Vec::new();
+
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(32.0)
+            .frame(panel_frame(theme.header).stroke(egui::Stroke::new(1.0_f32, theme.hairline)))
+            .show(ctx, |ui| ui::show_status(ui, vm, &theme));
+
+        let side = egui::SidePanel::left("chats")
+            .resizable(true)
+            .default_width(self.layout.side_width)
+            .width_range(220.0..=480.0)
+            .frame(
+                panel_frame(theme.bg)
+                    .stroke(egui::Stroke::new(1.0_f32, theme.hairline))
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
+            )
+            .show(ctx, |ui| {
+                actions.extend(ui::show_chat_list(
+                    ui,
+                    vm,
+                    &mut self.state,
+                    &theme,
+                    &mut self.focus_filter,
+                    scroll_list,
+                ));
+            });
+        self.layout.side_width = side.response.rect.width().clamp(220.0, 480.0);
+
+        egui::CentralPanel::default()
+            .frame(panel_frame(theme.bg).inner_margin(egui::Margin::symmetric(16, 12)))
+            .show(ctx, |ui| {
+                actions.extend(ui::show_thread(
+                    ui,
+                    vm,
+                    &mut self.state,
+                    &theme,
+                    &self.textures,
+                    scroll_thread,
+                    &mut self.focus_composer,
+                    &mut self.layout,
+                ));
+            });
+
+        actions.extend(ui::show_overlays(ctx, &mut self.state, chats, &theme));
+        actions
+    }
+
+    fn key_actions(&mut self, ctx: &egui::Context, guids: &[String]) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let typing = ctx.wants_keyboard_input();
+        ctx.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                if self.state.overlay.take().is_some() {
+                    return;
+                }
+                if !self.state.chat_filter.is_empty() {
+                    self.state.chat_filter.clear();
+                    self.state.list_cursor = 0;
+                    return;
+                }
+                if self.state.focus != Focus::ChatList {
+                    self.state.focus = Focus::ChatList;
+                }
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Q) {
+                self.quit = true;
+                actions.push(Action::Quit);
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::K) {
+                self.state.overlay = Some(OverlayState::QuickSwitcher {
+                    query: String::new(),
+                    selected: 0,
+                });
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::G) {
+                actions.push(Action::RequestDraftCritique);
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::R) {
+                actions.push(Action::Refresh);
+                return;
+            }
+
+            if self.state.overlay.is_some() {
+                self.overlay_keys(input, &mut actions);
+                return;
+            }
+
+            // Match TUI / common chat apps: Enter sends; Shift/Ctrl/Alt+Enter = newline.
+            // Consume bare Enter before TextEdit sees it while the composer is focused.
+            if self.state.focus == Focus::Composer
+                && input.key_pressed(egui::Key::Enter)
+                && !input.modifiers.shift
+                && !input.modifiers.alt
+                && !input.modifiers.command
+            {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                actions.extend(queue_send(&mut self.state));
+                return;
+            }
+
+            if typing {
+                return;
+            }
+
+            let down = input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown);
+            let up = input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp);
+            if down || up {
+                let delta = if down { 1 } else { -1 };
+                match self.state.focus {
+                    Focus::ChatList => {
+                        nudge_list(&mut self.state, guids, delta);
+                        self.scroll_list = true;
+                    }
+                    Focus::Thread | Focus::Composer => {
+                        self.nudge_thread(delta);
+                    }
+                }
+                return;
+            }
+            if input.key_pressed(egui::Key::Enter) {
+                if self.state.focus == Focus::ChatList {
+                    if let Some(guid) = self.state.selected_chat_guid.clone() {
+                        self.state.focus = Focus::Thread;
+                        actions.push(Action::OpenChat(guid));
+                    }
+                }
+                return;
+            }
+            if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Slash) {
+                self.state.overlay = Some(OverlayState::Help);
+                return;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Slash) {
+                self.focus_filter = true;
+                self.state.focus = Focus::ChatList;
+                return;
+            }
+            if input.key_pressed(egui::Key::F) {
+                actions.extend(self.toggle_favorite(None));
+                return;
+            }
+            if input.key_pressed(egui::Key::A) {
+                actions.push(Action::RequestAiAnalysis);
+                return;
+            }
+            if input.key_pressed(egui::Key::Y)
+                || (self.state.focus == Focus::Thread
+                    && input.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
+            {
+                actions.push(Action::CopySelectedMessage);
+                return;
+            }
+            if input.key_pressed(egui::Key::Tab) {
+                self.state.focus = match self.state.focus {
+                    Focus::ChatList => Focus::Thread,
+                    Focus::Thread => {
+                        self.focus_composer = true;
+                        Focus::Composer
+                    }
+                    Focus::Composer => Focus::ChatList,
+                };
+                return;
+            }
+            if input.key_pressed(egui::Key::Q) {
+                if self.state.quit_armed {
+                    self.quit = true;
+                    actions.push(Action::Quit);
+                } else {
+                    self.state.quit_armed = true;
+                    actions.push(Action::ShowToast("Press q again to quit".into()));
+                }
+            } else if other_key_pressed(input) {
+                self.state.quit_armed = false;
+            }
+        });
+        actions
+    }
+
+    fn overlay_keys(&mut self, input: &mut egui::InputState, actions: &mut Vec<Action>) {
+        let down = input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown);
+        let up = input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp);
+        match self.state.overlay.clone() {
+            Some(OverlayState::Facts { selected }) => {
+                let n = self
+                    .state
+                    .open_chat_guid
+                    .as_deref()
+                    .map(tm_shell::ai::load_facts)
+                    .map(|f| f.len())
+                    .unwrap_or(0);
+                let mut next = selected;
+                if down && n > 0 {
+                    next = (selected + 1).min(n.saturating_sub(1));
+                } else if up {
+                    next = selected.saturating_sub(1);
+                }
+                if let Some(OverlayState::Facts { selected }) = self.state.overlay.as_mut() {
+                    *selected = next;
+                }
+                if input.key_pressed(egui::Key::Enter) {
+                    actions.push(Action::CopySelectedFact);
+                }
+            }
+            Some(OverlayState::QuickSwitcher { .. }) => {}
+            Some(OverlayState::DraftReview)
+                if input.key_pressed(egui::Key::Enter) && input.modifiers.command =>
+            {
+                actions.push(Action::ApplyDraftRewrite);
+            }
+            _ => {}
+        }
+        if let Some(OverlayState::QuickSwitcher { query, selected }) = self.state.overlay.clone() {
+            if input.key_pressed(egui::Key::Enter) {
+                let chats = self
+                    .bridge
+                    .cache
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.chats().ok())
+                    .unwrap_or_default();
+                let picker = tm_shell::state::overlay::quick_switcher_results(&chats, &query, 20);
+                if let Some(item) = picker.results.get(selected) {
+                    if let Some(guid) = item.chat_guid.clone() {
+                        self.state.overlay = None;
+                        self.state.focus = Focus::Thread;
+                        actions.push(Action::OpenChat(guid));
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute(&mut self, actions: Vec<Action>) -> bool {
+        if actions.is_empty() {
+            return false;
+        }
+        for action in actions {
+            match action {
+                Action::Quit => self.quit = true,
+                Action::ZoomIn | Action::ZoomOut => {}
+                Action::Refresh => {
+                    self.bridge.sync.request_refresh();
+                    if let Some(guid) = self.state.open_chat_guid.clone() {
+                        let sync = Arc::clone(&self.bridge.sync);
+                        self.rt.spawn(async move {
+                            let _ = sync.refresh_messages(&guid).await;
+                        });
+                    }
+                    self.toast("Refreshing…");
+                }
+                Action::OpenChat(guid) => self.open_chat(guid),
+                Action::SendMessage { target, text } => {
+                    if let Err(err) = self.bridge.outbox.send(target, &text) {
+                        self.toast(format!("Send failed: {err}"));
+                    }
+                    self.state.draft_to = None;
+                }
+                Action::LoadOlder(guid) => self.spawn_load_older(guid),
+                Action::RetrySend(client_id) => {
+                    if let Err(err) = self.bridge.outbox.retry(&client_id) {
+                        self.toast(format!("Retry failed: {err}"));
+                    }
+                }
+                Action::MarkViewed(guid) => self.mark_chat_viewed_guid(&guid),
+                Action::ShowToast(msg) => self.toast(msg),
+                Action::PersistNoiseFilter => {
+                    self.config.noise_filter = self.state.noise_filter;
+                    if let Err(err) = self.config.save() {
+                        self.toast(format!("noise filter save failed: {err}"));
+                    }
+                }
+                Action::PersistFavorites => {
+                    self.config.favorite_guids = self.state.favorite_guids.clone();
+                    if let Err(err) = self.config.save() {
+                        self.toast(format!("favorites save failed: {err}"));
+                    }
+                }
+                Action::PersistAiStripVisible => {
+                    let ai = self
+                        .config
+                        .ai
+                        .get_or_insert_with(tm_client::AiConfig::default);
+                    ai.strip_visible = self.state.ai.strip_visible;
+                    if let Err(err) = self.config.save() {
+                        self.toast(format!("AI prefs save failed: {err}"));
+                    }
+                }
+                Action::OpenAttachment => {
+                    self.toast("Image preview is on the selected message");
+                }
+                Action::AttachFile(path) => {
+                    self.send_attachment_file(path);
+                }
+                Action::CopySelectedMessage => self.copy_selected(true),
+                Action::CopySelectedMessageFull => self.copy_selected(false),
+                Action::NudgeThreadSelection { delta } => self.nudge_thread(delta),
+                Action::PasteClipboard => match crate::clipboard::paste_text() {
+                    Ok(text) if !text.is_empty() => {
+                        tm_shell::state::composer_edit::insert_paste(
+                            &mut self.state.composer_text,
+                            &mut self.state.composer_cursor,
+                            &text,
+                        );
+                        self.state.focus = Focus::Composer;
+                        self.focus_composer = true;
+                    }
+                    Ok(_) => self.toast("Clipboard empty"),
+                    Err(err) => self.toast(err),
+                },
+                Action::FillComposer(text) => {
+                    self.state.composer_text = text;
+                    self.state.composer_cursor = self.state.composer_text.chars().count();
+                    self.state.focus = Focus::Composer;
+                    self.focus_composer = true;
+                }
+                Action::RequestAiAnalysis => {
+                    self.state.ai_request_pending = true;
+                    if !self.state.ai.strip_visible {
+                        self.state.ai.strip_visible = true;
+                    }
+                }
+                Action::RequestDraftCritique => self.spawn_critique(),
+                Action::ApplyDraftRewrite => {
+                    if let Some(rewrite) = self.state.ai.draft_review.rewrite.clone() {
+                        let text = rewrite.trim().to_string();
+                        if !text.is_empty() {
+                            self.state.composer_text = text;
+                            self.state.composer_cursor = self.state.composer_text.chars().count();
+                            self.state.focus = Focus::Composer;
+                            self.focus_composer = true;
+                            self.state.overlay = None;
+                            self.toast("Rewrite applied");
+                        }
+                    }
+                }
+                Action::CopySelectedFact => self.copy_fact(),
+            }
+        }
+        true
+    }
+
+    fn take_dropped_files(&self, ctx: &egui::Context) -> Vec<Action> {
+        let paths: Vec<String> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.as_ref().map(|p| p.display().to_string()))
+                .collect()
+        });
+        paths.into_iter().map(Action::AttachFile).collect()
+    }
+
+    fn draw_drop_overlay(&self, ctx: &egui::Context, vm: &ViewModel) {
+        let hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let theme = Theme::dark();
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("drop-overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_rect(screen, egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(140));
+                let msg = if vm.thread.is_some() {
+                    "Drop to attach to this chat"
+                } else {
+                    "Open a chat first, then drop a file"
+                };
+                ui.painter().text(
+                    screen.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    egui::FontId::proportional(22.0),
+                    theme.accent_fg,
+                );
+            });
+    }
+
+    fn send_attachment_file(&mut self, path: String) {
+        let Some(chat) = self.state.open_chat_guid.clone() else {
+            self.toast("Open a chat to attach a file");
+            return;
+        };
+        let path = std::path::PathBuf::from(path.trim().trim_matches('"'));
+        if !path.is_file() {
+            self.toast(format!("not a file: {}", path.display()));
+            return;
+        }
+        self.toast("Uploading attachment…");
+        let client = self.bridge.client.clone();
+        let sync = Arc::clone(&self.bridge.sync);
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let msg = match client.upload_and_send_file(&chat, &path).await {
+                Ok(_) => {
+                    sync.request_refresh();
+                    "Attachment queued".to_string()
+                }
+                Err(err) => format!("attach failed: {err}"),
+            };
+            let _ = tx.send(Inbox::Toast(msg));
+        });
+    }
+
+    fn open_chat(&mut self, guid: String) {
+        let switched = self.state.open_chat_guid.as_deref() != Some(guid.as_str());
+        self.state.open_chat_guid = Some(guid.clone());
+        self.state.selected_chat_guid = Some(guid.clone());
+        self.state.draft_to = None;
+        self.state.scroll_from_bottom = 0;
+        self.state.thread_sel_from_bottom = 0;
+        self.state.loading_older = false;
+        if switched {
+            self.state.ai.generation = self.state.ai.generation.saturating_add(1);
+            self.state.ai.chat_guid = Some(guid.clone());
+            self.state.ai.clear_display();
+            self.textures.clear();
+        }
+        self.mark_chat_viewed_guid(&guid);
+        self.maybe_prefetch_history(&guid);
+        let _ = std::fs::write(
+            tm_client::data_dir().join("last_open_chat"),
+            guid.as_bytes(),
+        );
+        if self.state.ai.strip_visible && !self.restore_ai_from_cache(&guid) {
+            self.state.ai_request_pending = true;
+        }
+    }
+
+    fn mark_open_chat_viewed(&mut self, snap: &DataSnapshot) {
+        let Some(guid) = self.state.open_chat_guid.clone() else {
+            return;
+        };
+        if let Some(chat) = snap.chats.iter().find(|c| c.guid == guid) {
+            self.state
+                .mark_chat_viewed(&guid, chat.last_activity_ms);
+        }
+    }
+
+    fn mark_chat_viewed_guid(&mut self, guid: &str) {
+        let activity = self
+            .bridge
+            .cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.chats().ok().and_then(|chats| {
+                    chats
+                        .into_iter()
+                        .find(|c| c.guid == guid)
+                        .map(|c| c.last_activity_ms)
+                })
+            })
+            .unwrap_or(0);
+        self.state.mark_chat_viewed(guid, activity);
+    }
+
+    fn toggle_favorite(&mut self, guid: Option<String>) -> Vec<Action> {
+        let guid = guid.or_else(|| match self.state.focus {
+            Focus::Thread | Focus::Composer => self
+                .state
+                .open_chat_guid
+                .clone()
+                .or_else(|| self.state.selected_chat_guid.clone()),
+            Focus::ChatList => self
+                .state
+                .selected_chat_guid
+                .clone()
+                .or_else(|| self.state.open_chat_guid.clone()),
+        });
+        let Some(guid) = guid else {
+            return vec![Action::ShowToast("Select a chat first".into())];
+        };
+        let on = self.state.toggle_favorite(&guid);
+        vec![
+            Action::PersistFavorites,
+            Action::ShowToast(if on { "Favorited" } else { "Unfavorited" }.into()),
+        ]
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.state.toast = Some((msg.into(), now_ms() + TOAST_MS));
+    }
+
+    fn spawn_load_older(&mut self, guid: String) {
+        if self.state.loading_older {
+            return;
+        }
+        self.state.loading_older = true;
+        self.load_older_at = Some(Instant::now());
+        let sync = Arc::clone(&self.bridge.sync);
+        self.rt.spawn(async move {
+            let _ = sync.load_older(&guid).await;
+        });
+    }
+
+    fn maybe_prefetch_history(&mut self, guid: &str) {
+        let need = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return;
+            };
+            guard
+                .messages(guid, MIN_MESSAGES, None)
+                .map(|msgs| msgs.len() < MIN_MESSAGES)
+                .unwrap_or(false)
+        };
+        if need {
+            self.spawn_load_older(guid.to_string());
+        }
+    }
+
+    fn nudge_thread(&mut self, delta: i32) {
+        let Some(chat) = self.state.open_chat_guid.clone() else {
+            return;
+        };
+        let count = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return;
+            };
+            guard
+                .messages(&chat, 200, None)
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        if count == 0 {
+            self.state.thread_sel_from_bottom = 0;
+            return;
+        }
+        let max = count - 1;
+        if delta > 0 {
+            self.state.thread_sel_from_bottom =
+                (self.state.thread_sel_from_bottom + delta as usize).min(max);
+        } else {
+            self.state.thread_sel_from_bottom = self
+                .state
+                .thread_sel_from_bottom
+                .saturating_sub((-delta) as usize);
+        }
+        self.state.focus = Focus::Thread;
+        self.scroll_thread = true;
+    }
+
+    fn copy_selected(&mut self, prefer_otp: bool) {
+        let Some(chat) = self.state.open_chat_guid.clone() else {
+            self.toast("Open a chat to copy");
+            return;
+        };
+        let sel = self.state.thread_sel_from_bottom;
+        let locked = self.bridge.cache.lock();
+        let text = match locked.as_ref() {
+            Ok(guard) => match guard.messages(&chat, 200, None) {
+                Ok(msgs) if !msgs.is_empty() => {
+                    let idx = sel.min(msgs.len() - 1);
+                    msgs.iter().rev().nth(idx).map(|msg| {
+                        let body = msg.text.trim();
+                        if !body.is_empty() {
+                            body.to_string()
+                        } else {
+                            msg.attachments
+                                .first()
+                                .and_then(|att| att.name.clone())
+                                .filter(|name| !name.is_empty())
+                                .unwrap_or_else(|| "[attachment]".into())
+                        }
+                    })
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let poisoned = locked.is_err();
+        drop(locked);
+        if poisoned {
+            self.toast("Cache locked");
+            return;
+        }
+        let Some(text) = text else {
+            self.toast("Nothing to copy");
+            return;
+        };
+        let (yank, is_code) = if prefer_otp {
+            crate::clipboard::message_for_clipboard(&text)
+        } else {
+            (text.trim().to_string(), false)
+        };
+        if yank.is_empty() {
+            self.toast("Nothing to copy");
+            return;
+        }
+        match crate::clipboard::copy_text(&yank) {
+            Ok(()) => {
+                let preview = if yank.chars().count() > 40 {
+                    let short: String = yank.chars().take(37).collect();
+                    format!("{short}…")
+                } else {
+                    yank
+                };
+                let msg = if is_code {
+                    format!("Copied code {preview}")
+                } else {
+                    format!("Copied: {preview}")
+                };
+                self.toast(msg);
+            }
+            Err(err) => self.toast(err),
+        }
+    }
+
+    fn copy_fact(&mut self) {
+        let Some(OverlayState::Facts { selected }) = self.state.overlay else {
+            return;
+        };
+        let Some(guid) = self.state.open_chat_guid.as_deref() else {
+            return;
+        };
+        let facts = tm_shell::ai::load_facts(guid);
+        let Some(fact) = facts.get(selected) else {
+            self.toast("No fact selected");
+            return;
+        };
+        match crate::clipboard::copy_text(&fact.text) {
+            Ok(()) => self.toast("Fact copied"),
+            Err(err) => self.toast(format!("Copy failed: {err}")),
+        }
+    }
+
+    fn prefetch(&mut self, messages: &[tm_proto::Message]) {
+        const MAX_NEW: usize = 2;
+        let mut spawned = 0usize;
+        for msg in messages.iter().rev() {
+            if spawned >= MAX_NEW {
+                break;
+            }
+            let Some(att) = msg.attachments.first() else {
+                continue;
+            };
+            if !tm_shell::media::looks_like_image(att.mime.as_deref(), att.name.as_deref()) {
+                continue;
+            }
+            if self.state.images.is_pending_or_ready(&att.id) {
+                continue;
+            }
+            self.state.images.mark_pending(&att.id);
+            let id = att.id.clone();
+            let mime = att.mime.clone();
+            let client = self.bridge.client.clone();
+            let tx = self.inbox_tx.clone();
+            spawned += 1;
+            self.rt.spawn(async move {
+                let result = download_decode(client, &id, mime).await;
+                let _ = tx.send(Inbox::Image(ImageResultMsg {
+                    attachment_id: id,
+                    result,
+                }));
+            });
+        }
+    }
+
+    fn sync_textures(&mut self, ctx: &egui::Context, vm: &ViewModel) {
+        let Some(thread) = vm.thread.as_ref() else {
+            self.textures.clear();
+            return;
+        };
+        let mut keep = HashSet::new();
+        for item in &thread.items {
+            let tm_shell::ThreadItem::Bubble(bubble) = item else {
+                continue;
+            };
+            if !bubble.attachment_is_image {
+                continue;
+            }
+            let Some(id) = bubble.attachment_ids.first() else {
+                continue;
+            };
+            keep.insert(id.clone());
+            if self.textures.contains_key(id) {
+                continue;
+            }
+            let Some(ThumbStatus::Ready(ready)) = self.state.images.get(id) else {
+                continue;
+            };
+            let image = std::sync::Arc::clone(&ready.image);
+            let color = color_image(&image, 1600);
+            let handle = ctx.load_texture(format!("att-{id}"), color, egui::TextureOptions::LINEAR);
+            self.textures.insert(id.clone(), handle);
+        }
+        self.textures.retain(|id, _| keep.contains(id));
+    }
+
+    fn restore_ai_from_cache(&mut self, chat_guid: &str) -> bool {
+        let Some(ai_cfg) = self.config.ai.as_ref() else {
+            return true;
+        };
+        if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+            return true;
+        }
+        let messages = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return false;
+            };
+            guard
+                .messages(chat_guid, ai_cfg.message_window as usize, None)
+                .unwrap_or_default()
+        };
+        let fp = tm_shell::ai::message_fingerprint(&messages);
+        if self.state.ai.chat_guid.as_deref() == Some(chat_guid)
+            && self.state.ai.last_fingerprint.as_deref() == Some(fp.as_str())
+            && !self.state.ai.summary.is_empty()
+            && self.state.ai.error.is_none()
+        {
+            return true;
+        }
+        if let Some(cached) = tm_shell::ai::load_if_fingerprint(chat_guid, &fp) {
+            self.state.ai.chat_guid = Some(chat_guid.to_string());
+            self.state.ai.apply_cached(&cached);
+            return true;
+        }
+        false
+    }
+
+    fn spawn_analysis(&mut self, chat_guid: &str) {
+        if !self.state.ai.strip_visible {
+            return;
+        }
+        let Some(ai_cfg) = self.config.ai.clone() else {
+            return;
+        };
+        if !ai_cfg.enabled {
+            return;
+        }
+        if !ai_cfg.has_credentials() {
+            self.state.ai.loading = false;
+            self.state.ai.error = None;
+            return;
+        }
+        if self.restore_ai_from_cache(chat_guid) {
+            return;
+        }
+        let messages = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return;
+            };
+            guard
+                .messages(chat_guid, ai_cfg.message_window as usize, None)
+                .unwrap_or_default()
+        };
+        let fp = tm_shell::ai::message_fingerprint(&messages);
+        if self.state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && self.state.ai.loading {
+            return;
+        }
+        self.state.ai.last_fingerprint = Some(fp);
+        self.state.ai.loading = true;
+        self.state.ai.error = None;
+        self.state.ai.chat_guid = Some(chat_guid.to_string());
+        let title = self
+            .bridge
+            .cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.chats().ok().and_then(|chats| {
+                    chats
+                        .into_iter()
+                        .find(|chat| chat.guid == chat_guid)
+                        .map(|chat| chat.name)
+                })
+            })
+            .unwrap_or_else(|| chat_guid.to_string());
+        let generation = self.state.ai.generation;
+        let guid = chat_guid.to_string();
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let result = tm_shell::ai::analyze(&ai_cfg, &messages, &title).await;
+            let _ = tx.send(Inbox::Ai(AiResultMsg {
+                kind: AiKind::Analysis {
+                    generation,
+                    chat_guid: guid,
+                    result,
+                },
+            }));
+        });
+    }
+
+    fn spawn_critique(&mut self) {
+        self.state.overlay = Some(OverlayState::DraftReview);
+        let draft = self.state.composer_text.trim().to_string();
+        if draft.is_empty() {
+            self.state.ai.draft_review.loading = false;
+            self.state.ai.draft_review.error = Some("Composer is empty".into());
+            return;
+        }
+        let Some(ai_cfg) = self.config.ai.clone() else {
+            self.state.ai.draft_review.loading = false;
+            self.state.ai.draft_review.error =
+                Some("Enable [ai] in ~/.config/tm/config.toml".into());
+            return;
+        };
+        if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+            self.state.ai.draft_review.loading = false;
+            self.state.ai.draft_review.error =
+                Some("AI credentials missing ([ai] api_key / api_key_cmd)".into());
+            return;
+        }
+        self.state.ai.draft_review.model = ai_cfg.effective_draft_model();
+        self.state.ai.draft_review.generation =
+            self.state.ai.draft_review.generation.saturating_add(1);
+        self.state.ai.draft_review.loading = true;
+        self.state.ai.draft_review.error = None;
+        self.state.ai.draft_review.clear_result();
+        let generation = self.state.ai.draft_review.generation;
+        let (messages, title) = if let Some(guid) = self.state.open_chat_guid.clone() {
+            let messages = {
+                let Ok(guard) = self.bridge.cache.lock() else {
+                    self.state.ai.draft_review.loading = false;
+                    self.state.ai.draft_review.error = Some("Cache lock failed".into());
+                    return;
+                };
+                guard
+                    .messages(&guid, ai_cfg.message_window.clamp(6, 20) as usize, None)
+                    .unwrap_or_default()
+            };
+            let title = self
+                .bridge
+                .cache
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    guard.chats().ok().and_then(|chats| {
+                        chats
+                            .into_iter()
+                            .find(|chat| chat.guid == guid)
+                            .map(|chat| chat.name)
+                    })
+                })
+                .unwrap_or(guid);
+            (messages, title)
+        } else {
+            (
+                Vec::new(),
+                self.state
+                    .draft_to
+                    .clone()
+                    .unwrap_or_else(|| "Draft".into()),
+            )
+        };
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let result = tm_shell::ai::critique_draft(&ai_cfg, &messages, &title, &draft).await;
+            let _ = tx.send(Inbox::Ai(AiResultMsg {
+                kind: AiKind::DraftCritique { generation, result },
+            }));
+        });
+    }
+}
+
+fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
+    match msg.kind {
+        AiKind::Analysis {
+            generation,
+            chat_guid,
+            result,
+        } => {
+            if generation != state.ai.generation {
+                return;
+            }
+            if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
+                return;
+            }
+            state.ai.loading = false;
+            match result {
+                Ok(analysis) => {
+                    let analysis = tm_shell::ai::normalize_analysis(analysis);
+                    state.ai.error = None;
+                    state.ai.summary = analysis.summary.clone();
+                    state.ai.suggested_replies = analysis.suggested_replies.clone();
+                    state.ai.pin_summary_to_end();
+                    if let Some(fp) = state.ai.last_fingerprint.clone() {
+                        let _ = tm_shell::ai::save_analysis(
+                            &chat_guid,
+                            &tm_shell::ai::CachedAnalysis {
+                                fingerprint: fp,
+                                summary: analysis.summary.clone(),
+                                suggested_replies: analysis.suggested_replies.clone(),
+                                updated_ms: now_ms(),
+                            },
+                        );
+                    }
+                    let _ =
+                        tm_shell::ai::merge_and_save_facts(&chat_guid, &analysis.facts, now_ms());
+                }
+                Err(err) => state.ai.error = Some(err),
+            }
+        }
+        AiKind::DraftCritique { generation, result } => {
+            if generation != state.ai.draft_review.generation {
+                return;
+            }
+            state.ai.draft_review.loading = false;
+            match result {
+                Ok(critique) => {
+                    state.ai.draft_review.error = None;
+                    state.ai.draft_review.score = Some(critique.score);
+                    state.ai.draft_review.fit = critique.fit;
+                    state.ai.draft_review.summary = critique.summary;
+                    state.ai.draft_review.issues = critique.issues;
+                    state.ai.draft_review.rewrite =
+                        critique.rewrite.filter(|text| !text.trim().is_empty());
+                }
+                Err(err) => state.ai.draft_review.error = Some(err),
+            }
+            if !matches!(state.overlay, Some(OverlayState::DraftReview)) {
+                state.overlay = Some(OverlayState::DraftReview);
+            }
+        }
+    }
+}
+
+async fn download_decode(
+    client: Client,
+    id: &str,
+    mime: Option<String>,
+) -> Result<DynamicImage, String> {
+    match client.download_attachment(id).await {
+        Ok(path) => {
+            match tokio::task::spawn_blocking(move || decode_image_path(&path, mime.as_deref()))
+                .await
+            {
+                Ok(inner) => inner,
+                Err(err) => Err(format!("image decode task: {err}")),
+            }
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn color_image(img: &DynamicImage, max_edge: u32) -> egui::ColorImage {
+    let prepared = if img.width().max(img.height()) > max_edge {
+        img.thumbnail(max_edge, max_edge)
+    } else {
+        img.clone()
+    };
+    let rgba = prepared.to_rgba8();
+    egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )
+}
+
+fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
+    let mut rows: Vec<ChatRow> = data
+        .chats
+        .iter()
+        .filter(|chat| {
+            tm_shell::state::noise::chat_passes_filters(
+                chat,
+                &state.chat_filter,
+                state.noise_filter,
+            )
+        })
+        .map(|chat| ChatRow {
+            guid: chat.guid.clone(),
+            title: chat.name.clone(),
+            preview: String::new(),
+            preview_from_me: false,
+            last_activity_ms: chat.last_activity_ms,
+            unread: 0,
+            is_group: false,
+            favorited: state.is_favorite(&chat.guid),
+        })
+        .collect();
+    sort_chats_favorites_first(&mut rows);
+    rows.into_iter().map(|row| row.guid).collect()
+}
+
+fn sync_list_selection(state: &mut AppState, guids: &[String]) {
+    if guids.is_empty() {
+        state.selected_chat_guid = None;
+        return;
+    }
+    if let Some(guid) = state.selected_chat_guid.clone() {
+        if let Some(idx) = guids.iter().position(|g| g == &guid) {
+            state.list_cursor = idx;
+        }
+    }
+    if state.list_cursor >= guids.len() {
+        state.list_cursor = guids.len() - 1;
+    }
+    state.selected_chat_guid = Some(guids[state.list_cursor].clone());
+}
+
+fn nudge_list(state: &mut AppState, guids: &[String], delta: i32) {
+    if guids.is_empty() {
+        return;
+    }
+    if delta > 0 {
+        state.list_cursor = (state.list_cursor + delta as usize).min(guids.len() - 1);
+    } else {
+        state.list_cursor = state.list_cursor.saturating_sub((-delta) as usize);
+    }
+    state.selected_chat_guid = Some(guids[state.list_cursor].clone());
+    state.focus = Focus::ChatList;
+}
+
+fn ai_flags(config: &tm_client::Config) -> (Option<String>, bool) {
+    let Some(ai) = config.ai.as_ref() else {
+        return (None, false);
+    };
+    if !ai.enabled {
+        return (None, false);
+    }
+    let configured = ai.has_credentials();
+    let hint = if configured {
+        None
+    } else {
+        Some("Set [ai] api_key / api_key_cmd or TM_AI_API_KEY in ~/.config/tm/config.toml".into())
+    };
+    (hint, true)
+}
+
+fn panel_frame(fill: egui::Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+}
+
+fn other_key_pressed(input: &egui::InputState) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key,
+                pressed: true,
+                ..
+            } if *key != egui::Key::Q
+        )
+    })
+}

@@ -42,7 +42,10 @@ fn render_vm(vm: &ViewModel, w: u16, h: u16) -> Buffer {
     prepare_truecolor_for_draw();
     let backend = TestBackend::new(w, h);
     let mut term = Terminal::new(backend).expect("terminal");
-    term.draw(|f| draw(f, vm)).expect("draw");
+    term.draw(|f| {
+        let _ = draw(f, vm);
+    })
+    .expect("draw");
     term.backend().buffer().clone()
 }
 
@@ -255,6 +258,12 @@ fn wrapping_emoji_cjk() {
                     reactions: vec![],
                     attachment_ids: vec![],
                     attachment_label: None,
+                    attachment_mime: None,
+                    attachment_name: None,
+                    attachment_is_image: false,
+                    image_thumb: None,
+                    image_loading: false,
+                    image_pixel_slot: false,
             })],
             scroll_from_bottom: 0,
             selected_item_index: None,
@@ -277,7 +286,9 @@ fn no_color_env_does_not_panic() {
     let vm = sample_view_model();
     let backend = TestBackend::new(100, 24);
     let mut term = Terminal::new(backend).expect("terminal");
-    let _ = term.draw(|f| draw(f, &vm));
+    let _ = term.draw(|f| {
+        let _ = draw(f, &vm);
+    });
     match prev {
         Some(v) => std::env::set_var("NO_COLOR", v),
         None => std::env::remove_var("NO_COLOR"),
@@ -296,6 +307,7 @@ fn list_truncation_wide_title() {
             last_activity_ms: now,
             unread: 0,
             is_group: false,
+            favorited: false,
         }],
         selected_chat: Some(0),
         now_ms: now,
@@ -331,6 +343,12 @@ fn perf_five_thousand_bubbles_under_250ms() {
                     reactions: vec![],
                     attachment_ids: vec![],
                     attachment_label: None,
+                    attachment_mime: None,
+                    attachment_name: None,
+                    attachment_is_image: false,
+                    image_thumb: None,
+                    image_loading: false,
+                    image_pixel_slot: false,
         }));
     }
     let vm = ViewModel {
@@ -378,6 +396,12 @@ fn performance_guard_single_draw() {
                     reactions: vec![],
                     attachment_ids: vec![],
                     attachment_label: None,
+                    attachment_mime: None,
+                    attachment_name: None,
+                    attachment_is_image: false,
+                    image_thumb: None,
+                    image_loading: false,
+                    image_pixel_slot: false,
         }));
     }
     let vm = ViewModel {

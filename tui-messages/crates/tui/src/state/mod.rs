@@ -1,19 +1,12 @@
-//! TUI persistent and session state (State agent).
+//! TUI state: shell brain plus crossterm key handling.
 
-mod actions;
-mod app_state;
-mod composer_edit;
 mod keys;
-pub(crate) mod noise;
-pub(crate) mod overlay;
-mod snapshot;
-mod view_model;
 
-pub use actions::Action;
-pub use app_state::{AppState, OverlayState};
 pub use keys::{apply_paste, handle_key, sync_list_selection, KeyContext, OverlayChoice};
-pub use snapshot::DataSnapshot;
-pub use view_model::build_view_model;
+pub use tm_shell::state::{
+    build_view_model, build_view_model_with_ai, selected_image_for_graphics,
+    sort_chats_favorites_first, Action, AppState, DataSnapshot, noise, overlay, OverlayState,
+};
 
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]

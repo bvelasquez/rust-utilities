@@ -4,7 +4,7 @@
 
 ![tui-messages TUI](docs/images/tui-messages-hero.jpg)
 
-Your Mac keeps Messages signed in. `tmd` reads `chat.db` and sends via Messages.app; `tm` is a ratatui client (and agent-friendly CLI) you run on Linux, another Mac, or wherever.
+Your Mac keeps Messages signed in. `tmd` reads `chat.db` and sends via Messages.app; `tm` is a ratatui client (and agent-friendly CLI) you run on Linux, another Mac, or wherever. `tm-gui` is an optional egui desktop window that shares the same sync/AI brain.
 
 - **Remote inbox** — browse chats, history, reactions, and attachments over HTTP
 - **Send from anywhere** — text + file paths; Mac does the AppleScript / Messages work
@@ -13,8 +13,8 @@ Your Mac keeps Messages signed in. `tmd` reads `chat.db` and sends via Messages.
 Self-hosted only: message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transport.
 
 **Mac:** `make install` → `tmd setup` → grant **Full Disk Access** to `/Applications/tmd.app`.  
-**Client:** `tm connect '<link>'` then `tm`.  
-**Linux client (this repo):** after changes, `make update-beast`.
+**Client:** `tm connect '<link>'` then `tm` (terminal) or `tm-gui` (desktop).  
+**Linux client (this repo):** after changes, `make update-beast` / `make install-client`.
 
 ## Quick start
 
@@ -97,11 +97,38 @@ Mouse: click a chat to open it; click a bubble to select; **double-click** or **
 | `Ctrl/Cmd-V` | paste → composer | paste → composer | paste into composer |
 | `o` | — | open newest attachment | — |
 | `Ctrl-T` | send composer text as file path (any focus) | send composer text as file path (any focus) | send composer text as file path |
+| `*` | toggle favorite (pin to top) | toggle favorite | — |
+| `a` | toggle AI strip | toggle AI strip | — |
+| `F` | facts overlay (open chat) | facts overlay | — |
+| `Ctrl-G` | grade composer draft | grade composer draft | grade draft (fit/spelling/rewrite) |
+| `1`/`2`/`3` | — | fill AI reply chip | fill chip if composer empty |
 | `Enter` + Shift/Alt/Ctrl | — | — | newline |
 | `Ctrl-D` | quit | quit | quit |
 | `Ctrl-C` | quit (confirm if typing in composer) | quit | quit |
 
 Overlays: `↑`/`↓`, `Ctrl-p`/`Ctrl-n`, type to filter, `Enter` to confirm, `Esc` to close.
+
+### Favorites & AI
+
+- **Favorites** — `*` pins a chat to the top of the list (saved as `favorite_guids` in config).
+- **AI strip** — sticky commentary + reply chips above the composer. Configure OpenAI-compatible access in `~/.config/tm/config.toml`:
+
+```toml
+[ai]
+enabled = true
+base_url = "https://api.openai.com/v1"
+# api_key = "sk-..."          # or prefer:
+# api_key_cmd = "op read ..."
+model = "gpt-4o-mini"
+draft_model = "groq/openai/gpt-oss-20b"   # Ctrl-G draft critique
+message_window = 40
+auto_refresh = true
+strip_visible = true
+```
+
+Env overrides: `TM_AI_API_KEY`, `TM_AI_BASE_URL`, `TM_AI_MODEL`, `TM_AI_DRAFT_MODEL`. Keys are never printed by `tm config`. Toggle the strip with `a`; open extracted facts with `F` (or `tm facts <chat>` / `tm facts --open`). Grade a composer draft with `Ctrl-G` (Enter applies rewrite).
+
+**Images** — select an image message for a preview. Kitty / Sixel / iTerm2 get real pixel graphics; other terminals fall back to Unicode braille. HEIC uses ImageMagick (`magick`) when available. Press `o` to open the full file externally.
 
 ## Themes
 
@@ -134,6 +161,7 @@ See [docs/theme.example.yaml](docs/theme.example.yaml) for the schema (colors, `
 | `send` | `--chat` \| `--to`, `[text]`, `--no-wait`, `--json` | `OutboxItem` |
 | `capabilities` | `--json` | CLI + exit codes + env |
 | `config` | `--json` | path, redacted secrets |
+| `facts` | `[chat]` \| `--open`, `--json` | AI facts for a chat |
 | *(no subcommand)* | `--json` | TUI |
 
 **Exit codes:** `0` ok · `1` error · `2` not configured / unauthorized · `3` ambiguous chat · `4` not found · `5` send failed · `6` timeout. With `--json`, errors go to stderr as `{"error":{"code","message"}}`.

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 tm-client = { workspace = true }
 tm-proto = { workspace = true }
+tm-shell = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 ratatui-textarea = { workspace = true }
@@ -35,8 +36,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 arboard = { workspace = true }
 base64 = { workspace = true }
+image = { workspace = true }
+ratatui-image = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }

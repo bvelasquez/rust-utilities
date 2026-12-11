@@ -231,6 +231,8 @@ async fn diagnose_ordering_with_config() {
         ui_scale: 125,
         font_size: None,
         noise_filter: tm_client::NoiseFilterMode::default(),
+        favorite_guids: Vec::new(),
+        ai: None,
     };
 
     let checks = diagnose(Some(&cfg)).await;

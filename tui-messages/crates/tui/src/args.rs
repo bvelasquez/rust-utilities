@@ -26,6 +26,18 @@ pub enum Command {
     Capabilities,
     /// Show config path and redacted values.
     Config,
+    /// Show AI-extracted facts for a chat.
+    Facts(FactsArgs),
+}
+
+#[derive(Args)]
+pub struct FactsArgs {
+    /// Chat GUID or name fragment (required unless `--open`).
+    pub chat: Option<String>,
+
+    /// Use the chat last opened in the TUI.
+    #[arg(long)]
+    pub open: bool,
 }
 
 #[derive(Args)]

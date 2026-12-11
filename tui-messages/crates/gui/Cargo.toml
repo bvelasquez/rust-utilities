@@ -1,0 +1,31 @@
+[package]
+name = "tm-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "tm_gui"
+
+[[bin]]
+name = "tm-gui"
+path = "src/main.rs"
+
+[dependencies]
+tm-shell = { workspace = true }
+tm-client = { workspace = true }
+tm-proto = { workspace = true }
+eframe = { workspace = true }
+egui = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+image = { workspace = true }
+arboard = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+serde = { workspace = true }
+rfd = { workspace = true }

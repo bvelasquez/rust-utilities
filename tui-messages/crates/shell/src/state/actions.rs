@@ -14,6 +14,10 @@ pub enum Action {
     ShowToast(String),
     /// Persist `AppState.noise_filter` into config.toml.
     PersistNoiseFilter,
+    /// Persist `AppState.favorite_guids` into config.toml.
+    PersistFavorites,
+    /// Persist AI strip visibility into config.toml `[ai].strip_visible`.
+    PersistAiStripVisible,
     /// Download + open the newest attachment in the open thread.
     OpenAttachment,
     /// Attach a local file path and send it (Phase 3).
@@ -26,4 +30,14 @@ pub enum Action {
     NudgeThreadSelection { delta: i32 },
     /// Paste system clipboard into the composer (focuses composer if needed).
     PasteClipboard,
+    /// Replace composer text with a suggested reply (and focus composer).
+    FillComposer(String),
+    /// Request AI analysis for the open chat (debounced externally).
+    RequestAiAnalysis,
+    /// Critique the current composer draft against the open thread.
+    RequestDraftCritique,
+    /// Apply the AI rewrite into the composer (from DraftReview overlay).
+    ApplyDraftRewrite,
+    /// Copy the selected fact from the Facts overlay.
+    CopySelectedFact,
 }

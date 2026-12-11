@@ -40,6 +40,8 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         ),
         Overlay::NewMessage(n) => draw_new_message(frame, popup, theme, n),
         Overlay::Help => draw_help(frame, popup, theme),
+        Overlay::Facts(f) => draw_facts(frame, popup, theme, f),
+        Overlay::DraftReview(d) => draw_draft_review(frame, popup, theme, d),
     }
 }
 
@@ -169,20 +171,169 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(block, area);
 
     let text = "\
-Chat list: j/k g/G Enter / f noise n ^K ? q  R refresh  +/- font
-Thread: j/k select msg  y/c copy (2FA code if present)  Y full text
-        PgUp/PgDn scroll  o open file  r retry  R refresh  Tab Esc
-Composer: Enter send  Shift-Enter newline  ^V paste  ^T attach path  Esc
-Copy: y/c · double-click bubble · right-click bubble · Ctrl-Shift-C
-Paste: middle-click · Ctrl/Cmd-V · terminal paste (Ctrl-Shift-V)
-Native select: Shift-drag (kitty/iTerm) bypasses mouse capture
+Chat list: j/k g/G Enter / f noise * favorite  a AI strip  F facts
+        n new  ^K switcher  ? help  R refresh  +/- font  q quit
+Thread: j/k select  y/c copy  Y full  PgUp/PgDn  o file  r retry
+        * favorite  a AI  F facts  1-3 chip  Tab Esc
+        (select image for preview — Kitty/Sixel when available; o opens full)
+Composer: Enter send  Shift-Enter newline  1-3 chip (if empty)  ^V  ^T  Esc
+        Ctrl-G grade draft (spelling/fit/rewrite)
+Copy/Paste: y/c · dbl/right-click · Ctrl-Shift-C · middle-click · Ctrl/Cmd-V
 Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
-Noise: f cycles All → Hide → Only (2FA/bank short-codes; saved)
-Attachments: o opens selected/newest file · path + Ctrl-T to send";
+Noise: f cycles All → Hide → Only (saved)
+AI: configure [ai] in ~/.config/tm/config.toml or TM_AI_API_KEY
+Facts: F opens extracted facts for the open chat (y to copy)
+Draft: Ctrl-G reviews composer text; Enter applies rewrite";
     frame.render_widget(
         Paragraph::new(text)
             .style(theme.style_text().bg(theme.surface))
             .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn draw_facts(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    facts: &crate::viewmodel::FactsView,
+) {
+    let title = format!("Facts — {}", facts.chat_title);
+    let block = modal_block(&title, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if facts.facts.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No facts yet. Enable AI ([ai] in config), open a chat with the strip visible,\nand wait for analysis. Facts accumulate across refreshes.",
+            )
+            .style(theme.style_muted().bg(theme.surface))
+            .wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    let mut lines = Vec::new();
+    for (i, f) in facts.facts.iter().enumerate() {
+        let style = if i == facts.selected {
+            theme.style_selected_row().bg(theme.surface)
+        } else {
+            theme.style_text().bg(theme.surface)
+        };
+        let mut text = f.text.clone();
+        if let Some(ref cat) = f.category {
+            text = format!("[{cat}] {text}");
+        }
+        lines.push(Line::from(Span::styled(
+            format!(" {}", truncate_ellipsis(&text, inner.width.saturating_sub(2))),
+            style,
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        " y/Enter copy · Esc close",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
+fn draw_draft_review(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    review: &crate::viewmodel::DraftReviewView,
+) {
+    let title = if review.model.is_empty() {
+        "Draft review".into()
+    } else {
+        format!("Draft review · {}", review.model)
+    };
+    let block = modal_block(&title, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    if review.loading && review.summary.is_empty() && review.error.is_none() {
+        lines.push(Line::from(Span::styled(
+            " Reviewing draft…",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else if let Some(ref err) = review.error {
+        lines.push(Line::from(Span::styled(
+            format!(" {err}"),
+            theme.style_err().bg(theme.surface),
+        )));
+    } else {
+        let score = review
+            .score
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "-".into());
+        let fit = if review.fit.is_empty() {
+            "-"
+        } else {
+            review.fit.as_str()
+        };
+        let header_style = match fit {
+            "good" => theme.style_ok().bg(theme.surface),
+            "risky" | "bad" => theme.style_warn().bg(theme.surface),
+            _ => theme.style_text().bg(theme.surface),
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" Score {score}/10 · fit: {fit}"),
+            header_style.add_modifier(Modifier::BOLD),
+        )));
+        if !review.summary.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", review.summary),
+                theme.style_text().bg(theme.surface),
+            )));
+        }
+        if !review.issues.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " Issues:",
+                theme.style_muted().bg(theme.surface),
+            )));
+            for issue in &review.issues {
+                lines.push(Line::from(Span::styled(
+                    format!("  * {issue}"),
+                    theme.style_text().bg(theme.surface),
+                )));
+            }
+        } else if review.score.is_some() {
+            lines.push(Line::from(Span::styled(
+                " No issues flagged.",
+                theme.style_muted().bg(theme.surface),
+            )));
+        }
+        if let Some(ref rewrite) = review.rewrite {
+            lines.push(Line::from(Span::raw("")));
+            lines.push(Line::from(Span::styled(
+                " Suggested rewrite:",
+                theme.style_muted().bg(theme.surface),
+            )));
+            for part in rewrite.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!(" {part}"),
+                    theme.style_text().bg(theme.surface),
+                )));
+            }
+        }
+    }
+    lines.push(Line::from(Span::raw("")));
+    let footer = if review.rewrite.as_ref().is_some_and(|s| !s.is_empty()) {
+        " Enter/y apply rewrite · Esc close"
+    } else {
+        " Esc close"
+    };
+    lines.push(Line::from(Span::styled(
+        footer,
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
         inner,
     );
 }

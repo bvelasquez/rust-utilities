@@ -85,6 +85,160 @@ pub struct Config {
     /// Chat-list noise filter (`all` / `hide` / `only`). Cycled with `f` in the TUI.
     #[serde(default)]
     pub noise_filter: NoiseFilterMode,
+    /// Chat GUIDs pinned to the top of the list (client-local).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_guids: Vec<String>,
+    /// Optional OpenAI-compatible AI assistant settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<AiConfig>,
+}
+
+/// OpenAI-compatible chat completions settings (`[ai]` in config.toml).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiConfig {
+    /// Master switch; when false the TUI never calls the API.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Base URL ending before `/chat/completions` (e.g. `https://api.openai.com/v1`).
+    #[serde(default = "default_ai_base_url")]
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Shell command that prints the API key (preferred over storing `api_key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_cmd: Option<String>,
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+    /// Faster model for on-demand draft critique (composer Ctrl-G).
+    #[serde(default = "default_ai_draft_model")]
+    pub draft_model: String,
+    /// Last N messages included in each analysis request.
+    #[serde(default = "default_ai_message_window")]
+    pub message_window: u32,
+    /// Re-run analysis when new messages arrive for the open chat.
+    #[serde(default = "default_true")]
+    pub auto_refresh: bool,
+    /// Whether the sticky AI strip starts visible (`a` toggles; persisted).
+    #[serde(default = "default_true")]
+    pub strip_visible: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ai_base_url() -> String {
+    "https://api.openai.com/v1".into()
+}
+
+fn default_ai_model() -> String {
+    "gpt-4o-mini".into()
+}
+
+fn default_ai_draft_model() -> String {
+    "groq/openai/gpt-oss-20b".into()
+}
+
+fn default_ai_message_window() -> u32 {
+    40
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: default_ai_base_url(),
+            api_key: None,
+            api_key_cmd: None,
+            model: default_ai_model(),
+            draft_model: default_ai_draft_model(),
+            message_window: default_ai_message_window(),
+            auto_refresh: true,
+            strip_visible: true,
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn resolve_api_key(&self) -> Result<String> {
+        if let Ok(env) = std::env::var("TM_AI_API_KEY") {
+            let t = env.trim().to_string();
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+        if let Some(ref t) = self.api_key {
+            if !t.is_empty() {
+                return Ok(t.clone());
+            }
+        }
+        if let Some(ref cmd) = self.api_key_cmd {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .output()
+                .map_err(|e| ClientError::Config(format!("ai.api_key_cmd failed to run: {e}")))?;
+            if !output.status.success() {
+                return Err(ClientError::Config(
+                    "ai.api_key_cmd exited with non-zero status".into(),
+                ));
+            }
+            let token = String::from_utf8(output.stdout)
+                .map_err(|e| ClientError::Config(format!("ai.api_key_cmd stdout not UTF-8: {e}")))?
+                .trim()
+                .to_string();
+            if token.is_empty() {
+                return Err(ClientError::Config(
+                    "ai.api_key_cmd produced empty output".into(),
+                ));
+            }
+            return Ok(token);
+        }
+        Err(ClientError::Config(
+            "no AI API key (set [ai].api_key, api_key_cmd, or TM_AI_API_KEY)".into(),
+        ))
+    }
+
+    /// True when a key source is configured (does not execute `api_key_cmd`).
+    pub fn has_credentials(&self) -> bool {
+        if std::env::var("TM_AI_API_KEY")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+        if self.api_key.as_ref().is_some_and(|s| !s.is_empty()) {
+            return true;
+        }
+        self.api_key_cmd.as_ref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn effective_base_url(&self) -> String {
+        std::env::var("TM_AI_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.base_url.clone())
+    }
+
+    pub fn effective_model(&self) -> String {
+        std::env::var("TM_AI_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    pub fn effective_draft_model(&self) -> String {
+        std::env::var("TM_AI_DRAFT_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if self.draft_model.trim().is_empty() {
+                    default_ai_draft_model()
+                } else {
+                    self.draft_model.clone()
+                }
+            })
+    }
 }
 
 /// Default layout density (100% = theme defaults).
@@ -154,6 +308,8 @@ impl Config {
                     ui_scale: default_ui_scale(),
                     font_size: None,
                     noise_filter: NoiseFilterMode::default(),
+                    favorite_guids: Vec::new(),
+                    ai: None,
                 });
             }
         }
@@ -182,6 +338,7 @@ impl Config {
                     c.font_size = Some(n.clamp(8.0, 48.0));
                 }
             }
+            apply_ai_env_overrides(c);
         }
 
         Ok(cfg)
@@ -257,6 +414,9 @@ impl Config {
             lines.push(format!("font_size = {pt}"));
         }
         lines.push(format!("noise_filter = {}", self.noise_filter.as_str()));
+        if !self.favorite_guids.is_empty() {
+            lines.push(format!("favorite_guids = {} chats", self.favorite_guids.len()));
+        }
         if self.token.is_some() || self.token_cmd.is_some() {
             if let Some(t) = &self.token {
                 lines.push(format!("token = {}", redact_token(t)));
@@ -264,7 +424,72 @@ impl Config {
                 lines.push(format!("token_cmd = {cmd} (runs at runtime)"));
             }
         }
+        if let Some(ref ai) = self.ai {
+            lines.push(format!("ai.enabled = {}", ai.enabled));
+            lines.push(format!("ai.base_url = {}", ai.effective_base_url()));
+            lines.push(format!("ai.model = {}", ai.effective_model()));
+            lines.push(format!("ai.draft_model = {}", ai.effective_draft_model()));
+            lines.push(format!("ai.message_window = {}", ai.message_window));
+            lines.push(format!("ai.auto_refresh = {}", ai.auto_refresh));
+            lines.push(format!("ai.strip_visible = {}", ai.strip_visible));
+            if ai.api_key.is_some() {
+                lines.push(format!(
+                    "ai.api_key = {}",
+                    redact_token(ai.api_key.as_deref().unwrap_or(""))
+                ));
+            } else if let Some(cmd) = &ai.api_key_cmd {
+                lines.push(format!("ai.api_key_cmd = {cmd} (runs at runtime)"));
+            } else if std::env::var("TM_AI_API_KEY").is_ok() {
+                lines.push("ai.api_key = (TM_AI_API_KEY)".into());
+            }
+        }
         lines.join("\n")
+    }
+
+    pub fn is_favorite(&self, guid: &str) -> bool {
+        self.favorite_guids.iter().any(|g| g == guid)
+    }
+
+    pub fn toggle_favorite(&mut self, guid: &str) -> bool {
+        if let Some(pos) = self.favorite_guids.iter().position(|g| g == guid) {
+            self.favorite_guids.remove(pos);
+            false
+        } else {
+            self.favorite_guids.push(guid.to_string());
+            true
+        }
+    }
+
+    /// AI section when present and enabled in config (credentials may still be missing).
+    pub fn ai_enabled(&self) -> bool {
+        self.ai.as_ref().is_some_and(|a| a.enabled)
+    }
+}
+
+fn apply_ai_env_overrides(c: &mut Config) {
+    let wants_ai = c.ai.is_some()
+        || std::env::var("TM_AI_API_KEY").is_ok()
+        || std::env::var("TM_AI_BASE_URL").is_ok()
+        || std::env::var("TM_AI_MODEL").is_ok()
+        || std::env::var("TM_AI_DRAFT_MODEL").is_ok();
+    if !wants_ai {
+        return;
+    }
+    let ai = c.ai.get_or_insert_with(AiConfig::default);
+    if let Ok(url) = std::env::var("TM_AI_BASE_URL") {
+        if !url.trim().is_empty() {
+            ai.base_url = url;
+        }
+    }
+    if let Ok(model) = std::env::var("TM_AI_MODEL") {
+        if !model.trim().is_empty() {
+            ai.model = model;
+        }
+    }
+    if let Ok(model) = std::env::var("TM_AI_DRAFT_MODEL") {
+        if !model.trim().is_empty() {
+            ai.draft_model = model;
+        }
     }
 }
 

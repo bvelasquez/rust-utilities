@@ -3,6 +3,7 @@
 //! FROZEN INTERFACE (parent): `app`/`state` call only the items below; `ui`
 //! consumes only `crate::viewmodel`. Do not change these signatures.
 
+mod ai_strip;
 mod chat_list;
 mod composer;
 pub mod demo;
@@ -31,7 +32,9 @@ use ratatui::Frame;
 
 use crate::viewmodel::ViewModel;
 
+pub use ai_strip::max_summary_scroll as ai_strip_max_scroll;
 pub use hit::{hit_test, sel_from_bottom_for_item, HitTarget};
+pub use layout::{list_width as list_width_for_area, NARROW_BREAK as layout_narrow_break};
 pub use theme::{
     active_theme_info, load_theme, set_ui_scale, ui_scale, zoom_in, zoom_out, Theme,
     ThemeLoadResult,
@@ -64,25 +67,37 @@ pub fn bootstrap_theme(preferred: Option<&str>) -> ThemeLoadResult {
 pub use time::{format_clock, format_day_separator, format_relative, ClockFormat};
 
 /// Draw one full frame from the view model (chat list, thread, composer,
-/// status bar, overlays). Must be a pure function of `vm` and the frame area.
-pub fn draw(frame: &mut Frame, vm: &ViewModel) {
+/// status bar, overlays).
+///
+/// Returns a rect where a pixel-protocol image (Kitty/Sixel/iTerm) should be
+/// painted after this call, if any.
+pub fn draw(frame: &mut Frame, vm: &ViewModel) -> Option<Rect> {
     let area = frame.area();
     let theme = theme::Theme::current();
     let offset_secs = Local::now().offset().local_minus_utc();
 
     paint::fill_bg(frame, area, theme);
 
+    let dock_w = composer_area_width(area, vm.focus);
     let composer_h = if vm.thread.is_some() && area.width >= layout::MIN_COLS {
-        composer_rows(vm, composer_area_width(area, vm.focus))
+        composer_rows(vm, dock_w)
+    } else {
+        0
+    };
+    let ai_h = if vm.thread.is_some() && area.width >= layout::MIN_COLS {
+        vm.ai_strip
+            .as_ref()
+            .map(|s| ai_strip::ai_strip_row_count(s, dock_w))
+            .unwrap_or(0)
     } else {
         0
     };
 
-    let ui_layout = layout::compute_layout(area, vm.focus, composer_h);
+    let ui_layout = layout::compute_layout(area, vm.focus, composer_h, ai_h);
 
     if ui_layout.too_small {
         draw_too_small(frame, area, theme);
-        return;
+        return None;
     }
 
     if let Some(list) = ui_layout.list {
@@ -97,9 +112,10 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) {
         );
     }
 
+    let mut graphics_area = None;
     if let Some(thread_area) = ui_layout.thread {
         if let Some(ref thread) = vm.thread {
-            thread::draw_thread(
+            graphics_area = thread::draw_thread(
                 frame,
                 vm,
                 thread,
@@ -111,6 +127,10 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) {
         } else {
             draw_empty_thread(frame, thread_area, vm, theme);
         }
+    }
+
+    if let (Some(strip_area), Some(strip)) = (ui_layout.ai_strip, vm.ai_strip.as_ref()) {
+        ai_strip::draw_ai_strip(frame, vm, strip, strip_area, theme);
     }
 
     if let Some(comp) = ui_layout.composer {
@@ -125,6 +145,7 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) {
     }
 
     effects::draw_toast(frame, vm, area, theme);
+    graphics_area
 }
 
 /// Geometry of the thread pane for scroll handling. `app` calls this each
@@ -150,8 +171,14 @@ pub fn thread_metrics(vm: &ViewModel, area: Rect) -> ThreadMetrics {
         return ThreadMetrics::default();
     }
 
-    let composer_h = composer_rows(vm, composer_area_width(area, vm.focus));
-    let ui = layout::compute_layout(area, vm.focus, composer_h);
+    let dock_w = composer_area_width(area, vm.focus);
+    let composer_h = composer_rows(vm, dock_w);
+    let ai_h = vm
+        .ai_strip
+        .as_ref()
+        .map(|s| ai_strip::ai_strip_row_count(s, dock_w))
+        .unwrap_or(0);
+    let ui = layout::compute_layout(area, vm.focus, composer_h, ai_h);
 
     let Some(thread_rect) = ui.thread else {
         return ThreadMetrics::default();

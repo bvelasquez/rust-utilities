@@ -41,13 +41,37 @@ pub fn draw_chat_list(
             height: header_h,
         };
         fill_rect(frame, header_area, theme.style_header());
-        let title = Paragraph::new(Line::from(Span::styled(
-            " Chats",
+        let count = vm.chats.len();
+        let mut title = format!(" Chats ({count})");
+        if let Some(ref nf) = vm.noise_filter_label {
+            title.push_str(" · ");
+            title.push_str(nf);
+        }
+        let title_w = title.chars().count().min(inner.width as usize);
+        let title_para = Paragraph::new(Line::from(Span::styled(
+            truncate_ellipsis(&title, title_w as u16),
             theme.style_muted().bg(theme.header_bg),
         )));
-        frame.render_widget(title, header_area);
-        inner.y = inner.y.saturating_add(header_h);
-        inner.height = inner.height.saturating_sub(header_h);
+        frame.render_widget(title_para, header_area);
+        // Hairline under header
+        if inner.height > 2 {
+            let rule = Rect {
+                x: inner.x,
+                y: inner.y.saturating_add(header_h),
+                width: inner.width,
+                height: 1,
+            };
+            fill_rect(
+                frame,
+                rule,
+                ratatui::style::Style::default().bg(theme.border_color),
+            );
+            inner.y = inner.y.saturating_add(header_h + 1);
+            inner.height = inner.height.saturating_sub(header_h + 1);
+        } else {
+            inner.y = inner.y.saturating_add(header_h);
+            inner.height = inner.height.saturating_sub(header_h);
+        }
     }
 
     if inner.width == 0 || inner.height == 0 {
@@ -64,39 +88,165 @@ pub fn draw_chat_list(
 
     let glyphs = Glyphs::new(vm.unicode);
     let row_h = theme.list_row_height().max(2);
+    let visual = build_visual_rows(vm);
 
     let selected = vm
         .selected_chat
         .unwrap_or(0)
         .min(vm.chats.len().saturating_sub(1));
+    let selected_visual = visual
+        .iter()
+        .position(|v| matches!(v, VisualRow::Chat(i) if *i == selected))
+        .unwrap_or(0);
+
     let visible_rows = (inner.height / row_h).max(1) as usize;
-    let scroll_row = selected.saturating_sub(visible_rows.saturating_sub(1));
+    // Approximate scroll in visual-row units (section headers count as one row_h).
+    let scroll_row = selected_visual.saturating_sub(visible_rows.saturating_sub(1));
 
     let mut y = inner.y;
-    for (i, chat) in vm.chats.iter().enumerate().skip(scroll_row) {
-        if y + row_h > inner.y + inner.height {
+    for (vi, item) in visual.iter().enumerate().skip(scroll_row) {
+        if y + row_h > inner.y + inner.height && !matches!(item, VisualRow::Section(_)) {
+            // Section headers are 1 row; chats are row_h.
+            if y >= inner.y + inner.height {
+                break;
+            }
+        }
+        match item {
+            VisualRow::Section(label) => {
+                if y >= inner.y + inner.height {
+                    break;
+                }
+                let sec = Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                };
+                fill_rect(frame, sec, theme.style_header());
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(" {label}"),
+                        theme.style_muted().bg(theme.header_bg),
+                    ))),
+                    sec,
+                );
+                y = y.saturating_add(1);
+            }
+            VisualRow::Chat(i) => {
+                if y + row_h > inner.y + inner.height {
+                    break;
+                }
+                let chat = &vm.chats[*i];
+                let row_area = Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: row_h,
+                };
+                draw_row(
+                    frame,
+                    chat,
+                    row_area,
+                    *i == selected,
+                    vm.focus == Focus::ChatList && vm.overlay.is_none(),
+                    vm,
+                    theme,
+                    offset_secs,
+                    &glyphs,
+                    row_h,
+                );
+                y = y.saturating_add(row_h);
+            }
+        }
+        let _ = vi;
+    }
+}
+
+enum VisualRow {
+    Section(&'static str),
+    Chat(usize),
+}
+
+fn build_visual_rows(vm: &ViewModel) -> Vec<VisualRow> {
+    let mut out = Vec::new();
+    let fav = vm.favorite_count.min(vm.chats.len());
+    if fav > 0 {
+        out.push(VisualRow::Section("Favorites"));
+        for i in 0..fav {
+            out.push(VisualRow::Chat(i));
+        }
+        if fav < vm.chats.len() {
+            out.push(VisualRow::Section("Recent"));
+            for i in fav..vm.chats.len() {
+                out.push(VisualRow::Chat(i));
+            }
+        }
+    } else {
+        for i in 0..vm.chats.len() {
+            out.push(VisualRow::Chat(i));
+        }
+    }
+    out
+}
+
+/// Map a screen row within the list body to a chat index (after header).
+pub fn chat_index_at_y(
+    vm: &ViewModel,
+    list_body: Rect,
+    row: u16,
+    theme: &Theme,
+    narrow: bool,
+) -> Option<usize> {
+    let mut inner = list_body;
+    let show_header = !narrow && inner.height > 2;
+    if show_header {
+        let header_h = 1u16;
+        // header + hairline
+        let skip = if inner.height > 2 {
+            header_h + 1
+        } else {
+            header_h
+        };
+        inner.y = inner.y.saturating_add(skip);
+        inner.height = inner.height.saturating_sub(skip);
+    }
+    if row < inner.y || row >= inner.y + inner.height {
+        return None;
+    }
+    let row_h = theme.list_row_height().max(2);
+    let visual = build_visual_rows(vm);
+    let selected = vm
+        .selected_chat
+        .unwrap_or(0)
+        .min(vm.chats.len().saturating_sub(1));
+    let selected_visual = visual
+        .iter()
+        .position(|v| matches!(v, VisualRow::Chat(i) if *i == selected))
+        .unwrap_or(0);
+    let visible_rows = (inner.height / row_h).max(1) as usize;
+    let scroll_row = selected_visual.saturating_sub(visible_rows.saturating_sub(1));
+
+    let mut y = inner.y;
+    for item in visual.iter().skip(scroll_row) {
+        match item {
+            VisualRow::Section(_) => {
+                if row == y {
+                    return None;
+                }
+                y = y.saturating_add(1);
+            }
+            VisualRow::Chat(i) => {
+                if row >= y && row < y + row_h {
+                    return Some(*i);
+                }
+                y = y.saturating_add(row_h);
+            }
+        }
+        if y >= inner.y + inner.height {
             break;
         }
-        let row_area = Rect {
-            x: inner.x,
-            y,
-            width: inner.width,
-            height: row_h,
-        };
-        draw_row(
-            frame,
-            chat,
-            row_area,
-            i == selected,
-            vm.focus == Focus::ChatList && vm.overlay.is_none(),
-            vm,
-            theme,
-            offset_secs,
-            &glyphs,
-            row_h,
-        );
-        y = y.saturating_add(row_h);
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,6 +316,12 @@ fn draw_row(
     let time = format_relative(chat.last_activity_ms, vm.now_ms, offset_secs);
     let time_w = time.len().min(text_w as usize) as u16;
     let badge_w = unread_pill_width(chat.unread);
+    let star = if chat.favorited {
+        format!("{} ", glyphs.favorite())
+    } else {
+        String::new()
+    };
+    let star_w = star.chars().count() as u16;
 
     let mut title = chat.title.clone();
     if chat.is_group {
@@ -174,7 +330,7 @@ fn draw_row(
     }
 
     let title_max = text_w
-        .saturating_sub(time_w + 2 + badge_w)
+        .saturating_sub(time_w + 2 + badge_w + star_w)
         .saturating_sub(1);
     let title_show = truncate_ellipsis(&title, title_max);
 
@@ -188,12 +344,23 @@ fn draw_row(
                 .add_modifier(ratatui::style::Modifier::BOLD)
         }
     } else if chat.unread > 0 {
-        theme.style_title()
+        theme
+            .style_title()
+            .add_modifier(ratatui::style::Modifier::BOLD)
     } else {
         theme.style_text()
     };
 
-    let mut line1 = vec![Span::styled(title_show, title_style), Span::raw(" ")];
+    let mut line1 = Vec::new();
+    if chat.favorited {
+        line1.push(Span::styled(star, theme.style_favorite().bg(if selected {
+            theme.surface
+        } else {
+            theme.bg
+        })));
+    }
+    line1.push(Span::styled(title_show, title_style));
+    line1.push(Span::raw(" "));
     if chat.unread > 0 {
         line1.push(Span::styled(
             unread_pill(chat.unread),
