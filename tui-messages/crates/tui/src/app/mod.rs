@@ -641,6 +641,12 @@ async fn execute_actions(
                     now_ms() + TOAST_MS,
                 ));
             }
+            Action::OpenAlbum | Action::OpenAlbumHit { .. } => {
+                state.toast = Some((
+                    "Photo album is available in tm-gui (Shift+P)".into(),
+                    now_ms() + TOAST_MS,
+                ));
+            }
         }
     }
     Ok(if quit {

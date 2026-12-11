@@ -563,7 +563,8 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
         | OverlayState::Facts { .. }
         | OverlayState::Dossier { .. }
         | OverlayState::DraftReview
-        | OverlayState::MessageSearch => {
+        | OverlayState::MessageSearch
+        | OverlayState::Album => {
             state.overlay = None;
             return actions;
         }
@@ -626,7 +627,10 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
                 *selected = selected.saturating_add(1);
             }
         }
-        OverlayState::Help | OverlayState::DraftReview | OverlayState::MessageSearch => {}
+        OverlayState::Help
+        | OverlayState::DraftReview
+        | OverlayState::MessageSearch
+        | OverlayState::Album => {}
     }
 }
 

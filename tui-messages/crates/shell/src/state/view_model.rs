@@ -653,8 +653,8 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 model: d.model.clone(),
             }))
         }
-        // GUI owns MessageSearch rendering from AppState.message_search.
-        Some(OverlayState::MessageSearch) => None,
+        // GUI owns MessageSearch / Album rendering from AppState.
+        Some(OverlayState::MessageSearch) | Some(OverlayState::Album) => None,
         None => None,
     }
 }

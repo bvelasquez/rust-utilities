@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 
 use tm_proto::Chat;
+use tm_shell::media::ThumbStatus;
 use tm_shell::state::overlay::quick_switcher_results;
 use tm_shell::{Action, AppState, OverlayState};
 
@@ -21,6 +24,7 @@ Ctrl+F             search messages (server, fuzzy)
 f                  favorite the selection
 Shift+F            recipient (Them) facts for this chat
 Shift+D            Me dossier — your facts only (add / copy / delete)
+Shift+P            photos shared in this chat (toggle All inside)
 n                  cycle noise filter (all / hide / only)
 a                  brief AI strip (analyze when turning on)
 e                  feel / direction reading
@@ -38,6 +42,7 @@ pub fn show_overlays(
     state: &mut AppState,
     chats: &[Chat],
     theme: &Theme,
+    textures: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<Action> {
     let Some(overlay) = state.overlay.clone() else {
         return Vec::new();
@@ -75,6 +80,24 @@ pub fn show_overlays(
         OverlayState::MessageSearch => modal_card(ctx, "Search messages", theme, |ui| {
             draw_message_search(ui, state, theme, &mut actions);
         }),
+        OverlayState::Album => {
+            let title = if state.album.chat_only {
+                state
+                    .album
+                    .entries
+                    .first()
+                    .map(|e| format!("Photos · {}", e.chat_title))
+                    .or_else(|| {
+                        state.album.chat_guid.as_ref().map(|_| "Photos · this chat".into())
+                    })
+                    .unwrap_or_else(|| "Photos · this chat".into())
+            } else {
+                "Photos · all chats".into()
+            };
+            modal_card(ctx, &title, theme, |ui| {
+                draw_album(ui, state, theme, textures, &mut actions);
+            })
+        }
     };
     if dismiss {
         state.overlay = None;
@@ -513,4 +536,266 @@ fn draw_switcher(
         }
     });
     keybind_footer(ui, "Click a row to open", theme);
+}
+
+const ALBUM_THUMB: f32 = 112.0;
+
+fn draw_album(
+    ui: &mut Ui,
+    state: &mut AppState,
+    theme: &Theme,
+    textures: &HashMap<String, egui::TextureHandle>,
+    actions: &mut Vec<Action>,
+) {
+    let filtered = state.album.filtered_indices();
+    let total = state.album.entries.len();
+    let shown = filtered.len();
+
+    egui::TopBottomPanel::bottom("album_footer")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            keybind_footer(
+                ui,
+                "Click opens preview · Open chat jumps to the message · Esc closes",
+                theme,
+            );
+        });
+
+    egui::TopBottomPanel::top("album_toolbar")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            ui.horizontal(|ui| {
+                let before = state.album.filter.clone();
+                ui.add(
+                    TextEdit::singleline(&mut state.album.filter)
+                        .id(egui::Id::new("album-filter"))
+                        .hint_text(if state.album.chat_only {
+                            "Filter by filename…"
+                        } else {
+                            "Filter by chat or filename…"
+                        })
+                        .desired_width(ui.available_width() - 220.0),
+                );
+                if state.album.filter != before {
+                    state.album.selected = 0;
+                    state.album.lightbox = None;
+                }
+                let chat_only = state.album.chat_only;
+                let label = if chat_only {
+                    "This chat"
+                } else {
+                    "All chats"
+                };
+                if ui
+                    .button(label)
+                    .on_hover_text("This chat (default) vs every synced chat")
+                    .clicked()
+                {
+                    state.album.chat_only = !chat_only;
+                    if state.album.chat_only {
+                        state.album.chat_guid = state.open_chat_guid.clone();
+                    }
+                    actions.push(Action::OpenAlbum);
+                }
+            });
+            ui.add_space(4.0);
+            let scope = if state.album.chat_only {
+                "this chat"
+            } else {
+                "all chats"
+            };
+            ui.label(
+                RichText::new(if state.album.filter.trim().is_empty() {
+                    format!("{total} images in {scope} (cached history)")
+                } else {
+                    format!("Showing {shown} of {total} in {scope}")
+                })
+                .size(12.0)
+                .color(theme.muted),
+            );
+            ui.add_space(4.0);
+            ui.separator();
+        });
+
+    if let Some(lb) = state.album.lightbox {
+        if let Some(&orig) = filtered.get(lb) {
+            if let Some(entry) = state.album.entries.get(orig).cloned() {
+                draw_album_lightbox(ui, state, theme, textures, &entry, actions, lb, shown);
+                return;
+            }
+        }
+        state.album.lightbox = None;
+    }
+
+    if total == 0 {
+        ui.label(
+            RichText::new(
+                "No images in the local cache yet. Open chats that have photos so they sync, then reopen Photos.",
+            )
+            .color(theme.muted),
+        );
+        return;
+    }
+    if filtered.is_empty() {
+        ui.label(RichText::new("No images match this filter.").color(theme.muted));
+        return;
+    }
+
+    let selected = state.album.selected.min(shown.saturating_sub(1));
+    state.album.selected = selected;
+
+    ScrollArea::vertical()
+        .id_salt("album-grid")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+                for (filt_i, &orig) in filtered.iter().enumerate() {
+                    let entry = &state.album.entries[orig];
+                    let id = &entry.attachment_id;
+                    let selected_cell = filt_i == selected;
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(ALBUM_THUMB, ALBUM_THUMB + 28.0),
+                        egui::Sense::click(),
+                    );
+                    let thumb_rect = egui::Rect::from_min_size(
+                        rect.min,
+                        egui::vec2(ALBUM_THUMB, ALBUM_THUMB),
+                    );
+                    let fill = if selected_cell {
+                        theme.selected
+                    } else if response.hovered() {
+                        theme.hover
+                    } else {
+                        theme.bg
+                    };
+                    ui.painter().rect_filled(thumb_rect, 10.0, fill);
+                    if let Some(tex) = textures.get(id) {
+                        ui.painter().image(
+                            tex.id(),
+                            thumb_rect.shrink(4.0),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        match state.images.get(id) {
+                            Some(ThumbStatus::Pending) | None => {
+                                ui.painter().text(
+                                    thumb_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "…",
+                                    egui::FontId::proportional(18.0),
+                                    theme.muted,
+                                );
+                            }
+                            Some(ThumbStatus::Failed(_)) => {
+                                ui.painter().text(
+                                    thumb_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "!",
+                                    egui::FontId::proportional(18.0),
+                                    theme.err,
+                                );
+                            }
+                            Some(ThumbStatus::Ready(_)) => {}
+                        }
+                    }
+                    let caption = one_line(&entry.chat_title, 14);
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 4.0, thumb_rect.bottom() + 4.0),
+                        egui::Align2::LEFT_TOP,
+                        caption,
+                        egui::FontId::proportional(11.0),
+                        theme.muted,
+                    );
+                    if response.clicked() {
+                        state.album.selected = filt_i;
+                        state.album.lightbox = Some(filt_i);
+                    }
+                }
+            });
+        });
+}
+
+fn draw_album_lightbox(
+    ui: &mut Ui,
+    state: &mut AppState,
+    theme: &Theme,
+    textures: &HashMap<String, egui::TextureHandle>,
+    entry: &tm_client::ImageAttachmentHit,
+    actions: &mut Vec<Action>,
+    filt_i: usize,
+    filtered_len: usize,
+) {
+    ui.horizontal(|ui| {
+        if ui.button("← Grid").clicked() {
+            state.album.lightbox = None;
+        }
+        if ui.button("Open in chat").clicked() {
+            actions.push(Action::OpenAlbumHit {
+                chat_guid: entry.chat_guid.clone(),
+                message_guid: entry.message_guid.clone(),
+                attachment_id: entry.attachment_id.clone(),
+            });
+            state.overlay = None;
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(filt_i + 1 < filtered_len, egui::Button::new("Next →"))
+                .clicked()
+            {
+                state.album.lightbox = Some(filt_i + 1);
+                state.album.selected = filt_i + 1;
+            }
+            if ui
+                .add_enabled(filt_i > 0, egui::Button::new("← Prev"))
+                .clicked()
+            {
+                state.album.lightbox = Some(filt_i - 1);
+                state.album.selected = filt_i - 1;
+            }
+        });
+    });
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(format!(
+            "{} · {}",
+            entry.chat_title,
+            if entry.is_from_me { "You" } else { "Them" }
+        ))
+        .strong()
+        .color(theme.text),
+    );
+    if let Some(name) = entry.name.as_deref() {
+        ui.label(RichText::new(name).small().color(theme.muted));
+    }
+    ui.add_space(8.0);
+    let id = &entry.attachment_id;
+    if let Some(tex) = textures.get(id) {
+        let max = egui::vec2(ui.available_width(), ui.available_height().max(280.0) - 8.0);
+        ui.add(
+            egui::Image::from_texture(tex)
+                .maintain_aspect_ratio(true)
+                .fit_to_exact_size(max)
+                .max_size(max)
+                .corner_radius(10.0),
+        );
+    } else {
+        match state.images.get(id) {
+            Some(ThumbStatus::Pending) | None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Loading image…").color(theme.muted));
+                });
+            }
+            Some(ThumbStatus::Failed(err)) => {
+                ui.label(RichText::new(format!("Failed: {err}")).color(theme.err));
+            }
+            Some(ThumbStatus::Ready(_)) => {
+                ui.label(RichText::new("Preparing preview…").color(theme.muted));
+            }
+        }
+    }
 }

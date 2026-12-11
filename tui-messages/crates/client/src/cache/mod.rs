@@ -9,6 +9,19 @@ use crate::error::{ClientError, Result};
 const META_EPOCH: &str = "epoch";
 const META_CURSOR: &str = "cursor";
 
+/// One image attachment discovered in the local message cache (album library).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageAttachmentHit {
+    pub attachment_id: String,
+    pub message_guid: String,
+    pub chat_guid: String,
+    pub chat_title: String,
+    pub sent_ms: i64,
+    pub is_from_me: bool,
+    pub name: Option<String>,
+    pub mime: Option<String>,
+}
+
 pub struct Cache {
     conn: Connection,
     /// When set, the next `apply_events` fails without writing. Test-only.
@@ -312,6 +325,108 @@ impl Cache {
         }
     }
 
+    /// Scan cached messages for image attachments (newest first).
+    /// Optional `chat_guid` limits to one conversation. `limit` caps results.
+    pub fn list_image_attachments(
+        &self,
+        limit: usize,
+        chat_guid: Option<&str>,
+    ) -> Result<Vec<ImageAttachmentHit>> {
+        let limit_i =
+            i64::try_from(limit.max(1)).map_err(|_| ClientError::Cache("limit too large".into()))?;
+        // Cheap prefilter — only rows whose JSON mentions attachments arrays.
+        let mut stmt = match chat_guid {
+            Some(_) => self
+                .conn
+                .prepare(
+                    "SELECT json FROM messages
+                     WHERE chat_guid=?1 AND json LIKE '%\"attachments\":[{%'
+                     ORDER BY sent_ms DESC, guid DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?,
+            None => self
+                .conn
+                .prepare(
+                    "SELECT json FROM messages
+                     WHERE json LIKE '%\"attachments\":[{%'
+                     ORDER BY sent_ms DESC, guid DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| ClientError::Cache(e.to_string()))?,
+        };
+
+        let chat_titles: std::collections::HashMap<String, String> = self
+            .chats()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.guid.clone(), c.name.clone()))
+            .collect();
+
+        let mut out = Vec::new();
+        let mut rows = match chat_guid {
+            Some(g) => stmt
+                .query(params![g, limit_i.saturating_mul(4)])
+                .map_err(|e| ClientError::Cache(e.to_string()))?,
+            None => stmt
+                .query(params![limit_i.saturating_mul(4)])
+                .map_err(|e| ClientError::Cache(e.to_string()))?,
+        };
+        while let Some(row) = rows.next().map_err(|e| ClientError::Cache(e.to_string()))? {
+            let json: String = row.get(0).map_err(|e| ClientError::Cache(e.to_string()))?;
+            let msg: Message =
+                serde_json::from_str(&json).map_err(|e| ClientError::Cache(e.to_string()))?;
+            let title = chat_titles
+                .get(&msg.chat_guid)
+                .cloned()
+                .unwrap_or_else(|| "Chat".into());
+            for att in &msg.attachments {
+                if !attachment_looks_like_image(att.mime.as_deref(), att.name.as_deref()) {
+                    continue;
+                }
+                out.push(ImageAttachmentHit {
+                    attachment_id: att.id.clone(),
+                    message_guid: msg.guid.clone(),
+                    chat_guid: msg.chat_guid.clone(),
+                    chat_title: title.clone(),
+                    sent_ms: msg.sent_ms,
+                    is_from_me: msg.is_from_me,
+                    name: att.name.clone(),
+                    mime: att.mime.clone(),
+                });
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn attachment_looks_like_image(mime: Option<&str>, name: Option<&str>) -> bool {
+    if let Some(m) = mime {
+        let m = m.to_ascii_lowercase();
+        if m.starts_with("image/") {
+            return true;
+        }
+    }
+    if let Some(n) = name {
+        let lower = n.to_ascii_lowercase();
+        return lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".png")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".heic")
+            || lower.ends_with(".heif")
+            || lower.ends_with(".tif")
+            || lower.ends_with(".tiff")
+            || lower.ends_with(".bmp");
+    }
+    false
+}
+
+impl Cache {
     pub fn messages(
         &self,
         chat_guid: &str,

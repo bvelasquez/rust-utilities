@@ -53,4 +53,12 @@ pub enum Action {
         chat_guid: String,
         message_guid: String,
     },
+    /// Load / reload the shared-image album from the local sync cache.
+    OpenAlbum,
+    /// Jump from the album to a chat + message (and optionally download/open).
+    OpenAlbumHit {
+        chat_guid: String,
+        message_guid: String,
+        attachment_id: String,
+    },
 }

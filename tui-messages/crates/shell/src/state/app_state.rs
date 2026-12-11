@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tm_client::{NoiseFilterMode, SyncStatus};
+use tm_client::{ImageAttachmentHit, NoiseFilterMode, SyncStatus};
 use tm_proto::SearchHit;
 
 use crate::ai::AiSession;
@@ -31,6 +31,8 @@ pub enum OverlayState {
     DraftReview,
     /// Server-backed message search (Ctrl-F); hits live on `AppState.message_search`.
     MessageSearch,
+    /// Shared-image album / library (Shift+P).
+    Album,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +44,33 @@ pub struct MessageSearchState {
     pub error: Option<String>,
     /// Bumped on each request so stale responses are ignored.
     pub generation: u64,
+}
+
+/// Per-chat (default) or all-chats image library built from the local sync cache.
+#[derive(Debug, Clone)]
+pub struct AlbumState {
+    pub entries: Vec<ImageAttachmentHit>,
+    pub filter: String,
+    pub selected: usize,
+    /// When set, show a large preview of this filtered index.
+    pub lightbox: Option<usize>,
+    /// If true, only images from the open chat (default). Toggle to browse all.
+    pub chat_only: bool,
+    /// Chat guid captured when chat_only was enabled (so toggling All still works).
+    pub chat_guid: Option<String>,
+}
+
+impl Default for AlbumState {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            filter: String::new(),
+            selected: 0,
+            lightbox: None,
+            chat_only: true,
+            chat_guid: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +109,8 @@ pub struct AppState {
     pub viewed_activity_ms: HashMap<String, i64>,
     /// Ctrl-F message search overlay state.
     pub message_search: MessageSearchState,
+    /// Shift+P shared-image album.
+    pub album: AlbumState,
     /// After opening a search hit, keep loading older until this guid is selected.
     pub pending_select_message_guid: Option<String>,
 }
@@ -112,8 +143,31 @@ impl Default for AppState {
             images: ImageCache::default(),
             viewed_activity_ms: HashMap::new(),
             message_search: MessageSearchState::default(),
+            album: AlbumState::default(),
             pending_select_message_guid: None,
         }
+    }
+}
+
+impl AlbumState {
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.filter.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if q.is_empty() {
+                    return true;
+                }
+                e.chat_title.to_ascii_lowercase().contains(&q)
+                    || e.name
+                        .as_deref()
+                        .map(|n| n.to_ascii_lowercase().contains(&q))
+                        .unwrap_or(false)
+                    || e.attachment_id.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 }
 

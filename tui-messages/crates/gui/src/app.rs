@@ -197,6 +197,7 @@ impl eframe::App for GuiApp {
             snap = self.build_snapshot();
         }
         self.prefetch(snap.open_messages.as_slice());
+        self.prefetch_album();
         let vm = self.make_vm(&snap);
         self.sync_textures(ctx, &vm);
 
@@ -395,7 +396,13 @@ impl GuiApp {
                 ));
             });
 
-        actions.extend(ui::show_overlays(ctx, &mut self.state, chats, &theme));
+        actions.extend(ui::show_overlays(
+            ctx,
+            &mut self.state,
+            chats,
+            &theme,
+            &self.textures,
+        ));
         actions
     }
 
@@ -404,6 +411,13 @@ impl GuiApp {
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                if matches!(self.state.overlay, Some(OverlayState::Album)) {
+                    if self.state.album.lightbox.take().is_some() {
+                        return;
+                    }
+                    self.state.overlay = None;
+                    return;
+                }
                 if self.state.overlay.take().is_some() {
                     return;
                 }
@@ -523,6 +537,12 @@ impl GuiApp {
                     category: String::new(),
                     filter: String::new(),
                 });
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::P) {
+                // Always open scoped to the conversation you're viewing.
+                self.state.album.chat_only = true;
+                actions.push(Action::OpenAlbum);
                 return;
             }
             if input.key_pressed(egui::Key::F) {
@@ -694,6 +714,46 @@ impl GuiApp {
             {
                 actions.push(Action::ApplyDraftRewrite);
             }
+            Some(OverlayState::Album) => {
+                let filtered = self.state.album.filtered_indices();
+                let n = filtered.len();
+                if n == 0 {
+                    // nothing
+                } else if let Some(lb) = self.state.album.lightbox {
+                    if input.key_pressed(egui::Key::ArrowRight) || input.key_pressed(egui::Key::L) {
+                        let next = (lb + 1).min(n.saturating_sub(1));
+                        self.state.album.lightbox = Some(next);
+                        self.state.album.selected = next;
+                    } else if input.key_pressed(egui::Key::ArrowLeft)
+                        || input.key_pressed(egui::Key::H)
+                    {
+                        let prev = lb.saturating_sub(1);
+                        self.state.album.lightbox = Some(prev);
+                        self.state.album.selected = prev;
+                    } else if input.key_pressed(egui::Key::Enter) {
+                        if let Some(&orig) = filtered.get(lb) {
+                            if let Some(entry) = self.state.album.entries.get(orig).cloned() {
+                                actions.push(Action::OpenAlbumHit {
+                                    chat_guid: entry.chat_guid,
+                                    message_guid: entry.message_guid,
+                                    attachment_id: entry.attachment_id,
+                                });
+                                self.state.overlay = None;
+                            }
+                        }
+                    }
+                } else {
+                    if down && n > 0 {
+                        self.state.album.selected =
+                            (self.state.album.selected + 1).min(n.saturating_sub(1));
+                    } else if up {
+                        self.state.album.selected = self.state.album.selected.saturating_sub(1);
+                    }
+                    if input.key_pressed(egui::Key::Enter) {
+                        self.state.album.lightbox = Some(self.state.album.selected.min(n - 1));
+                    }
+                }
+            }
             _ => {}
         }
         if let Some(OverlayState::QuickSwitcher { query, selected }) = self.state.overlay.clone() {
@@ -739,6 +799,16 @@ impl GuiApp {
                 Action::OpenSearchHit {
                     chat_guid,
                     message_guid,
+                } => {
+                    self.state.pending_select_message_guid = Some(message_guid);
+                    self.open_chat(chat_guid);
+                    self.try_select_pending_message();
+                }
+                Action::OpenAlbum => self.open_album(),
+                Action::OpenAlbumHit {
+                    chat_guid,
+                    message_guid,
+                    attachment_id: _,
                 } => {
                     self.state.pending_select_message_guid = Some(message_guid);
                     self.open_chat(chat_guid);
@@ -1342,33 +1412,166 @@ impl GuiApp {
         }
     }
 
-    fn sync_textures(&mut self, ctx: &egui::Context, vm: &ViewModel) {
-        let Some(thread) = vm.thread.as_ref() else {
-            self.textures.clear();
-            return;
+    fn open_album(&mut self) {
+        let chat_guid = if self.state.album.chat_only {
+            let guid = self
+                .state
+                .open_chat_guid
+                .clone()
+                .or_else(|| self.state.album.chat_guid.clone());
+            if guid.is_none() {
+                self.toast("Open a chat to view its photos");
+                return;
+            }
+            self.state.album.chat_guid = guid.clone();
+            guid
+        } else {
+            None
         };
+        let loaded = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                self.toast("Cache busy — try again");
+                return;
+            };
+            guard.list_image_attachments(500, chat_guid.as_deref())
+        };
+        let entries = match loaded {
+            Ok(v) => v,
+            Err(err) => {
+                self.toast(format!("Album load failed: {err}"));
+                return;
+            }
+        };
+        self.state.album.entries = entries;
+        self.state.album.selected = 0;
+        self.state.album.lightbox = None;
+        // Drop text filter when scoping to a chat so you see that contact's set.
+        if self.state.album.chat_only {
+            self.state.album.filter.clear();
+        }
+        self.state.overlay = Some(OverlayState::Album);
+    }
+
+    fn prefetch_album(&mut self) {
+        if !matches!(self.state.overlay, Some(OverlayState::Album)) {
+            return;
+        }
+        const MAX_NEW: usize = 4;
+        let filtered = self.state.album.filtered_indices();
+        if filtered.is_empty() {
+            return;
+        }
+        let mut order: Vec<usize> = Vec::new();
+        if let Some(lb) = self.state.album.lightbox {
+            if let Some(&orig) = filtered.get(lb) {
+                order.push(orig);
+            }
+            if lb > 0 {
+                if let Some(&orig) = filtered.get(lb - 1) {
+                    order.push(orig);
+                }
+            }
+            if let Some(&orig) = filtered.get(lb + 1) {
+                order.push(orig);
+            }
+        }
+        for &orig in &filtered {
+            if !order.contains(&orig) {
+                order.push(orig);
+            }
+            if order.len() >= 48 {
+                break;
+            }
+        }
+        let mut spawned = 0usize;
+        for orig in order {
+            if spawned >= MAX_NEW {
+                break;
+            }
+            let Some(entry) = self.state.album.entries.get(orig) else {
+                continue;
+            };
+            if self.state.images.is_pending_or_ready(&entry.attachment_id) {
+                continue;
+            }
+            self.state.images.mark_pending(&entry.attachment_id);
+            let id = entry.attachment_id.clone();
+            let mime = entry.mime.clone();
+            let message_guid = entry.message_guid.clone();
+            let client = self.bridge.client.clone();
+            let tx = self.inbox_tx.clone();
+            spawned += 1;
+            self.rt.spawn(async move {
+                let result = download_decode(client, &id, mime, Some(message_guid)).await;
+                let _ = tx.send(Inbox::Image(ImageResultMsg {
+                    attachment_id: id,
+                    result,
+                }));
+            });
+        }
+    }
+
+    fn sync_textures(&mut self, ctx: &egui::Context, vm: &ViewModel) {
         let mut keep = HashSet::new();
-        for item in &thread.items {
-            let tm_shell::ThreadItem::Bubble(bubble) = item else {
-                continue;
-            };
-            if !bubble.attachment_is_image {
-                continue;
+        if let Some(thread) = vm.thread.as_ref() {
+            for item in &thread.items {
+                let tm_shell::ThreadItem::Bubble(bubble) = item else {
+                    continue;
+                };
+                if !bubble.attachment_is_image {
+                    continue;
+                }
+                let Some(id) = bubble.attachment_ids.first() else {
+                    continue;
+                };
+                keep.insert(id.clone());
+                if self.textures.contains_key(id) {
+                    continue;
+                }
+                let Some(ThumbStatus::Ready(ready)) = self.state.images.get(id) else {
+                    continue;
+                };
+                let image = std::sync::Arc::clone(&ready.image);
+                let color = color_image(&image, 1600);
+                let handle =
+                    ctx.load_texture(format!("att-{id}"), color, egui::TextureOptions::LINEAR);
+                self.textures.insert(id.clone(), handle);
             }
-            let Some(id) = bubble.attachment_ids.first() else {
-                continue;
-            };
-            keep.insert(id.clone());
-            if self.textures.contains_key(id) {
-                continue;
+        }
+        if matches!(self.state.overlay, Some(OverlayState::Album)) {
+            let filtered = self.state.album.filtered_indices();
+            let lightbox_id = self
+                .state
+                .album
+                .lightbox
+                .and_then(|i| filtered.get(i).copied())
+                .and_then(|orig| {
+                    self.state
+                        .album
+                        .entries
+                        .get(orig)
+                        .map(|e| e.attachment_id.clone())
+                });
+            for &orig in filtered.iter().take(64) {
+                let Some(entry) = self.state.album.entries.get(orig) else {
+                    continue;
+                };
+                let id = entry.attachment_id.clone();
+                keep.insert(id.clone());
+                let is_lightbox = lightbox_id.as_deref() == Some(id.as_str());
+                if self.textures.contains_key(&id) && !is_lightbox {
+                    continue;
+                }
+                let Some(ThumbStatus::Ready(ready)) = self.state.images.get(&id) else {
+                    continue;
+                };
+                let image = std::sync::Arc::clone(&ready.image);
+                let max_edge = if is_lightbox { 1600 } else { 400 };
+                let color = color_image(&image, max_edge);
+                let handle =
+                    ctx.load_texture(format!("album-{id}"), color, egui::TextureOptions::LINEAR);
+                self.textures.insert(id, handle);
             }
-            let Some(ThumbStatus::Ready(ready)) = self.state.images.get(id) else {
-                continue;
-            };
-            let image = std::sync::Arc::clone(&ready.image);
-            let color = color_image(&image, 1600);
-            let handle = ctx.load_texture(format!("att-{id}"), color, egui::TextureOptions::LINEAR);
-            self.textures.insert(id.clone(), handle);
         }
         self.textures.retain(|id, _| keep.contains(id));
     }

@@ -1,20 +1,32 @@
 # tui-messages
 
-**iMessage / SMS in the terminal — from any machine on your Tailscale network.**
+**Your iMessage inbox — on every machine you own.**
 
 ![tui-messages TUI](docs/images/tui-messages-hero.jpg)
 
-Your Mac keeps Messages signed in. `tmd` reads `chat.db` and sends via Messages.app; `tm` is a ratatui client (and agent-friendly CLI) you run on Linux, another Mac, or wherever. `tm-gui` is an optional egui desktop window that shares the same sync/AI brain.
+Mac keeps Messages signed in. Everything else — Linux laptop, second Mac, remote shell, even an agent — talks to it over your Tailscale network. No iCloud web hacks, no third-party cloud holding your threads. Just a small daemon on the Mac and a fast client wherever you are.
 
-- **Remote inbox** — browse chats, history, reactions, and attachments over HTTP
-- **Send from anywhere** — text + file paths; Mac does the AppleScript / Messages work
-- **Pair once** — one-time `tm://` link, per-device tokens, revoke anytime
+| | |
+|---|---|
+| **Terminal** | `tm` — full-screen ratatui client + agent-friendly CLI |
+| **Desktop** | `tm-gui` — egui window with the same sync brain and richer media |
+| **Server** | `tmd` — reads `chat.db`, sends via Messages.app, pairs devices once |
 
-Self-hosted only: message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transport.
+Self-hosted. Message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transport.
 
-**Mac:** `make install-mac` (or first-time `make install` → `tmd setup`) → grant **Full Disk Access** to `/Applications/tmd.app`.  
-**Client:** `tm connect '<link>'` then `tm` (terminal) or `tm-gui` (desktop).  
-**Linux client (this repo):** after changes, `make update-beast` / `make install-client`.
+---
+
+## Why people care
+
+- **Actually remote** — browse chats, history, reactions, and attachments from another machine; send text and files as if you were at the Mac.
+- **AI that knows the thread** — optional brief summaries, reply chips, Feel/direction readings, draft critique, and Me/Them fact dossiers — without uploading your life to a chat product.
+- **Per-chat photo album** — in `tm-gui`, **Photos** (Shift+P) shows images shared in the open conversation (with an optional All-chats toggle); open a preview, jump straight to the message.
+- **Pair once, revoke anytime** — one-time `tm://` link, per-device tokens, no shared passwords.
+- **Agent-ready CLI** — `tm chats`, `tm history`, `tm send`, `tm facts` with JSON stdout and stable exit codes for scripts and coding agents.
+
+If you already live in the terminal (or want iMessage on Linux without surrendering privacy), this is the missing piece.
+
+---
 
 ## Quick start
 
@@ -26,7 +38,7 @@ make install-mac      # release → ~/.local/bin + tmd setup --yes + restart Lau
 make install && tmd setup
 ```
 
-`make install` runs `cargo build --release` and installs binaries to `~/.local/bin`. On macOS the LaunchAgent runs **`/Applications/tmd.app`**, so routine upgrades should use **`make install-mac`**.
+`make install` builds release binaries into `~/.local/bin`. On macOS the LaunchAgent runs **`/Applications/tmd.app`**, so routine upgrades should use **`make install-mac`**.
 
 `tmd setup` (default, with LaunchAgent):
 
@@ -53,9 +65,12 @@ Re-run `tmd setup` after upgrading `tmd` if macOS asks for permissions again.
 ```bash
 tm connect 'tm://host:7878?code=XXXX-XXXX'   # paste link from setup
 tm                                           # full-screen TUI
+tm-gui                                       # desktop UI (optional)
 ```
 
 `tm connect` accepts a `tm://` or `tms://` link (code in query), or host[:port] with `--code`. Saves `~/.config/tm/config.toml` (mode `0600`, dir `0700`).
+
+**Linux client (this repo):** after changes, `make update-beast` / `make install-client`.
 
 ### Network
 
@@ -67,6 +82,53 @@ Tailscale is the recommended path: setup binds loopback plus your Tailscale IP a
 | `--lan` | Also bind `0.0.0.0` (unencrypted; use only on a trusted LAN) |
 | `--no-agent` | Skip LaunchAgent; print `tmd serve …` for manual run |
 | `tmd serve` | Foreground server: `--bind` (repeatable), `--port` (default 7878), `--data-dir` (`TMD_DATA_DIR`) |
+
+---
+
+## Highlights
+
+### Terminal + desktop, one brain
+
+`tm` and `tm-gui` share sync, outbox, favorites, noise filter, and AI state. Prefer the terminal for speed and scripts; open the GUI when you want a photo grid, Me dossier editing, or drag-and-drop attachments.
+
+### AI (optional, bring your own key)
+
+Configure any OpenAI-compatible endpoint in `~/.config/tm/config.toml`:
+
+```toml
+[ai]
+enabled = true
+base_url = "https://api.openai.com/v1"
+# api_key = "sk-..."          # or prefer:
+# api_key_cmd = "op read ..."
+model = "gpt-4o-mini"
+draft_model = "groq/openai/gpt-oss-20b"   # Ctrl-G draft critique
+message_window = 40
+auto_refresh = true
+strip_visible = true
+```
+
+Env overrides: `TM_AI_API_KEY`, `TM_AI_BASE_URL`, `TM_AI_MODEL`, `TM_AI_DRAFT_MODEL`. Keys are never printed by `tm config`.
+
+| Action | Keys / UI |
+|---|---|
+| Brief AI strip | `a` |
+| Feel / direction | `e` |
+| Them facts | `F` / Shift+F · **Them** |
+| Me dossier | Shift+D · **Me** (GUI) |
+| Draft critique | Ctrl-G |
+| Reply chips | `1` / `2` / `3` |
+| Photo album | Shift+P · **Photos** (GUI) |
+
+### Photos library (`tm-gui`)
+
+**Photos** opens on the conversation you’re viewing and lists image attachments from that chat’s local sync cache. Toggle **All chats** in the album toolbar if you want the wider library. Click a thumb for a lightbox; **Open in chat** jumps to that message. Images appear as the thread syncs — scroll history if needed, then reopen Photos.
+
+### Images in the terminal
+
+Select an image message for a preview. Kitty / Sixel / iTerm2 get real pixel graphics; other terminals fall back to Unicode braille. HEIC uses ImageMagick (`magick`) when available. Press `o` to open the full file externally.
+
+---
 
 ## TUI key bindings
 
@@ -100,6 +162,7 @@ Mouse: click a chat to open it; click a bubble to select; **double-click** or **
 | `Ctrl-T` | send composer text as file path (any focus) | send composer text as file path (any focus) | send composer text as file path |
 | `*` | toggle favorite (pin to top) | toggle favorite | — |
 | `a` | toggle AI strip | toggle AI strip | — |
+| `e` | Feel reading | Feel reading | — |
 | `F` | facts overlay (open chat) | facts overlay | — |
 | `Ctrl-G` | grade composer draft | grade composer draft | grade draft (fit/spelling/rewrite) |
 | `1`/`2`/`3` | — | fill AI reply chip | fill chip if composer empty |
@@ -107,29 +170,16 @@ Mouse: click a chat to open it; click a bubble to select; **double-click** or **
 | `Ctrl-D` | quit | quit | quit |
 | `Ctrl-C` | quit (confirm if typing in composer) | quit | quit |
 
+**GUI extras:** Ctrl+F message search · Shift+D Me dossier · Shift+P Photos album · drag/drop & clipboard screenshots.
+
 Overlays: `↑`/`↓`, `Ctrl-p`/`Ctrl-n`, type to filter, `Enter` to confirm, `Esc` to close.
 
-### Favorites & AI
+### Favorites & noise filter
 
-- **Favorites** — `*` pins a chat to the top of the list (saved as `favorite_guids` in config).
-- **AI strip** — sticky commentary + reply chips above the composer. Configure OpenAI-compatible access in `~/.config/tm/config.toml`:
+- **Favorites** — `*` (TUI) or ★ (GUI) pins a chat to the top (`favorite_guids` in config).
+- **Noise** — cycle All / Hide / Only for short-code OTP & bank chats (`n` in GUI; saved as `noise_filter`).
 
-```toml
-[ai]
-enabled = true
-base_url = "https://api.openai.com/v1"
-# api_key = "sk-..."          # or prefer:
-# api_key_cmd = "op read ..."
-model = "gpt-4o-mini"
-draft_model = "groq/openai/gpt-oss-20b"   # Ctrl-G draft critique
-message_window = 40
-auto_refresh = true
-strip_visible = true
-```
-
-Env overrides: `TM_AI_API_KEY`, `TM_AI_BASE_URL`, `TM_AI_MODEL`, `TM_AI_DRAFT_MODEL`. Keys are never printed by `tm config`. Toggle the strip with `a`; open extracted facts with `F` (or `tm facts <chat>` / `tm facts --open`). Grade a composer draft with `Ctrl-G` (Enter applies rewrite).
-
-**Images** — select an image message for a preview. Kitty / Sixel / iTerm2 get real pixel graphics; other terminals fall back to Unicode braille. HEIC uses ImageMagick (`magick`) when available. Press `o` to open the full file externally.
+---
 
 ## Themes
 
@@ -151,6 +201,8 @@ See [docs/theme.example.yaml](docs/theme.example.yaml) for the schema (colors, `
 
 `tm config --json` reports `theme`, `theme_active`, and `theme_path`.
 
+---
+
 ## Agent CLI (`tm`)
 
 | Command | Flags | JSON stdout |
@@ -169,6 +221,8 @@ See [docs/theme.example.yaml](docs/theme.example.yaml) for the schema (colors, `
 
 Config: `~/.config/tm/config.toml`. Overrides: `TM_SERVER`, `TM_TOKEN`, `TM_CONFIG_DIR`, `TM_DATA_DIR`; optional `token_cmd` in file.
 
+---
+
 ## Mac admin CLI (`tmd`)
 
 | Command | Purpose |
@@ -184,6 +238,8 @@ Config: `~/.config/tm/config.toml`. Overrides: `TM_SERVER`, `TM_TOKEN`, `TM_CONF
 
 Global `tmd --json` where supported.
 
+---
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -194,6 +250,9 @@ Global `tmd --json` where supported.
 | No contact names | Grant Contacts or Full Disk Access for AddressBook; optional. |
 | Messages not sending | `tmd doctor`: Automation must pass; Messages.app running. |
 | Binary updated, macOS prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`** in Full Disk Access if the signing identity changed. |
+| Photos album empty | Open chats that contain images so they sync into the client cache, then reopen **Photos**. |
+
+---
 
 ## Security
 
@@ -203,17 +262,21 @@ Global `tmd --json` where supported.
 - Default binds: `127.0.0.1` + Tailscale IP; not exposed to the whole internet unless you choose LAN.
 - Server data: `~/Library/Application Support/tmd` (`tmd.db`, `auth.db`, `health.json`, `tmd.log`). Client: `~/.config/tm/config.toml`. Message bodies stay on your Mac; API clients receive synced JSON only.
 
+---
+
 ## v1 limitations
 
-- Attachments: download via `GET /v1/attachments/{id}`; in the TUI press `o` to open. Send a file by typing/pasting a path in the composer and pressing `Ctrl-T`.
+- Attachments: download via `GET /v1/attachments/{id}`; in the TUI press `o` to open. Send a file by typing/pasting a path in the composer and pressing `Ctrl-T` (GUI: Attach / drop / clipboard image).
 - Tapbacks/reactions are folded onto parent messages and shown under bubbles (display-only; no send).
 - No read-receipts sync, typing indicators, or mark-as-read over the API.
 - Tested on **macOS 26**; chat GUIDs are `any;…` form.
 - Mac must stay awake and logged in; daemon reads live `chat.db` (WAL).
 
+---
+
 ## Developers
 
-Workspace (`Cargo.toml`): `crates/proto` (**tm-proto**), `crates/server` (**tm-server**, bin `tmd`), `crates/client` (**tm-client**), `crates/tui` (**tm-tui**, bin `tm`).
+Workspace (`Cargo.toml`): `crates/proto` (**tm-proto**), `crates/server` (**tm-server**, bin `tmd`), `crates/client` (**tm-client**), `crates/shell` (**tm-shell**), `crates/tui` (**tm-tui**, bin `tm`), `crates/gui` (**tm-gui**, bin `tm-gui`).
 
 ```bash
 make check    # fmt + clippy + test
@@ -245,3 +308,9 @@ curl -sS -X POST "http://mac:7878/v1/messages" \
 ```
 
 More: [docs/SETUP.md](docs/SETUP.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+---
+
+## Star the repo
+
+If remote iMessage from Linux (or a second Mac) scratched an itch for you — star it, file issues, and tell someone who still SSHs into a Mac just to reply. Self-hosted messaging tooling only grows when people can find it.

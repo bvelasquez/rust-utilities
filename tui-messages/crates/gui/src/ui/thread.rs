@@ -221,6 +221,14 @@ fn header(
                     filter: String::new(),
                 });
             }
+            if tool_button(ui, "Photos", theme)
+                .on_hover_text("Photos shared in this chat (Shift+P)")
+                .clicked()
+            {
+                // Always open scoped to the conversation you're viewing.
+                state.album.chat_only = true;
+                actions.push(Action::OpenAlbum);
+            }
             let feel_on = state.ai.strip_visible
                 && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
             if tool_button_colored(ui, "Feel", theme.accent, theme, feel_on)
