@@ -200,9 +200,39 @@ impl Client {
 
     /// Download an attachment by id into a temp file; returns the local path.
     ///
-    /// `message_guid` helps the server resolve stale attachment UUIDs via
-    /// `at_0_{message_guid}` rows in live `chat.db`.
+    /// `message_guid` helps resolve stale attachment UUIDs: the server may accept
+    /// `?message=`, and if that still 404s (old tmd / tmd.db drift), this client
+    /// retries `at_0_{message_guid}`… which modern macOS Messages uses.
     pub async fn download_attachment(
+        &self,
+        id: &str,
+        message_guid: Option<&str>,
+    ) -> Result<std::path::PathBuf> {
+        match self
+            .download_attachment_once(id, message_guid)
+            .await
+        {
+            Ok(path) => Ok(path),
+            Err(err) if is_not_found(&err) => {
+                let Some(msg) = message_guid.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(err);
+                };
+                for index in 0..8 {
+                    let alt = format!("at_{index}_{msg}");
+                    if alt == id {
+                        continue;
+                    }
+                    if let Ok(path) = self.download_attachment_once(&alt, None).await {
+                        return Ok(path);
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn download_attachment_once(
         &self,
         id: &str,
         message_guid: Option<&str>,
@@ -520,6 +550,13 @@ fn apply_retry_after(mut err: ClientError, retry_after: Option<u64>) -> ClientEr
         }
     }
     err
+}
+
+fn is_not_found(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Api(api) if api.code() == ErrorCode::NotFound
+    )
 }
 
 /// `false` only when the info document says `"ready": false`.
