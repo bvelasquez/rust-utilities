@@ -176,7 +176,7 @@ pub async fn run(args: &ServeArgs, json: bool) -> anyhow::Result<()> {
         auth: auth.clone(),
         send,
         health: Some(Arc::clone(&ingest.health)),
-        version: env!("CARGO_PKG_VERSION"),
+        version: concat!(env!("CARGO_PKG_VERSION"), "+", env!("TMD_GIT_SHA")),
         chat_db_path: crate::config::default_chat_db_path(),
         attachments_root: crate::config::default_attachments_root(),
     };

@@ -26,10 +26,13 @@ fmt:
 
 install: release
 	install -d $(PREFIX)
+	# Replace a setup shim symlink; BSD `install` follows it and would write
+	# into /Applications/tmd.app without updating PATH's inode story clearly.
+	rm -f $(PREFIX)/tmd
 	install -m 0755 $(TMD_BIN) $(PREFIX)/tmd
 	install -m 0755 $(TM_BIN) $(PREFIX)/tm
 	install -m 0755 $(TM_GUI_BIN) $(PREFIX)/tm-gui
-	@echo "installed $(PREFIX)/tmd, $(PREFIX)/tm, and $(PREFIX)/tm-gui"
+	@echo "installed $(PREFIX)/tmd, $(PREFIX)/tm, and $(PREFIX)/tm-gui ($$(git rev-parse --short HEAD 2>/dev/null || echo no-git))"
 	@echo ""
 	@echo "NOTE (macOS): LaunchAgent runs /Applications/tmd.app, NOT $(PREFIX)/tmd."
 	@echo "  Prefer:  make install-mac   # install + tmd setup + restart agent"
@@ -40,10 +43,12 @@ install-mac: install
 		echo "install-mac is for macOS only (uname=$$(uname -s))"; \
 		exit 1; \
 	fi
+	@echo "install-mac from git $$(git rev-parse --short HEAD) — pull first if this looks stale"
 	$(PREFIX)/tmd setup --yes
 	launchctl kickstart -k "gui/$$(id -u)/$(LAUNCH_AGENT_LABEL)"
 	@echo ""
 	@echo "Mac tmd updated and LaunchAgent restarted ($(LAUNCH_AGENT_LABEL))"
+	@echo "  Expect /v1/info version like 0.1.0+$$(git rev-parse --short=12 HEAD)"
 	@echo ""
 	@echo "IMPORTANT: ad-hoc codesign clears Full Disk Access on every real binary change."
 	@echo "  System Settings → Privacy & Security → Full Disk Access"
