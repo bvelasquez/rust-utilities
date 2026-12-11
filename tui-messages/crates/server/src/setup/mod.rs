@@ -219,14 +219,14 @@ pub(crate) fn install_binary_at<R: CommandRunner>(
     }
 
     if current == target {
-        codesign_app_or_bin(runner, target, default_app_target);
+        // Do not re-codesign in place: ad-hoc (`-`) signing changes the cdhash and
+        // macOS drops Full Disk Access even when the bytes are unchanged.
         ensure_cli_shim(target)?;
         return Ok((true, format!("already at {}", target.display())));
     }
     if target.exists() {
         let same = fs::read(current).ok() == fs::read(target).ok();
         if same {
-            codesign_app_or_bin(runner, target, default_app_target);
             ensure_cli_shim(target)?;
             return Ok((true, "binary already installed (unchanged)".to_string()));
         }
@@ -242,6 +242,7 @@ pub(crate) fn install_binary_at<R: CommandRunner>(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
     }
+    let identity = codesign_identity(runner);
     codesign_best_effort(runner, &staged);
     fs::rename(&staged, target)?;
     codesign_app_or_bin(runner, target, default_app_target);
@@ -254,9 +255,21 @@ pub(crate) fn install_binary_at<R: CommandRunner>(
                 stable_app_path().display()
             );
         }
-        println!(
-            "      Note: after upgrading tmd, macOS may ask for permissions again — re-run tmd setup"
-        );
+        if identity == "-" {
+            println!(
+                "WARN  Signed ad-hoc — Full Disk Access will NOT stick across updates."
+            );
+            println!(
+                "      Toggle FDA off/on for /Applications/tmd.app after this install."
+            );
+            println!(
+                "      (A Developer ID / Apple Development cert keeps FDA across upgrades.)"
+            );
+        } else {
+            println!(
+                "      Signed as {identity}; if names/images break, re-check Full Disk Access."
+            );
+        }
     }
     Ok((true, format!("installed {}", target.display())))
 }
@@ -390,15 +403,27 @@ async fn permissions_walkthrough<R: CommandRunner>(
 ) -> bool {
     let start = crate::events::now_ms();
     let mut kicked = false;
+    let mut last_fda_open_ms = 0_i64;
+    let mut last_auto_open_ms = 0_i64;
+    const OPEN_PANE_EVERY_MS: i64 = 30_000;
     loop {
         let now = crate::events::now_ms();
         if now - start > PERM_TIMEOUT_MS {
             if !json {
                 println!("FAIL  Permissions — timed out after 180s");
+                println!(
+                    "      If Full Disk Access already shows ON for /Applications/tmd.app:"
+                );
+                println!("        1) Toggle it OFF, then ON again (cdhash changed after codesign)");
+                println!("        2) launchctl kickstart -k gui/$(id -u)/{LAUNCH_AGENT_LABEL}");
+                println!("        3) tmd doctor");
             }
             return false;
         }
         let Some(h) = read_health(data_dir) else {
+            if !json {
+                println!("WAITING  Daemon health.json — agent still starting…");
+            }
             sleep(Duration::from_millis(PERM_POLL_MS)).await;
             continue;
         };
@@ -406,8 +431,17 @@ async fn permissions_walkthrough<R: CommandRunner>(
         let auto_ok = h.automation.ok;
         if !ingest_ok {
             if !json {
-                println!("WAITING  Full Disk Access — enable tmd in System Settings");
-                open_fda_pane(runner);
+                println!("WAITING  Full Disk Access — enable /Applications/tmd.app (not ~/.local/bin/tmd)");
+                if let Some(e) = &h.ingest.last_error {
+                    println!("      ingest error: {e}");
+                }
+                println!(
+                    "      Tip: toggle FDA off→on after each ad-hoc codesign; then kickstart the agent"
+                );
+                if now - last_fda_open_ms >= OPEN_PANE_EVERY_MS {
+                    open_fda_pane(runner);
+                    last_fda_open_ms = now;
+                }
             }
             if !kicked && now - start > 30_000 {
                 let _ = restart_agent(runner);
@@ -416,7 +450,13 @@ async fn permissions_walkthrough<R: CommandRunner>(
         } else if !auto_ok {
             if !json {
                 println!("WAITING  Automation — allow tmd to control Messages when prompted");
-                open_automation_pane(runner);
+                if let Some(e) = &h.automation.error {
+                    println!("      automation error: {e}");
+                }
+                if now - last_auto_open_ms >= OPEN_PANE_EVERY_MS {
+                    open_automation_pane(runner);
+                    last_auto_open_ms = now;
+                }
             }
         } else {
             if !h.contacts.ok && !json {
