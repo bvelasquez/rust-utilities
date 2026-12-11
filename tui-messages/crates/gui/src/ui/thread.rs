@@ -469,13 +469,24 @@ fn status_label(status: &BubbleStatus) -> Option<String> {
 
 fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> Vec<Action> {
     let mut actions = Vec::new();
-    Frame::new()
-        .fill(theme.ai_bg)
-        .stroke(Stroke::new(1.0_f32, theme.hairline))
-        .inner_margin(Margin::symmetric(14, 12))
-        .corner_radius(CornerRadius::same(10))
-        .show(ui, |ui| {
-            ui.set_min_height(ui.available_height().max(80.0));
+    // Allocate the full dock rect up front and paint the chrome ourselves.
+    // egui::Frame shrink-wraps to header text when summary/replies are empty.
+    let size = egui::vec2(ui.available_width(), ui.available_height().max(80.0));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let radius = CornerRadius::same(10);
+    ui.painter().rect(
+        rect,
+        radius,
+        theme.ai_bg,
+        Stroke::new(1.0_f32, theme.hairline),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(egui::vec2(14.0, 12.0));
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("AI").strong().size(14.0).color(theme.accent));
                 ui.label(
@@ -534,7 +545,8 @@ fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> V
                         ui.add_space(4.0);
                     });
             }
-        });
+        },
+    );
     actions
 }
 
