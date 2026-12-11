@@ -27,6 +27,23 @@ pub struct ThreadAnalysis {
     pub facts: Vec<AiFact>,
 }
 
+/// Interpretive reading of a thread: feel, direction, possible motives.
+/// Speculative by design — hedges belong in the prose, not as hard facts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ThreadFeel {
+    /// Where the conversation seems headed (arc / open loop).
+    pub direction: String,
+    /// Current emotional / relational temperature.
+    pub climate: String,
+    /// Beats about the other person's possible meaning, emotion, motivation.
+    pub their_read: String,
+    /// Short hedged undercurrents (optional).
+    #[serde(default)]
+    pub undercurrents: Vec<String>,
+    /// How to show up if replying — posture, not a scripted reply.
+    pub reply_posture: String,
+}
+
 /// Pre-send critique of the composer's draft against the recent thread.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct DraftCritique {
@@ -97,9 +114,21 @@ impl AiClient {
         user_prompt: &str,
     ) -> Result<ThreadAnalysis> {
         let content = self
-            .chat_completion_json(&self.model, system_prompt, user_prompt, None)
+            .chat_completion_json(&self.model, system_prompt, user_prompt, None, 0.2)
             .await?;
         parse_analysis_json(&content)
+    }
+
+    /// Interpretive feel/direction reading (slightly warmer sampling).
+    pub async fn analyze_feel(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<ThreadFeel> {
+        let content = self
+            .chat_completion_json(&self.model, system_prompt, user_prompt, Some(700), 0.45)
+            .await?;
+        parse_feel_json(&content)
     }
 
     /// Critique a draft reply. Uses `model` (typically the faster draft_model).
@@ -110,7 +139,7 @@ impl AiClient {
         user_prompt: &str,
     ) -> Result<DraftCritique> {
         let content = self
-            .chat_completion_json(model, system_prompt, user_prompt, Some(220))
+            .chat_completion_json(model, system_prompt, user_prompt, Some(220), 0.2)
             .await?;
         parse_draft_critique_json(&content)
     }
@@ -121,11 +150,12 @@ impl AiClient {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens: Option<u32>,
+        temperature: f32,
     ) -> Result<String> {
         let url = format!("{}/chat/completions", self.base_url);
         let mut body = json!({
             "model": model,
-            "temperature": 0.2,
+            "temperature": temperature,
             "response_format": { "type": "json_object" },
             "messages": [
                 ChatMessage { role: "system".into(), content: system_prompt.into() },
@@ -187,6 +217,36 @@ pub fn parse_analysis_json(raw: &str) -> Result<ThreadAnalysis> {
         suggested_replies,
         facts,
     })
+}
+
+pub fn parse_feel_json(raw: &str) -> Result<ThreadFeel> {
+    let value: serde_json::Value = serde_json::from_str(strip_json_fences(raw))
+        .map_err(|e| ClientError::Decode(format!("AI feel JSON: {e}")))?;
+
+    Ok(ThreadFeel {
+        direction: extract_field_text(&value, "direction"),
+        climate: extract_field_text(&value, "climate"),
+        their_read: extract_field_text(&value, "their_read"),
+        undercurrents: extract_string_list(value.get("undercurrents"))
+            .into_iter()
+            .take(6)
+            .collect(),
+        reply_posture: extract_field_text(&value, "reply_posture"),
+    })
+}
+
+fn extract_field_text(value: &serde_json::Value, key: &str) -> String {
+    match value.get(key) {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 fn extract_summary(value: &serde_json::Value) -> String {
@@ -374,5 +434,21 @@ mod tests {
         assert_eq!(d.fit, "good");
         assert_eq!(d.issues.len(), 1);
         assert_eq!(d.rewrite.as_deref(), Some("Looks good, thanks!"));
+    }
+
+    #[test]
+    fn parse_feel_happy() {
+        let raw = r#"{
+            "direction": "Seeking closeness after a quiet stretch.",
+            "climate": "Warm but a little guarded.",
+            "their_read": "* Likely testing whether you still care\\n* Soft bid for attention",
+            "undercurrents": ["Might be lonely without saying so"],
+            "reply_posture": "Match warmth; avoid interrogating."
+        }"#;
+        let f = parse_feel_json(raw).unwrap();
+        assert!(f.direction.contains("closeness"));
+        assert!(f.climate.contains("Warm"));
+        assert_eq!(f.undercurrents.len(), 1);
+        assert!(f.reply_posture.contains("warmth"));
     }
 }

@@ -46,6 +46,11 @@ enum AiKind {
         chat_guid: String,
         result: Result<tm_client::ThreadAnalysis, String>,
     },
+    Feel {
+        generation: u64,
+        chat_guid: String,
+        result: Result<tm_client::ThreadFeel, String>,
+    },
     DraftCritique {
         generation: u64,
         result: Result<tm_client::DraftCritique, String>,
@@ -290,7 +295,10 @@ impl GuiApp {
             .is_some_and(|(_, at)| at.elapsed() >= AI_DEBOUNCE);
         if ready {
             if let Some((guid, _)) = self.ai_debounce.take() {
-                self.spawn_analysis(&guid);
+                match self.state.ai.strip_mode {
+                    tm_shell::ai::AiStripMode::Brief => self.spawn_analysis(&guid),
+                    tm_shell::ai::AiStripMode::Feel => self.spawn_feel(&guid),
+                }
             }
         }
     }
@@ -521,6 +529,10 @@ impl GuiApp {
                 actions.extend(crate::ui::toggle_ai_strip(&mut self.state));
                 return;
             }
+            if input.key_pressed(egui::Key::E) {
+                actions.extend(crate::ui::activate_feel_mode(&mut self.state));
+                return;
+            }
             // Reply chips 1–3 when AI strip is visible and not typing.
             for (key, idx) in [
                 (egui::Key::Num1, 0usize),
@@ -746,6 +758,14 @@ impl GuiApp {
                     self.focus_composer = true;
                 }
                 Action::RequestAiAnalysis => {
+                    self.state.ai.strip_mode = tm_shell::ai::AiStripMode::Brief;
+                    self.state.ai_request_pending = true;
+                    if !self.state.ai.strip_visible {
+                        self.state.ai.strip_visible = true;
+                    }
+                }
+                Action::RequestAiFeel => {
+                    self.state.ai.strip_mode = tm_shell::ai::AiStripMode::Feel;
                     self.state.ai_request_pending = true;
                     if !self.state.ai.strip_visible {
                         self.state.ai.strip_visible = true;
@@ -1217,6 +1237,53 @@ impl GuiApp {
         false
     }
 
+    fn restore_feel_from_cache(&mut self, chat_guid: &str) -> bool {
+        let Some(ai_cfg) = self.config.ai.as_ref() else {
+            return true;
+        };
+        if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+            return true;
+        }
+        let messages = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return false;
+            };
+            guard
+                .messages(chat_guid, ai_cfg.message_window as usize, None)
+                .unwrap_or_default()
+        };
+        let fp = tm_shell::ai::message_fingerprint(&messages);
+        if self.state.ai.chat_guid.as_deref() == Some(chat_guid)
+            && self.state.ai.feel_fingerprint.as_deref() == Some(fp.as_str())
+            && !self.state.ai.feel_summary.is_empty()
+            && self.state.ai.error.is_none()
+        {
+            return true;
+        }
+        if let Some(cached) = tm_shell::ai::load_feel_if_fingerprint(chat_guid, &fp) {
+            self.state.ai.chat_guid = Some(chat_guid.to_string());
+            self.state.ai.apply_cached_feel(&cached);
+            return true;
+        }
+        false
+    }
+
+    fn chat_title(&self, chat_guid: &str) -> String {
+        self.bridge
+            .cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.chats().ok().and_then(|chats| {
+                    chats
+                        .into_iter()
+                        .find(|chat| chat.guid == chat_guid)
+                        .map(|chat| chat.name)
+                })
+            })
+            .unwrap_or_else(|| chat_guid.to_string())
+    }
+
     fn spawn_analysis(&mut self, chat_guid: &str) {
         if !self.state.ai.strip_visible {
             return;
@@ -1251,20 +1318,7 @@ impl GuiApp {
         self.state.ai.loading = true;
         self.state.ai.error = None;
         self.state.ai.chat_guid = Some(chat_guid.to_string());
-        let title = self
-            .bridge
-            .cache
-            .lock()
-            .ok()
-            .and_then(|guard| {
-                guard.chats().ok().and_then(|chats| {
-                    chats
-                        .into_iter()
-                        .find(|chat| chat.guid == chat_guid)
-                        .map(|chat| chat.name)
-                })
-            })
-            .unwrap_or_else(|| chat_guid.to_string());
+        let title = self.chat_title(chat_guid);
         let generation = self.state.ai.generation;
         let guid = chat_guid.to_string();
         let tx = self.inbox_tx.clone();
@@ -1272,6 +1326,56 @@ impl GuiApp {
             let result = tm_shell::ai::analyze(&ai_cfg, &messages, &title).await;
             let _ = tx.send(Inbox::Ai(AiResultMsg {
                 kind: AiKind::Analysis {
+                    generation,
+                    chat_guid: guid,
+                    result,
+                },
+            }));
+        });
+    }
+
+    fn spawn_feel(&mut self, chat_guid: &str) {
+        if !self.state.ai.strip_visible {
+            return;
+        }
+        let Some(ai_cfg) = self.config.ai.clone() else {
+            return;
+        };
+        if !ai_cfg.enabled {
+            return;
+        }
+        if !ai_cfg.has_credentials() {
+            self.state.ai.loading = false;
+            self.state.ai.error = None;
+            return;
+        }
+        if self.restore_feel_from_cache(chat_guid) {
+            return;
+        }
+        let messages = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                return;
+            };
+            guard
+                .messages(chat_guid, ai_cfg.message_window as usize, None)
+                .unwrap_or_default()
+        };
+        let fp = tm_shell::ai::message_fingerprint(&messages);
+        if self.state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && self.state.ai.loading {
+            return;
+        }
+        self.state.ai.feel_fingerprint = Some(fp);
+        self.state.ai.loading = true;
+        self.state.ai.error = None;
+        self.state.ai.chat_guid = Some(chat_guid.to_string());
+        let title = self.chat_title(chat_guid);
+        let generation = self.state.ai.generation;
+        let guid = chat_guid.to_string();
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let result = tm_shell::ai::analyze_feel(&ai_cfg, &messages, &title).await;
+            let _ = tx.send(Inbox::Ai(AiResultMsg {
+                kind: AiKind::Feel {
                     generation,
                     chat_guid: guid,
                     result,
@@ -1470,6 +1574,38 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
                     }
                     let _ =
                         tm_shell::ai::merge_and_save_facts(&chat_guid, &analysis.facts, now_ms());
+                }
+                Err(err) => state.ai.error = Some(err),
+            }
+        }
+        AiKind::Feel {
+            generation,
+            chat_guid,
+            result,
+        } => {
+            if generation != state.ai.generation {
+                return;
+            }
+            if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
+                return;
+            }
+            state.ai.loading = false;
+            match result {
+                Ok(feel) => {
+                    let formatted = tm_shell::ai::format_feel(&feel);
+                    state.ai.error = None;
+                    state.ai.feel_summary = formatted.clone();
+                    state.ai.pin_summary_to_end();
+                    if let Some(fp) = state.ai.feel_fingerprint.clone() {
+                        let _ = tm_shell::ai::save_feel(
+                            &chat_guid,
+                            &tm_shell::ai::CachedFeel {
+                                fingerprint: fp,
+                                summary: formatted,
+                                updated_ms: now_ms(),
+                            },
+                        );
+                    }
                 }
                 Err(err) => state.ai.error = Some(err),
             }

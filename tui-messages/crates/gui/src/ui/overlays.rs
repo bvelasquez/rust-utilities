@@ -21,7 +21,8 @@ Ctrl+F             search messages (server, fuzzy)
 f                  favorite the selection
 F                  open facts for the open chat
 n                  cycle noise filter (all / hide / only)
-a                  toggle AI strip (analyze when turning on)
+a                  brief AI strip (analyze when turning on)
+e                  feel / direction reading
 1–3                fill AI reply suggestion
 Ctrl-G             critique the draft
 Ctrl-K             quick switcher

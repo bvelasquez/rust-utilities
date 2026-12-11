@@ -39,6 +39,11 @@ enum AiResultMsg {
         chat_guid: String,
         result: Result<tm_client::ThreadAnalysis, String>,
     },
+    Feel {
+        generation: u64,
+        chat_guid: String,
+        result: Result<tm_client::ThreadFeel, String>,
+    },
     DraftCritique {
         generation: u64,
         result: Result<tm_client::DraftCritique, String>,
@@ -178,7 +183,14 @@ async fn run_loop(
             if at.elapsed() >= Duration::from_millis(AI_DEBOUNCE_MS) {
                 let g = guid.clone();
                 ai_debounce = None;
-                maybe_spawn_ai_analysis(&mut state, &bridge, &config, &ai_tx, &g);
+                match state.ai.strip_mode {
+                    ai::AiStripMode::Brief => {
+                        maybe_spawn_ai_analysis(&mut state, &bridge, &config, &ai_tx, &g);
+                    }
+                    ai::AiStripMode::Feel => {
+                        maybe_spawn_ai_feel(&mut state, &bridge, &config, &ai_tx, &g);
+                    }
+                }
             }
         }
 
@@ -591,6 +603,11 @@ async fn execute_actions(
                 state.focus = Focus::Composer;
             }
             Action::RequestAiAnalysis => {
+                state.ai.strip_mode = ai::AiStripMode::Brief;
+                state.ai_request_pending = true;
+            }
+            Action::RequestAiFeel => {
+                state.ai.strip_mode = ai::AiStripMode::Feel;
                 state.ai_request_pending = true;
             }
             Action::RequestDraftCritique => {
@@ -857,6 +874,40 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
                 }
             }
         }
+        AiResultMsg::Feel {
+            generation,
+            chat_guid,
+            result,
+        } => {
+            if *generation != state.ai.generation {
+                return;
+            }
+            if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
+                return;
+            }
+            state.ai.loading = false;
+            match result {
+                Ok(feel) => {
+                    let formatted = ai::format_feel(feel);
+                    state.ai.error = None;
+                    state.ai.feel_summary = formatted.clone();
+                    state.ai.pin_summary_to_end();
+                    if let Some(ref fp) = state.ai.feel_fingerprint {
+                        let _ = ai::save_feel(
+                            chat_guid,
+                            &ai::CachedFeel {
+                                fingerprint: fp.clone(),
+                                summary: formatted,
+                                updated_ms: now_ms(),
+                            },
+                        );
+                    }
+                }
+                Err(e) => {
+                    state.ai.error = Some(e.clone());
+                }
+            }
+        }
         AiResultMsg::DraftCritique { generation, result } => {
             if *generation != state.ai.draft_review.generation {
                 return;
@@ -988,6 +1039,110 @@ fn maybe_spawn_ai_analysis(
     tokio::spawn(async move {
         let result = ai::analyze(&ai_cfg, &messages, &title).await;
         let _ = tx.send(AiResultMsg::Analysis {
+            generation,
+            chat_guid: guid,
+            result,
+        });
+    });
+}
+
+fn restore_feel_from_cache(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &tm_client::Config,
+    chat_guid: &str,
+) -> bool {
+    let Some(ai_cfg) = config.ai.as_ref() else {
+        return true;
+    };
+    if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+        return true;
+    }
+    let messages = {
+        let Ok(guard) = bridge.cache.lock() else {
+            return false;
+        };
+        guard
+            .messages(chat_guid, ai_cfg.message_window as usize, None)
+            .unwrap_or_default()
+    };
+    let fp = ai::message_fingerprint(&messages);
+    if state.ai.chat_guid.as_deref() == Some(chat_guid)
+        && state.ai.feel_fingerprint.as_deref() == Some(fp.as_str())
+        && !state.ai.feel_summary.is_empty()
+        && state.ai.error.is_none()
+    {
+        return true;
+    }
+    if let Some(cached) = ai::load_feel_if_fingerprint(chat_guid, &fp) {
+        state.ai.chat_guid = Some(chat_guid.to_string());
+        state.ai.apply_cached_feel(&cached);
+        return true;
+    }
+    false
+}
+
+fn maybe_spawn_ai_feel(
+    state: &mut AppState,
+    bridge: &Bridge,
+    config: &tm_client::Config,
+    ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
+    chat_guid: &str,
+) {
+    if !state.ai.strip_visible {
+        return;
+    }
+    let Some(ai_cfg) = config.ai.clone() else {
+        return;
+    };
+    if !ai_cfg.enabled {
+        return;
+    }
+    if !ai_cfg.has_credentials() {
+        state.ai.loading = false;
+        state.ai.error = None;
+        return;
+    }
+
+    if restore_feel_from_cache(state, bridge, config, chat_guid) {
+        return;
+    }
+
+    let messages = {
+        let Ok(guard) = bridge.cache.lock() else {
+            return;
+        };
+        guard
+            .messages(chat_guid, ai_cfg.message_window as usize, None)
+            .unwrap_or_default()
+    };
+    let fp = ai::message_fingerprint(&messages);
+    if state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
+        return;
+    }
+    state.ai.feel_fingerprint = Some(fp);
+    state.ai.loading = true;
+    state.ai.error = None;
+    state.ai.chat_guid = Some(chat_guid.to_string());
+
+    let title = bridge
+        .cache
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .chats()
+                .ok()
+                .and_then(|cs| cs.into_iter().find(|c| c.guid == chat_guid).map(|c| c.name))
+        })
+        .unwrap_or_else(|| chat_guid.to_string());
+
+    let generation = state.ai.generation;
+    let guid = chat_guid.to_string();
+    let tx = ai_tx.clone();
+    tokio::spawn(async move {
+        let result = ai::analyze_feel(&ai_cfg, &messages, &title).await;
+        let _ = tx.send(AiResultMsg::Feel {
             generation,
             chat_guid: guid,
             result,

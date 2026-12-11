@@ -93,10 +93,16 @@ pub fn build_view_model_with_ai(
     );
 
     let ai_strip = if state.ai.strip_visible && state.open_chat_guid.is_some() {
+        let show_replies = state.ai.strip_mode == crate::ai::AiStripMode::Brief;
         Some(AiStripView {
             loading: state.ai.loading,
-            summary: state.ai.summary.clone(),
-            suggested_replies: state.ai.suggested_replies.clone(),
+            mode_label: state.ai.strip_mode.label().to_string(),
+            summary: state.ai.display_summary().to_string(),
+            suggested_replies: if show_replies {
+                state.ai.suggested_replies.clone()
+            } else {
+                Vec::new()
+            },
             error: state.ai.error.clone(),
             setup_hint: ai_setup_hint,
             summary_scroll: state.ai.summary_scroll,

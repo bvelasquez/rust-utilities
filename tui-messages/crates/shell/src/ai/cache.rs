@@ -15,12 +15,17 @@ pub struct CachedAnalysis {
     pub updated_ms: i64,
 }
 
-fn analysis_dir() -> PathBuf {
-    data_dir().join("ai_analysis")
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CachedFeel {
+    pub fingerprint: String,
+    /// Pre-formatted strip text (direction / climate / their_read / …).
+    pub summary: String,
+    #[serde(default)]
+    pub updated_ms: i64,
 }
 
-fn analysis_path(chat_guid: &str) -> PathBuf {
-    let safe: String = chat_guid
+fn safe_guid(chat_guid: &str) -> String {
+    chat_guid
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -29,8 +34,23 @@ fn analysis_path(chat_guid: &str) -> PathBuf {
                 '_'
             }
         })
-        .collect();
-    analysis_dir().join(format!("{safe}.json"))
+        .collect()
+}
+
+fn analysis_dir() -> PathBuf {
+    data_dir().join("ai_analysis")
+}
+
+fn feel_dir() -> PathBuf {
+    data_dir().join("ai_feel")
+}
+
+fn analysis_path(chat_guid: &str) -> PathBuf {
+    analysis_dir().join(format!("{}.json", safe_guid(chat_guid)))
+}
+
+fn feel_path(chat_guid: &str) -> PathBuf {
+    feel_dir().join(format!("{}.json", safe_guid(chat_guid)))
 }
 
 pub fn load_analysis(chat_guid: &str) -> Option<CachedAnalysis> {
@@ -46,6 +66,22 @@ pub fn save_analysis(chat_guid: &str, cached: &CachedAnalysis) -> std::io::Resul
 
 pub fn load_if_fingerprint(chat_guid: &str, fingerprint: &str) -> Option<CachedAnalysis> {
     let cached = load_analysis(chat_guid)?;
+    (cached.fingerprint == fingerprint).then_some(cached)
+}
+
+pub fn load_feel(chat_guid: &str) -> Option<CachedFeel> {
+    let raw = std::fs::read_to_string(feel_path(chat_guid)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_feel(chat_guid: &str, cached: &CachedFeel) -> std::io::Result<()> {
+    std::fs::create_dir_all(feel_dir())?;
+    let data = serde_json::to_vec_pretty(cached).map_err(std::io::Error::other)?;
+    std::fs::write(feel_path(chat_guid), data)
+}
+
+pub fn load_feel_if_fingerprint(chat_guid: &str, fingerprint: &str) -> Option<CachedFeel> {
+    let cached = load_feel(chat_guid)?;
     (cached.fingerprint == fingerprint).then_some(cached)
 }
 
@@ -67,6 +103,20 @@ mod tests {
         save_analysis(guid, &cached).unwrap();
         assert_eq!(load_if_fingerprint(guid, "2:newest").unwrap().summary, "Hello world");
         assert!(load_if_fingerprint(guid, "3:other").is_none());
+
+        let feel = CachedFeel {
+            fingerprint: "2:newest".into(),
+            summary: "Climate: warm".into(),
+            updated_ms: 42,
+        };
+        save_feel(guid, &feel).unwrap();
+        assert_eq!(
+            load_feel_if_fingerprint(guid, "2:newest")
+                .unwrap()
+                .summary,
+            "Climate: warm"
+        );
+        assert!(load_feel_if_fingerprint(guid, "x").is_none());
         std::env::remove_var("TM_DATA_DIR");
     }
 }

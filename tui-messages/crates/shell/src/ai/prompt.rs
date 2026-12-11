@@ -26,6 +26,32 @@ Other rules:
 - Do not invent facts about the participants that are not in the messages.
 - If the thread is empty or useless, return empty summary/replies/facts."#;
 
+pub const FEEL_SYSTEM_PROMPT: &str = r#"You are a perceptive relationship-and-conversation coach embedded in an iMessage/SMS client.
+You read a short recent slice of one conversation and interpret the *feel* and *direction* of the thread — especially what the other person may mean, feel, or want underneath the literal words.
+
+This is interpretive, not forensic. Hedge. Prefer "might / seems / could read as" over certainty. Do not invent biography, diagnoses, or events that are not grounded in the messages. Do not moralize. Do not write reply scripts.
+
+Respond with a single JSON object only (no markdown). Each key exactly once. Shape:
+{
+  "direction": "1–2 sentences: where the conversation seems headed / what loop is open",
+  "climate": "1 short sentence: emotional/relational temperature right now",
+  "their_read": "* beat one\\n* beat two\\n* beat three",
+  "undercurrents": ["optional short hedged observations; empty array if none"],
+  "reply_posture": "1–2 sentences on how to show up if replying (tone/stance), not what to type"
+}
+
+What "their_read" should be:
+- Focus on the other person (not "Me"), unless the user's messages are the main signal.
+- Possible meaning, emotion, motivation, or social bid behind recent messages.
+- Prefer 3–6 short beats. Each beat on its own line, starting with "* " (asterisk + space).
+- Chronological when useful; most recent beats last.
+- Call out ambiguity: competing readings are fine ("could be X, or just Y").
+
+Other rules:
+- Messages are oldest → newest with relative timestamps.
+- undercurrents: 0–4 items; only subtle patterns worth noticing.
+- If the thread is empty or pure logistics with no interpersonal signal, say so briefly and keep fields short."#;
+
 pub const DRAFT_SYSTEM_PROMPT: &str = r#"You review a user's unsent reply in a terminal iMessage/SMS client.
 Judge the draft against the recent thread: fit, clarity, spelling, grammar, tone, and whether it answers the open question.
 
@@ -45,6 +71,17 @@ Rules:
 - rewrite: keep the user's intent and voice; fix problems; empty string if no change needed.
 - Do not invent personal facts. Do not refuse casual/slang tone unless it misfires for the thread."#;
 
+pub fn build_feel_user_prompt(chat_title: &str, messages: &[Message]) -> String {
+    let mut out = String::new();
+    out.push_str("Chat: ");
+    out.push_str(chat_title);
+    out.push_str(
+        "\n\nMessages in chronological order (oldest → newest). Read for feel, direction, and possible meaning behind their words:\n",
+    );
+    append_ordered_messages(&mut out, messages);
+    out
+}
+
 pub fn build_user_prompt(chat_title: &str, messages: &[Message]) -> String {
     let mut out = String::new();
     out.push_str("Chat: ");
@@ -52,9 +89,26 @@ pub fn build_user_prompt(chat_title: &str, messages: &[Message]) -> String {
     out.push_str(
         "\n\nMessages in chronological order (oldest → newest). Comment in this same order; elaborate briefly on topics:\n",
     );
+    append_ordered_messages(&mut out, messages);
+    out
+}
+
+pub fn build_draft_user_prompt(chat_title: &str, messages: &[Message], draft: &str) -> String {
+    let mut out = String::new();
+    out.push_str("Chat: ");
+    out.push_str(chat_title);
+    out.push_str("\n\nRecent thread (oldest → newest):\n");
+    append_ordered_messages(&mut out, messages);
+    out.push_str("\nDraft reply to review:\n");
+    out.push_str(draft.trim());
+    out.push('\n');
+    out
+}
+
+fn append_ordered_messages(out: &mut String, messages: &[Message]) {
     if messages.is_empty() {
         out.push_str("(no messages)\n");
-        return out;
+        return;
     }
     // Defensive: ensure chronological even if a caller passes DESC.
     let mut ordered: Vec<&Message> = messages.iter().collect();
@@ -82,46 +136,6 @@ pub fn build_user_prompt(chat_title: &str, messages: &[Message]) -> String {
         let when = relative_age_label(m.sent_ms, newest_ms);
         out.push_str(&format!("- [{when}] {who}: {trimmed}\n"));
     }
-    out
-}
-
-pub fn build_draft_user_prompt(chat_title: &str, messages: &[Message], draft: &str) -> String {
-    let mut out = String::new();
-    out.push_str("Chat: ");
-    out.push_str(chat_title);
-    out.push_str("\n\nRecent thread (oldest → newest):\n");
-    if messages.is_empty() {
-        out.push_str("(no messages)\n");
-    } else {
-        let mut ordered: Vec<&Message> = messages.iter().collect();
-        ordered.sort_by(|a, b| {
-            a.sent_ms
-                .cmp(&b.sent_ms)
-                .then_with(|| a.guid.cmp(&b.guid))
-        });
-        let newest_ms = ordered.last().map(|m| m.sent_ms).unwrap_or(0);
-        for m in ordered {
-            let who = if m.is_from_me {
-                "Me".to_string()
-            } else {
-                m.sender
-                    .as_ref()
-                    .map(|p| p.label().to_string())
-                    .unwrap_or_else(|| "Them".into())
-            };
-            let text = m.display_text().replace('\n', " ");
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let when = relative_age_label(m.sent_ms, newest_ms);
-            out.push_str(&format!("- [{when}] {who}: {trimmed}\n"));
-        }
-    }
-    out.push_str("\nDraft reply to review:\n");
-    out.push_str(draft.trim());
-    out.push('\n');
-    out
 }
 
 /// Compact age relative to the newest message in the window (not wall clock).

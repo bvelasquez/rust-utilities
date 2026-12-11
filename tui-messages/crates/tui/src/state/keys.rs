@@ -162,6 +162,11 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
                 actions.extend(toggle_ai_strip(state));
             }
         }
+        (_, KeyCode::Char('e')) => {
+            if !typing_in_filter(state) {
+                actions.extend(activate_feel_mode(state));
+            }
+        }
         (_, KeyCode::Char('F')) => {
             if !typing_in_filter(state) {
                 actions.extend(open_facts_overlay(state));
@@ -299,6 +304,9 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         }
         KeyCode::Char('a') => {
             actions.extend(toggle_ai_strip(state));
+        }
+        KeyCode::Char('e') => {
+            actions.extend(activate_feel_mode(state));
         }
         KeyCode::Char('F') => {
             actions.extend(open_facts_overlay(state));
@@ -607,18 +615,34 @@ fn toggle_favorite_action(state: &mut AppState) -> Vec<Action> {
 }
 
 fn toggle_ai_strip(state: &mut AppState) -> Vec<Action> {
-    state.ai.strip_visible = !state.ai.strip_visible;
-    let msg = if state.ai.strip_visible {
-        "AI strip on"
-    } else {
-        "AI strip off"
-    };
+    if state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief {
+        state.ai.strip_visible = false;
+        return vec![
+            Action::PersistAiStripVisible,
+            Action::ShowToast("AI strip off".into()),
+        ];
+    }
+    state.ai.strip_visible = true;
+    state.ai.strip_mode = tm_shell::ai::AiStripMode::Brief;
     let mut actions = vec![
         Action::PersistAiStripVisible,
-        Action::ShowToast(msg.into()),
+        Action::ShowToast("AI brief on".into()),
     ];
-    if state.ai.strip_visible && state.open_chat_guid.is_some() {
+    if state.open_chat_guid.is_some() {
         actions.push(Action::RequestAiAnalysis);
+    }
+    actions
+}
+
+fn activate_feel_mode(state: &mut AppState) -> Vec<Action> {
+    state.ai.strip_visible = true;
+    state.ai.strip_mode = tm_shell::ai::AiStripMode::Feel;
+    let mut actions = vec![
+        Action::PersistAiStripVisible,
+        Action::ShowToast("Feel reading…".into()),
+    ];
+    if state.open_chat_guid.is_some() {
+        actions.push(Action::RequestAiFeel);
     }
     actions
 }

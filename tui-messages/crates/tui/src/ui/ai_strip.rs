@@ -265,7 +265,11 @@ pub fn draw_ai_strip(frame: &mut Frame, vm: &ViewModel, strip: &AiStripView, are
     let more_above = preview_scroll > 0;
     let more_below = preview_scroll + viewport_capacity.max(1) < all_wrapped.len();
 
-    let mut title = String::from(" AI ");
+    let mut title = if strip.mode_label.is_empty() {
+        String::from(" AI ")
+    } else {
+        format!(" AI · {} ", strip.mode_label)
+    };
     if more_above || more_below {
         title.push_str("· scroll ");
         if more_above {

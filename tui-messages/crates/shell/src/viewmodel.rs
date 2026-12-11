@@ -82,6 +82,8 @@ pub struct ChatRow {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AiStripView {
     pub loading: bool,
+    /// "Brief" or "Feel" — which reading is active.
+    pub mode_label: String,
     pub summary: String,
     pub suggested_replies: Vec<String>,
     pub error: Option<String>,

@@ -4,14 +4,37 @@ mod cache;
 mod facts;
 mod prompt;
 
-pub use cache::{load_if_fingerprint, save_analysis, CachedAnalysis};
+pub use cache::{
+    load_feel_if_fingerprint, load_if_fingerprint, save_analysis, save_feel, CachedAnalysis,
+    CachedFeel,
+};
 pub use facts::{load_facts, merge_and_save_facts, FactRecord};
 pub use prompt::{
-    build_draft_user_prompt, build_user_prompt, DRAFT_SYSTEM_PROMPT, SYSTEM_PROMPT,
+    build_draft_user_prompt, build_feel_user_prompt, build_user_prompt, DRAFT_SYSTEM_PROMPT,
+    FEEL_SYSTEM_PROMPT, SYSTEM_PROMPT,
 };
 
-use tm_client::{AiClient, AiConfig, DraftCritique, ThreadAnalysis};
+use tm_client::{AiClient, AiConfig, DraftCritique, ThreadAnalysis, ThreadFeel};
 use tm_proto::Message;
+
+/// Which reading the AI strip is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiStripMode {
+    /// Practical commentary + reply chips + facts merge.
+    #[default]
+    Brief,
+    /// Feel / direction / possible meaning behind their messages.
+    Feel,
+}
+
+impl AiStripMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brief => "Brief",
+            Self::Feel => "Feel",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DraftReviewState {
@@ -41,16 +64,21 @@ impl DraftReviewState {
 pub struct AiSession {
     /// Sticky strip visible (collapsed when false).
     pub strip_visible: bool,
+    /// Brief commentary vs feel/direction reading.
+    pub strip_mode: AiStripMode,
     /// In-flight / last result for the open chat.
     pub chat_guid: Option<String>,
     pub loading: bool,
     pub error: Option<String>,
     pub summary: String,
     pub suggested_replies: Vec<String>,
+    /// Feel-mode formatted body (shown instead of summary when mode is Feel).
+    pub feel_summary: String,
     /// Lines scrolled into the wrapped summary (mouse wheel on the strip).
     pub summary_scroll: usize,
     /// Fingerprint of last analyzed message window (newest guid + count).
     pub last_fingerprint: Option<String>,
+    pub feel_fingerprint: Option<String>,
     pub generation: u64,
     /// On-demand composer draft critique (Ctrl-G).
     pub draft_review: DraftReviewState,
@@ -67,10 +95,19 @@ impl AiSession {
     pub fn clear_display(&mut self) {
         self.summary.clear();
         self.suggested_replies.clear();
+        self.feel_summary.clear();
         self.error = None;
         self.loading = false;
         self.summary_scroll = 0;
         self.last_fingerprint = None;
+        self.feel_fingerprint = None;
+    }
+
+    pub fn display_summary(&self) -> &str {
+        match self.strip_mode {
+            AiStripMode::Brief => self.summary.as_str(),
+            AiStripMode::Feel => self.feel_summary.as_str(),
+        }
     }
 
     pub fn apply_cached(&mut self, cached: &CachedAnalysis) {
@@ -84,6 +121,14 @@ impl AiSession {
         self.error = None;
         self.loading = false;
         // Latest beats are at the bottom (chronological); follow them on restore.
+        self.pin_summary_to_end();
+    }
+
+    pub fn apply_cached_feel(&mut self, cached: &CachedFeel) {
+        self.feel_summary = normalize_model_text(&cached.summary);
+        self.feel_fingerprint = Some(cached.fingerprint.clone());
+        self.error = None;
+        self.loading = false;
         self.pin_summary_to_end();
     }
 
@@ -169,6 +214,58 @@ pub async fn analyze(
         .map_err(|e| e.to_string())
 }
 
+pub async fn analyze_feel(
+    ai: &AiConfig,
+    messages: &[Message],
+    chat_title: &str,
+) -> Result<ThreadFeel, String> {
+    let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
+    let window = take_window(messages, ai.message_window);
+    let user = build_feel_user_prompt(chat_title, &window);
+    client
+        .analyze_feel(FEEL_SYSTEM_PROMPT, &user)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Render a feel reading as strip-friendly multi-section text.
+pub fn format_feel(feel: &ThreadFeel) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let direction = normalize_model_text(&feel.direction);
+    let climate = normalize_model_text(&feel.climate);
+    let their_read = normalize_model_text(&feel.their_read);
+    let posture = normalize_model_text(&feel.reply_posture);
+    if !direction.trim().is_empty() {
+        parts.push(format!("Direction\n{}", direction.trim()));
+    }
+    if !climate.trim().is_empty() {
+        parts.push(format!("Climate\n{}", climate.trim()));
+    }
+    if !their_read.trim().is_empty() {
+        parts.push(format!("Their read\n{}", their_read.trim()));
+    }
+    let under: Vec<String> = feel
+        .undercurrents
+        .iter()
+        .map(|s| normalize_model_text(s))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            if s.trim_start().starts_with('*') {
+                s
+            } else {
+                format!("* {s}")
+            }
+        })
+        .collect();
+    if !under.is_empty() {
+        parts.push(format!("Undercurrents\n{}", under.join("\n")));
+    }
+    if !posture.trim().is_empty() {
+        parts.push(format!("If you reply\n{}", posture.trim()));
+    }
+    parts.join("\n\n")
+}
+
 pub async fn critique_draft(
     ai: &AiConfig,
     messages: &[Message],
@@ -240,5 +337,23 @@ mod tests {
         assert!(s.contains('\n'));
         assert!(!s.contains("\\n"));
         assert_eq!(s.lines().count(), 3);
+    }
+
+    #[test]
+    fn format_feel_includes_sections() {
+        let feel = ThreadFeel {
+            direction: "Opening up again.".into(),
+            climate: "Tentative warmth.".into(),
+            their_read: "* Soft bid for attention".into(),
+            undercurrents: vec!["Might want reassurance".into()],
+            reply_posture: "Stay gentle.".into(),
+        };
+        let s = format_feel(&feel);
+        assert!(s.contains("Direction"));
+        assert!(s.contains("Climate"));
+        assert!(s.contains("Their read"));
+        assert!(s.contains("Undercurrents"));
+        assert!(s.contains("If you reply"));
+        assert!(s.contains("* Might want reassurance"));
     }
 }

@@ -207,12 +207,21 @@ fn header(
             {
                 state.overlay = Some(tm_shell::OverlayState::Facts { selected: 0 });
             }
-            let ai_on = state.ai.strip_visible;
-            let ai_label = if ai_on { "AI" } else { "AI off" };
+            let feel_on = state.ai.strip_visible
+                && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
+            if tool_button_colored(ui, "Feel", theme.accent, theme, feel_on)
+                .on_hover_text("Feel / direction reading (e)")
+                .clicked()
+            {
+                actions.extend(activate_feel_mode(state));
+            }
+            let ai_on = state.ai.strip_visible
+                && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief;
+            let ai_label = if state.ai.strip_visible { "AI" } else { "AI off" };
             let ai_hint = if ai_on {
-                "Hide AI strip (a)"
+                "Hide brief AI strip (a)"
             } else {
-                "Show AI strip and analyze (a)"
+                "Show brief AI analysis (a)"
             };
             if tool_button_colored(ui, ai_label, theme.accent, theme, ai_on)
                 .on_hover_text(ai_hint)
@@ -240,22 +249,34 @@ fn header(
     });
 }
 
-/// Toggle AI strip visibility (TUI `a` parity). Turning on requests analysis.
+/// Toggle AI strip visibility (TUI `a` parity). Turning on requests brief analysis.
 pub fn toggle_ai_strip(state: &mut AppState) -> Vec<Action> {
-    state.ai.strip_visible = !state.ai.strip_visible;
-    let msg = if state.ai.strip_visible {
-        "AI strip on"
-    } else {
-        "AI strip off"
-    };
+    if state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief {
+        state.ai.strip_visible = false;
+        return vec![
+            Action::PersistAiStripVisible,
+            Action::ShowToast("AI strip off".into()),
+        ];
+    }
+    state.ai.strip_visible = true;
+    state.ai.strip_mode = tm_shell::ai::AiStripMode::Brief;
     let mut actions = vec![
         Action::PersistAiStripVisible,
-        Action::ShowToast(msg.into()),
+        Action::ShowToast("AI brief on".into()),
     ];
-    if state.ai.strip_visible {
-        actions.push(Action::RequestAiAnalysis);
-    }
+    actions.push(Action::RequestAiAnalysis);
     actions
+}
+
+/// Show the strip in feel/direction mode and request a reading.
+pub fn activate_feel_mode(state: &mut AppState) -> Vec<Action> {
+    state.ai.strip_visible = true;
+    state.ai.strip_mode = tm_shell::ai::AiStripMode::Feel;
+    vec![
+        Action::PersistAiStripVisible,
+        Action::ShowToast("Feel reading…".into()),
+        Action::RequestAiFeel,
+    ]
 }
 
 fn bubble_radius(from_me: bool) -> CornerRadius {
@@ -508,7 +529,12 @@ fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> V
             .layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("AI").strong().size(14.0).color(theme.accent));
+                let title = if strip.mode_label.is_empty() {
+                    "AI".to_string()
+                } else {
+                    format!("AI · {}", strip.mode_label)
+                };
+                ui.label(RichText::new(title).strong().size(14.0).color(theme.accent));
                 ui.label(
                     RichText::new("drag edge to resize")
                         .size(11.0)
@@ -516,7 +542,12 @@ fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> V
                 );
                 if strip.loading {
                     ui.spinner();
-                    ui.label(RichText::new("Analyzing…").size(13.0).color(theme.muted));
+                    let loading = if strip.mode_label == "Feel" {
+                        "Reading feel…"
+                    } else {
+                        "Analyzing…"
+                    };
+                    ui.label(RichText::new(loading).size(13.0).color(theme.muted));
                 }
             });
             ui.add_space(6.0);

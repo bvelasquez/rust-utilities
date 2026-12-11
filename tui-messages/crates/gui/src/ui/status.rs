@@ -34,7 +34,7 @@ pub fn show_status(ui: &mut Ui, vm: &ViewModel, theme: &Theme) {
                 ui.label(RichText::new("·").size(11.0).color(theme.muted));
                 ui.label(
                     RichText::new(
-                        "j/k · Enter send · Ctrl+F search · a AI · n noise · ? help",
+                        "j/k · Enter send · Ctrl+F search · a AI · e Feel · n noise · ? help",
                     )
                     .size(11.0)
                     .color(theme.muted),

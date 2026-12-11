@@ -171,7 +171,7 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(block, area);
 
     let text = "\
-Chat list: j/k g/G Enter / f noise * favorite  a AI strip  F facts
+Chat list: j/k g/G Enter / f noise * favorite  a AI brief  e Feel  F facts
         n new  ^K switcher  ? help  R refresh  +/- font  q quit
 Thread: j/k select  y/c copy  Y full  PgUp/PgDn  o file  r retry
         * favorite  a AI  F facts  1-3 chip  Tab Esc

@@ -34,6 +34,8 @@ pub enum Action {
     FillComposer(String),
     /// Request AI analysis for the open chat (debounced externally).
     RequestAiAnalysis,
+    /// Request feel/direction reading for the open chat (debounced externally).
+    RequestAiFeel,
     /// Critique the current composer draft against the open thread.
     RequestDraftCritique,
     /// Apply the AI rewrite into the composer (from DraftReview overlay).
