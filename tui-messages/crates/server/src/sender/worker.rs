@@ -122,11 +122,22 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
 
     let send_result = if let Some(ref path) = item.attachment_path {
         let p = std::path::PathBuf::from(path);
-        match sender.send_file(&target, &p).await {
+        // Prefer buddy/handle for 1:1 file sends — more reliable than `chat id`
+        // on recent macOS. Fall back to chat guid (groups / if handle unknown).
+        let primary = file_send_target(&store, &target).await;
+        let first = sender.send_file(&primary, &p).await;
+        match first {
+            Ok(()) => Ok(()),
+            Err(err) if primary != target => {
+                tracing::warn!(
+                    client_id = %client_id,
+                    error = %err,
+                    "file send via handle failed; retrying chat id"
+                );
+                sender.send_file(&target, &p).await
+            }
             Err(SendError::ChatNotFound) => {
-                // Some macOS builds won't resolve `chat id` for file sends; retry
-                // 1:1 via the other participant's handle.
-                if let Some(handle) = direct_peer_handle(&store, &target).await {
+                if let Some(handle) = peer_handle_for_file_send(&store, &target).await {
                     tracing::info!(
                         client_id = %client_id,
                         %handle,
@@ -160,10 +171,21 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
     }
 }
 
-async fn direct_peer_handle(store: &Arc<dyn Store>, target: &SendTarget) -> Option<String> {
+async fn file_send_target(store: &Arc<dyn Store>, target: &SendTarget) -> SendTarget {
+    if let Some(handle) = peer_handle_for_file_send(store, target).await {
+        SendTarget::Handle(handle)
+    } else {
+        target.clone()
+    }
+}
+
+async fn peer_handle_for_file_send(store: &Arc<dyn Store>, target: &SendTarget) -> Option<String> {
     let SendTarget::Chat(guid) = target else {
         return None;
     };
+    if let Some(handle) = handle_from_direct_chat_guid(guid) {
+        return Some(handle);
+    }
     let store = Arc::clone(store);
     let guid = guid.clone();
     let chat = tokio::task::spawn_blocking(move || store.get_chat(&guid))
@@ -174,6 +196,41 @@ async fn direct_peer_handle(store: &Arc<dyn Store>, target: &SendTarget) -> Opti
         return None;
     }
     chat.participants.into_iter().next().map(|p| p.handle)
+}
+
+/// `any;-;+1555…` / `iMessage;-;…` / `SMS;-;…` → peer handle. Groups (`any;+;…`) → None.
+fn handle_from_direct_chat_guid(guid: &str) -> Option<String> {
+    for prefix in ["any;-;", "iMessage;-;", "SMS;-;", "RCS;-;"] {
+        if let Some(rest) = guid.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() && !rest.starts_with("chat") {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod guid_parse_tests {
+    use super::handle_from_direct_chat_guid;
+
+    #[test]
+    fn parses_modern_direct_guid() {
+        assert_eq!(
+            handle_from_direct_chat_guid("any;-;+15551234567").as_deref(),
+            Some("+15551234567")
+        );
+        assert_eq!(
+            handle_from_direct_chat_guid("any;-;alice@example.com").as_deref(),
+            Some("alice@example.com")
+        );
+    }
+
+    #[test]
+    fn ignores_group_guid() {
+        assert_eq!(handle_from_direct_chat_guid("any;+;chat123456"), None);
+    }
 }
 
 async fn resolve_target(store: &Arc<dyn Store>, item: &tm_proto::OutboxItem) -> Option<SendTarget> {

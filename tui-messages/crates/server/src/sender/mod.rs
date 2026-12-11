@@ -116,19 +116,65 @@ impl Sender for AppleScriptSender {
 
     fn send_file<'a>(&'a self, target: &'a SendTarget, path: &'a Path) -> SendFuture<'a> {
         let path_str = path.to_string_lossy().into_owned();
-        let (script, args) = applescript::script_args_file(target, &path_str);
+        let target = target.clone();
         Box::pin(async move {
             if !cfg!(target_os = "macos") {
                 return Err(SendError::Other("sending requires macOS".into()));
             }
-            if !Path::new(&path_str).is_file() {
+            let src = Path::new(&path_str);
+            if !src.is_file() {
                 return Err(SendError::Other(format!(
                     "attachment file missing: {path_str}"
                 )));
             }
-            applescript::run_applescript_send(script, &args, target).await
+            // macOS 15+/26: Messages is sandboxed and cannot read
+            // ~/Library/Application Support/tmd/…. Stage under ~/Library/Messages/
+            // (entitled home-relative path) or the send fails / misreports.
+            let staged = stage_attachment_for_messages(src)?;
+            let staged_str = staged.to_string_lossy().into_owned();
+            let (script, args) = applescript::script_args_file(&target, &staged_str);
+            let result = applescript::run_applescript_send(script, &args, &target).await;
+            // Keep the staged file briefly so Messages can finish reading it.
+            let cleanup = staged;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = tokio::fs::remove_file(cleanup).await;
+            });
+            result
         })
     }
+}
+
+/// Copy `src` into `~/Library/Messages/.tmd-send-staging/` so Messages can read it.
+fn stage_attachment_for_messages(src: &Path) -> Result<std::path::PathBuf, SendError> {
+    let home = dirs::home_dir().ok_or_else(|| {
+        SendError::Other("cannot resolve home directory for Messages staging".into())
+    })?;
+    let dir = home.join("Library/Messages/.tmd-send-staging");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        SendError::Other(format!(
+            "cannot create ~/Library/Messages/.tmd-send-staging: {e}"
+        ))
+    })?;
+    let base = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "attachment.bin".into());
+    let dest = dir.join(format!(
+        "{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+        base
+    ));
+    std::fs::copy(src, &dest).map_err(|e| {
+        SendError::Other(format!(
+            "cannot stage attachment into Messages folder: {e}"
+        ))
+    })?;
+    Ok(dest)
 }
 
 #[derive(Default)]
