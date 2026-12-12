@@ -256,15 +256,9 @@ pub(crate) fn install_binary_at<R: CommandRunner>(
             );
         }
         if identity == "-" {
-            println!(
-                "WARN  Signed ad-hoc — Full Disk Access will NOT stick across updates."
-            );
-            println!(
-                "      Toggle FDA off/on for /Applications/tmd.app after this install."
-            );
-            println!(
-                "      (A Developer ID / Apple Development cert keeps FDA across upgrades.)"
-            );
+            println!("WARN  Signed ad-hoc — Full Disk Access will NOT stick across updates.");
+            println!("      Toggle FDA off/on for /Applications/tmd.app after this install.");
+            println!("      (A Developer ID / Apple Development cert keeps FDA across upgrades.)");
         } else {
             println!(
                 "      Signed as {identity}; if names/images break, re-check Full Disk Access."
@@ -411,9 +405,7 @@ async fn permissions_walkthrough<R: CommandRunner>(
         if now - start > PERM_TIMEOUT_MS {
             if !json {
                 println!("FAIL  Permissions — timed out after 180s");
-                println!(
-                    "      If Full Disk Access already shows ON for /Applications/tmd.app:"
-                );
+                println!("      If Full Disk Access already shows ON for /Applications/tmd.app:");
                 println!("        1) Toggle it OFF, then ON again (cdhash changed after codesign)");
                 println!("        2) launchctl kickstart -k gui/$(id -u)/{LAUNCH_AGENT_LABEL}");
                 println!("        3) tmd doctor");

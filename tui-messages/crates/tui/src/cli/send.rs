@@ -79,12 +79,29 @@ pub(crate) async fn perform(args: &SendArgs, opts: SendOpts) -> Result<SendOutco
         to,
         text,
         attachment_id: None,
+        require_approval: args.pending,
     };
     if let Err(err) = request.validate() {
         return Err(CliError::error(err.error.message));
     }
 
     let posted = post_with_retries(&client, &request, &opts).await?;
+    if args.pending {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let preview = request.text.chars().take(80).collect();
+        let _ = tm_shell::ai::append_audit(&tm_shell::ai::AuditEntry {
+            ts_ms: ts,
+            kind: "agent_pending".into(),
+            device_id: None,
+            chat_guid: request.chat_guid.clone(),
+            client_id: Some(request.client_id.clone()),
+            preview,
+            decision: Some("queued".into()),
+        });
+    }
     if args.no_wait {
         return Ok(SendOutcome {
             item: posted,
@@ -161,6 +178,13 @@ fn classify(
                 .unwrap_or_else(|| "send failed".to_string());
             Some(Err(CliError::send_failed(message)))
         }
+        OutboxState::AgentPending => Some(Ok(SendOutcome {
+            item: item.clone(),
+            note: Some(
+                "awaiting human approval; Approve in tm / tm-gui (or POST /v1/agent/pending/{client_id}/approve)"
+                    .to_string(),
+            ),
+        })),
         OutboxState::Sent if timed_out => Some(Ok(SendOutcome {
             item: item.clone(),
             note: Some("accepted by Messages, not yet confirmed".to_string()),
@@ -217,5 +241,6 @@ fn state_name(state: OutboxState) -> &'static str {
         OutboxState::Sent => "sent",
         OutboxState::Confirmed => "confirmed",
         OutboxState::Failed => "failed",
+        OutboxState::AgentPending => "agent_pending",
     }
 }

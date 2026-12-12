@@ -1,11 +1,12 @@
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui};
 
+use tm_client::NoiseFilterMode;
 use tm_shell::{Action, AppState, Focus, ViewModel};
 
 use crate::theme::Theme;
 use crate::time::format_relative;
 
-use super::helpers::{data_row, section_header, tool_button, unread_pill};
+use super::helpers::{data_row, section_header, tool_button, tool_button_colored, unread_pill};
 use super::one_line;
 
 pub fn show_chat_list(
@@ -25,11 +26,51 @@ pub fn show_chat_list(
                 .color(theme.text),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if tool_button(ui, "?", theme)
                 .on_hover_text("Keyboard shortcuts")
                 .clicked()
             {
                 state.overlay = Some(tm_shell::OverlayState::Help);
+            }
+            if tool_button(ui, "Tone", theme)
+                .on_hover_text("Your writing voice — mined from typed sends (Shift+T)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Tone);
+            }
+            if tool_button(ui, "Needs You", theme)
+                .on_hover_text("Who is waiting on you (Shift+U)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::NeedsYou {
+                    filter: String::new(),
+                    selected: 0,
+                });
+            }
+            if !state.agent_pending.is_empty()
+                && tool_button_colored(
+                    ui,
+                    &format!("Pending {}", state.agent_pending.len()),
+                    theme.warn,
+                    theme,
+                    true,
+                )
+                .on_hover_text("Agent sends waiting for Approve (Shift+A)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::AgentPending { selected: 0 });
+            }
+            let (label, active, tip) = noise_filter_button(state.noise_filter);
+            if tool_button_colored(ui, label, theme.accent, theme, active)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                state.noise_filter = state.noise_filter.cycle();
+                actions.push(Action::PersistNoiseFilter);
+                actions.push(Action::ShowToast(
+                    state.noise_filter.toast_label().into(),
+                ));
             }
         });
     });
@@ -60,15 +101,25 @@ pub fn show_chat_list(
     if vm.chats.is_empty() {
         ui.add_space(28.0);
         ui.vertical_centered(|ui| {
-            let (title, hint) = if state.chat_filter.trim().is_empty() {
-                (
-                    "No conversations yet",
-                    "Pair with your Mac, then wait for the first sync.",
-                )
-            } else {
+            let (title, hint) = if !state.chat_filter.trim().is_empty() {
                 (
                     "No matches",
                     "Try another search, or clear the filter with Esc.",
+                )
+            } else if state.noise_filter == NoiseFilterMode::Hide {
+                (
+                    "No people chats",
+                    "OTP / bank short-codes are hidden. Click People to show everything.",
+                )
+            } else if state.noise_filter == NoiseFilterMode::Only {
+                (
+                    "No noise chats",
+                    "Only short-code / OTP threads are shown. Click Noise to cycle the filter.",
+                )
+            } else {
+                (
+                    "No conversations yet",
+                    "Pair with your Mac, then wait for the first sync.",
                 )
             };
             ui.label(RichText::new(title).strong().color(theme.text));
@@ -102,6 +153,9 @@ pub fn show_chat_list(
                                 let mut title = row.title.clone();
                                 if row.favorited {
                                     title = format!("★ {title}");
+                                }
+                                if row.noise_marked {
+                                    title = format!("# {title}");
                                 }
                                 ui.label(
                                     RichText::new(one_line(&title, 26))
@@ -156,6 +210,27 @@ pub fn show_chat_list(
             ui.add_space(8.0);
         });
     actions
+}
+
+/// Button label for the chat-list noise filter (cycles All → People → Noise).
+fn noise_filter_button(mode: NoiseFilterMode) -> (&'static str, bool, &'static str) {
+    match mode {
+        NoiseFilterMode::All => (
+            "All",
+            false,
+            "Showing every chat. Click to hide OTP / bank noise (n)",
+        ),
+        NoiseFilterMode::Hide => (
+            "People",
+            true,
+            "Hiding OTP / bank short-codes. Click for noise-only, or All (n)",
+        ),
+        NoiseFilterMode::Only => (
+            "Noise",
+            true,
+            "Only OTP / bank short-codes. Click to show everyone (n)",
+        ),
+    }
 }
 
 fn avatar(ui: &mut Ui, title: &str, theme: &Theme) {

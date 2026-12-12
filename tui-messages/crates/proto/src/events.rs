@@ -6,14 +6,16 @@ use crate::model::{Chat, Message};
 
 /// State machine of a message submitted through `POST /v1/messages`.
 ///
-/// `queued` -> `sending` -> `sent` -> `confirmed`, or -> `failed` at any point
-/// before `confirmed`. `sent` means the Messages app accepted the message;
-/// `confirmed` means the matching row appeared in chat.db and `message_guid`
-/// is set. A `sent` item that is never matched stays `sent` (the normal
-/// ingest path will still deliver the real message as a `message.upsert`).
+/// `agent_pending` -> (approve) `queued` -> `sending` -> `sent` -> `confirmed`,
+/// or -> `failed` at any point before `confirmed`. `agent_pending` waits for
+/// human approval and is never handed to the send worker. `sent` means the
+/// Messages app accepted the message; `confirmed` means the matching row
+/// appeared in chat.db and `message_guid` is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboxState {
+    /// Queued by an agent; requires human Approve before send.
+    AgentPending,
     Queued,
     Sending,
     Sent,

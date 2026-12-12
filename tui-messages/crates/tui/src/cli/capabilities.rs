@@ -28,6 +28,7 @@ pub(crate) async fn document() -> Value {
         "description": "Agent-first CLI for the tmd iMessage sync server",
         "protocol": PROTOCOL_VERSION,
         "commands": commands(),
+        "http": agent_pending_http(),
         "exit_codes": exit_codes(),
         "env": env_vars(),
         "server": server,
@@ -81,9 +82,19 @@ fn commands() -> Value {
             "mutation": false
         },
         {
+            "name": "search",
+            "summary": "Search message text across chats",
+            "flags": ["<query>", "--limit N (1-100, default 50)", "--json"],
+            "output": {
+                "json": {"query": "string", "hits": ["SearchHit"]},
+                "text": "[YYYY-MM-DD HH:MM] Chat: snippet"
+            },
+            "mutation": false
+        },
+        {
             "name": "send",
             "summary": "Send text to a chat or handle and wait for the outbox",
-            "flags": ["--chat <ref> | --to <handle>", "[text]", "--no-wait", "--json"],
+            "flags": ["--chat <ref> | --to <handle>", "[text]", "--pending", "--no-wait", "--json"],
             "output": {
                 "json": "OutboxItem",
                 "text": "<state> client_id=… [message_guid=…]"
@@ -95,6 +106,13 @@ fn commands() -> Value {
             "summary": "Describe this CLI for agents",
             "flags": ["--json"],
             "output": { "json": "this document", "text": "readable summary" },
+            "mutation": false
+        },
+        {
+            "name": "help",
+            "summary": "Agent cookbook (GET /v1/help; offline fallback)",
+            "flags": ["--json"],
+            "output": { "json": "HelpDocument", "text": "readable summary" },
             "mutation": false
         },
         {
@@ -112,6 +130,60 @@ fn commands() -> Value {
                 "text": "path, env overrides, Config::redacted()"
             },
             "mutation": false
+        },
+        {
+            "name": "facts",
+            "summary": "Show AI-extracted facts for a chat",
+            "flags": ["[chat]", "--open", "--json"],
+            "output": {
+                "json": {"chat_guid": "string", "chat_name": "string", "facts": ["Fact"]},
+                "text": "chat header plus - [category] fact lines"
+            },
+            "mutation": false
+        },
+        {
+            "name": "noise",
+            "summary": "List, add, or remove manual noise marks",
+            "flags": ["list | add <chat> | remove <chat>", "--json"],
+            "output": {
+                "json": {"noise_guids": ["string"]},
+                "text": "one GUID per line, or a marked/unmarked confirmation"
+            },
+            "mutation": true
+        },
+        {
+            "name": "tone",
+            "summary": "Local messaging voice profile (show / overrides / mining)",
+            "flags": ["[show] | set <key> <value> | clear | pause | resume", "--json"],
+            "output": {
+                "json": "ToneProfile object",
+                "text": "dimensions and override lines"
+            },
+            "mutation": true
+        }
+    ])
+}
+
+/// HTTP routes for agent_pending approval (no `tm` subcommand yet).
+fn agent_pending_http() -> Value {
+    json!([
+        {
+            "method": "GET",
+            "path": "/v1/agent/pending",
+            "summary": "List outbox items in agent_pending state",
+            "auth": true
+        },
+        {
+            "method": "POST",
+            "path": "/v1/agent/pending/{client_id}/approve",
+            "summary": "Approve a pending send (moves to queued)",
+            "auth": true
+        },
+        {
+            "method": "POST",
+            "path": "/v1/agent/pending/{client_id}/reject",
+            "summary": "Reject a pending send (outbox failed)",
+            "auth": true
         }
     ])
 }

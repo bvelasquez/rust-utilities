@@ -197,6 +197,42 @@ fn exit_codes_and_error_json_shape() {
 }
 
 #[test]
+fn search_limit_and_hit_line() {
+    assert_eq!(super::search::checked_limit(50).unwrap(), 50);
+    assert_eq!(super::search::checked_limit(100).unwrap(), 100);
+    let too_big = super::search::checked_limit(101).unwrap_err();
+    assert_eq!(too_big.exit, EXIT_ERROR);
+    assert!(too_big.message.contains("1 and 100"));
+    assert_eq!(
+        super::search::checked_limit(0).unwrap_err().exit,
+        EXIT_ERROR
+    );
+
+    let hit = tm_proto::SearchHit {
+        chat_guid: "g1".into(),
+        message_guid: "m1".into(),
+        sent_ms: 1_700_000_000_000,
+        chat_title: "Family".into(),
+        snippet: "see you\n thursday".into(),
+        score: 10,
+    };
+    let line = super::search::format_hit_line(&hit);
+    assert!(line.starts_with('['));
+    assert!(line.contains("Family"));
+    assert!(line.contains("see you thursday"));
+    assert!(!line.contains('\n'));
+
+    let untitled = tm_proto::SearchHit {
+        chat_title: "  ".into(),
+        snippet: "hi".into(),
+        ..hit
+    };
+    let fallback = super::search::format_hit_line(&untitled);
+    assert!(fallback.contains("g1"));
+    assert!(fallback.contains("hi"));
+}
+
+#[test]
 fn uuid_v4_bits_and_history_lines() {
     let id = uuid_v4_from_bytes(&[0xff; 16]);
     assert_eq!(id.as_bytes()[14], b'4');
@@ -251,6 +287,7 @@ fn futures_executor() -> CliError {
                 to: Some("+1".into()),
                 text: Some("hi".into()),
                 no_wait: true,
+                pending: false,
             },
             fast_opts(),
         ))
@@ -588,7 +625,16 @@ fn post_message(world: &mut World, body: &[u8]) -> HttpResp {
             json!({"error": {"code": "unavailable", "message": "try again"}}),
         );
     }
-    json_resp(202, outbox_json(&parsed, "queued", None, None))
+    let state = if parsed
+        .get("require_approval")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "agent_pending"
+    } else {
+        "queued"
+    };
+    json_resp(202, outbox_json(&parsed, state, None, None))
 }
 
 fn get_outbox(world: &mut World, id: &str) -> HttpResp {
@@ -605,6 +651,16 @@ fn get_outbox(world: &mut World, id: &str) -> HttpResp {
         );
     };
     let posted = posted.clone();
+    if posted
+        .get("require_approval")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return json_resp(
+            200,
+            outbox_json(&posted, "agent_pending", None, None),
+        );
+    }
     match world.mode {
         Mode::Confirm => json_resp(
             200,
@@ -775,6 +831,7 @@ async fn http_chats_history_and_send_flows() {
             to: None,
             text: Some("hello\n".into()),
             no_wait: false,
+            pending: false,
         },
         fast_opts(),
     )
@@ -802,6 +859,7 @@ async fn http_chats_history_and_send_flows() {
             to: Some("+15559999".into()),
             text: Some("nope".into()),
             no_wait: false,
+            pending: false,
         },
         fast_opts(),
     )
@@ -817,6 +875,7 @@ async fn http_chats_history_and_send_flows() {
             to: Some("+15559999".into()),
             text: Some("later".into()),
             no_wait: false,
+            pending: false,
         },
         fast_opts(),
     )
@@ -833,6 +892,7 @@ async fn http_chats_history_and_send_flows() {
             to: Some("+15559999".into()),
             text: Some("accepted".into()),
             no_wait: false,
+            pending: false,
         },
         fast_opts(),
     )
@@ -851,6 +911,7 @@ async fn http_chats_history_and_send_flows() {
             to: Some("+15559999".into()),
             text: Some("quick".into()),
             no_wait: true,
+            pending: false,
         },
         fast_opts(),
     )
@@ -860,12 +921,28 @@ async fn http_chats_history_and_send_flows() {
     assert!(queued.note.is_none());
     assert_eq!(world.lock().unwrap().polls, polls_before);
 
+    let pending = send::perform(
+        &SendArgs {
+            chat: Some("Alex".into()),
+            to: None,
+            text: Some("draft".into()),
+            no_wait: false,
+            pending: true,
+        },
+        fast_opts(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.item.state, OutboxState::AgentPending);
+    assert!(pending.note.as_ref().is_some_and(|n| n.contains("approval")));
+
     let empty = send::perform(
         &SendArgs {
             chat: None,
             to: Some("+1".into()),
             text: Some("   ".into()),
             no_wait: true,
+            pending: false,
         },
         fast_opts(),
     )
@@ -878,7 +955,16 @@ async fn http_chats_history_and_send_flows() {
     assert_eq!(doc["name"], "tm");
     assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(doc["protocol"], 1);
-    assert!(doc["commands"].as_array().unwrap().len() >= 5);
+    let cmd_names: Vec<_> = doc["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for name in ["search", "facts", "noise", "tone", "help"] {
+        assert!(cmd_names.iter().any(|n| *n == name), "missing command {name}");
+    }
+    assert!(doc["http"].as_array().unwrap().len() >= 3);
     assert!(doc["exit_codes"].as_array().is_some());
     assert!(doc["env"]
         .as_array()
@@ -896,6 +982,14 @@ async fn http_chats_history_and_send_flows() {
     let blob = serde_json::to_string(&report).unwrap();
     assert!(!blob.contains("tm_supersecretvalue"));
     assert!(report.redacted.unwrap().contains("server_url"));
+}
+
+#[test]
+fn help_offline_document_shapes() {
+    let doc = super::help::offline_document();
+    assert_eq!(doc["protocol"], 1);
+    assert_eq!(doc["source"], "offline");
+    assert!(doc["cli"]["commands"].as_array().unwrap().len() >= 5);
 }
 
 #[tokio::test]

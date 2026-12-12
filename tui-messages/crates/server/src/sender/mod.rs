@@ -176,9 +176,7 @@ fn stage_attachment_for_messages(src: &Path) -> Result<std::path::PathBuf, SendE
         base
     ));
     std::fs::copy(src, &dest).map_err(|e| {
-        SendError::Other(format!(
-            "cannot stage attachment into Messages folder: {e}"
-        ))
+        SendError::Other(format!("cannot stage attachment into Messages folder: {e}"))
     })?;
     Ok(dest)
 }

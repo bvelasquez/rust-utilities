@@ -16,6 +16,8 @@ pub const MAX_SYNC_LIMIT: u32 = 1000;
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// Maximum upload size for `POST /v1/attachments` (25 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+/// Upper bound for `limit` on `GET /v1/search`. The server clamps to this.
+pub const MAX_SEARCH_LIMIT: u32 = 100;
 
 /// `GET /v1/info`.
 ///
@@ -48,6 +50,137 @@ pub struct Info {
     /// Highest event `seq` right now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<i64>,
+}
+
+/// Feature flags on `GET /v1/capabilities`.
+///
+/// The same map is public and authenticated. A flag is a property of the
+/// server, not of the token. False means the route is reserved or absent
+/// (`mark_read` is HTTP 501; `reactions.send` has no route).
+/// `agent.pending_send` is true: queue with `require_approval`, then
+/// approve or reject. Scopes, when present, say what this token may call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureFlags {
+    #[serde(rename = "send.text")]
+    pub send_text: bool,
+    #[serde(rename = "send.attachment")]
+    pub send_attachment: bool,
+    #[serde(rename = "sync.longpoll")]
+    pub sync_longpoll: bool,
+    pub search: bool,
+    pub attachments: bool,
+    pub pairing: bool,
+    pub mark_read: bool,
+    #[serde(rename = "reactions.send")]
+    pub reactions_send: bool,
+    #[serde(rename = "agent.pending_send")]
+    pub agent_pending_send: bool,
+}
+
+impl FeatureFlags {
+    /// Flags this server implements today.
+    pub fn current() -> Self {
+        Self {
+            send_text: true,
+            send_attachment: true,
+            sync_longpoll: true,
+            search: true,
+            attachments: true,
+            pairing: true,
+            mark_read: false,
+            reactions_send: false,
+            agent_pending_send: true,
+        }
+    }
+}
+
+/// Limits included on an authenticated capabilities document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityLimits {
+    pub text_bytes: u64,
+    pub attachment_bytes: u64,
+    pub search_limit_max: u32,
+}
+
+impl CapabilityLimits {
+    pub fn current() -> Self {
+        Self {
+            text_bytes: MAX_TEXT_BYTES as u64,
+            attachment_bytes: MAX_ATTACHMENT_BYTES as u64,
+            search_limit_max: MAX_SEARCH_LIMIT,
+        }
+    }
+}
+
+/// Hint pointing agents at the `tm` CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHint {
+    pub binary: String,
+    pub capabilities_command: String,
+}
+
+impl CliHint {
+    pub fn current() -> Self {
+        Self {
+            binary: "tm".into(),
+            capabilities_command: "tm capabilities --json".into(),
+        }
+    }
+}
+
+/// `GET /v1/capabilities`.
+///
+/// Unauthenticated (or an invalid token, same as `/v1/info`): `authenticated`
+/// is false and `scopes`, `limits`, and `cli` are omitted. `features` is still
+/// the full public map. A valid token sets `authenticated` true and fills
+/// those fields. Devices with no stored scopes receive
+/// [`crate::capabilities::FULL_TRUST_SCOPES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub protocol: u32,
+    pub name: String,
+    pub server_id: String,
+    pub pairing_open: bool,
+    pub authenticated: bool,
+    pub features: FeatureFlags,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<CapabilityLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<CliHint>,
+}
+
+impl Capabilities {
+    pub fn new(name: String, server_id: String, pairing_open: bool, authenticated: bool) -> Self {
+        let scopes = authenticated.then(|| {
+            crate::capabilities::FULL_TRUST_SCOPES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        });
+        Self::from_auth(name, server_id, pairing_open, scopes)
+    }
+
+    pub fn from_auth(
+        name: String,
+        server_id: String,
+        pairing_open: bool,
+        scopes: Option<Vec<String>>,
+    ) -> Self {
+        let authenticated = scopes.is_some();
+        Self {
+            protocol: crate::PROTOCOL_VERSION,
+            name,
+            server_id,
+            pairing_open,
+            authenticated,
+            features: FeatureFlags::current(),
+            scopes,
+            limits: authenticated.then(CapabilityLimits::current),
+            cli: authenticated.then(CliHint::current),
+        }
+    }
 }
 
 /// `GET /v1/chats?limit=&before=`: chats ordered by `last_activity_ms` descending.
@@ -171,6 +304,10 @@ pub struct SendRequest {
     /// Staging id returned by `POST /v1/attachments` (file send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
+    /// When true, the outbox item stays `agent_pending` until a human Approves
+    /// (`POST /v1/agent/pending/{client_id}/approve`). Default false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_approval: bool,
 }
 
 impl SendRequest {
@@ -223,6 +360,7 @@ mod tests {
             to: None,
             text: "hi".into(),
             attachment_id: None,
+            require_approval: false,
         }
     }
 
@@ -292,5 +430,57 @@ mod tests {
         )
         .unwrap();
         assert!(!parsed.ready);
+    }
+
+    #[test]
+    fn capabilities_public_omits_token_fields() {
+        let doc = Capabilities::new("mac".into(), "srv".into(), true, false);
+        let v = serde_json::to_value(&doc).unwrap();
+        assert_eq!(v["protocol"], 1);
+        assert_eq!(v["authenticated"], false);
+        assert_eq!(v["name"], "mac");
+        assert_eq!(v["server_id"], "srv");
+        assert_eq!(v["pairing_open"], true);
+        assert!(v.get("scopes").is_none());
+        assert!(v.get("limits").is_none());
+        assert!(v.get("cli").is_none());
+        assert_eq!(v["features"]["send.text"], true);
+        assert_eq!(v["features"]["send.attachment"], true);
+        assert_eq!(v["features"]["sync.longpoll"], true);
+        assert_eq!(v["features"]["search"], true);
+        assert_eq!(v["features"]["attachments"], true);
+        assert_eq!(v["features"]["pairing"], true);
+        assert_eq!(v["features"]["mark_read"], false);
+        assert_eq!(v["features"]["reactions.send"], false);
+        assert_eq!(v["features"]["agent.pending_send"], true);
+    }
+
+    #[test]
+    fn capabilities_authed_is_full_trust() {
+        let doc = Capabilities::new("mac".into(), "srv".into(), false, true);
+        let v = serde_json::to_value(&doc).unwrap();
+        assert_eq!(v["authenticated"], true);
+        let scopes: Vec<&str> = v["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                "read",
+                "search",
+                "send",
+                "send_attachment",
+                "device_admin",
+                "send_pending"
+            ]
+        );
+        assert_eq!(v["limits"]["text_bytes"], 16384);
+        assert_eq!(v["limits"]["attachment_bytes"], 25 * 1024 * 1024);
+        assert_eq!(v["limits"]["search_limit_max"], MAX_SEARCH_LIMIT);
+        assert_eq!(v["cli"]["binary"], "tm");
+        assert_eq!(v["cli"]["capabilities_command"], "tm capabilities --json");
     }
 }

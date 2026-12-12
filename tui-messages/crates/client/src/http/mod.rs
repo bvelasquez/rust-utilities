@@ -208,10 +208,7 @@ impl Client {
         id: &str,
         message_guid: Option<&str>,
     ) -> Result<std::path::PathBuf> {
-        match self
-            .download_attachment_once(id, message_guid)
-            .await
-        {
+        match self.download_attachment_once(id, message_guid).await {
             Ok(path) => Ok(path),
             Err(err) if is_not_found(&err) => {
                 let Some(msg) = message_guid.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -268,8 +265,8 @@ impl Client {
 
     /// Upload a local file to the Mac staging area; returns staging `id`.
     pub async fn upload_attachment(&self, path: &std::path::Path) -> Result<String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| ClientError::Network(format!("read file: {e}")))?;
+        let bytes =
+            std::fs::read(path).map_err(|e| ClientError::Network(format!("read file: {e}")))?;
         if bytes.len() > tm_proto::MAX_ATTACHMENT_BYTES {
             return Err(ClientError::Network("file too large (max 25 MiB)".into()));
         }
@@ -335,6 +332,7 @@ impl Client {
             to: None,
             text: String::new(),
             attachment_id: Some(attachment_id.clone()),
+            require_approval: false,
         };
         tracing::info!(
             %client_id,
@@ -397,7 +395,7 @@ impl Client {
                         reason,
                     )));
                 }
-                OutboxState::Queued | OutboxState::Sending => {}
+                OutboxState::Queued | OutboxState::Sending | OutboxState::AgentPending => {}
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             // Poll errors are soft: the send is already queued on the Mac.
@@ -448,6 +446,50 @@ impl Client {
             return Ok(None);
         }
         Ok(Some(self.decode(resp).await?))
+    }
+
+    /// List `agent_pending` outbox items awaiting human approval.
+    pub async fn agent_pending(&self) -> Result<Vec<OutboxItem>> {
+        let url = self.v1("agent/pending")?;
+        let req = self.authed(self.http.get(url));
+        let resp = req.send().await.map_err(map_reqwest)?;
+        #[derive(serde::Deserialize)]
+        struct PendingPage {
+            pending: Vec<OutboxItem>,
+        }
+        let page: PendingPage = self.decode(resp).await?;
+        Ok(page.pending)
+    }
+
+    pub async fn approve_agent_pending(&self, client_id: &str) -> Result<OutboxItem> {
+        let encoded = urlencoding_path_segment(client_id);
+        let url = self.v1(&format!("agent/pending/{encoded}/approve"))?;
+        let req = self.authed(self.http.post(url));
+        let resp = req.send().await.map_err(map_reqwest)?;
+        self.decode(resp).await
+    }
+
+    pub async fn reject_agent_pending(&self, client_id: &str) -> Result<OutboxItem> {
+        let encoded = urlencoding_path_segment(client_id);
+        let url = self.v1(&format!("agent/pending/{encoded}/reject"))?;
+        let req = self.authed(self.http.post(url));
+        let resp = req.send().await.map_err(map_reqwest)?;
+        self.decode(resp).await
+    }
+
+    pub async fn capabilities_doc(&self) -> Result<serde_json::Value> {
+        let url = self.v1("capabilities")?;
+        let req = self.authed(self.http.get(url));
+        let resp = req.send().await.map_err(map_reqwest)?;
+        self.decode(resp).await
+    }
+
+    pub async fn help_doc(&self) -> Result<serde_json::Value> {
+        let url = self.v1("help")?;
+        // Public, but still fine with bearer.
+        let req = self.http.get(url);
+        let resp = req.send().await.map_err(map_reqwest)?;
+        self.decode(resp).await
     }
 
     pub async fn devices(&self) -> Result<DevicesResponse> {
@@ -523,7 +565,10 @@ fn uuid_v4_simple() -> String {
 }
 
 fn content_disposition_filename(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let value = headers.get(reqwest::header::CONTENT_DISPOSITION)?.to_str().ok()?;
+    let value = headers
+        .get(reqwest::header::CONTENT_DISPOSITION)?
+        .to_str()
+        .ok()?;
     // attachment; filename="foo.jpg"
     for part in value.split(';') {
         let part = part.trim();

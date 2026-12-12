@@ -6,9 +6,10 @@ use super::app_state::{AppState, OverlayState};
 use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
-    AiStripView, Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, DraftReviewView,
-    DossierView, FactRow, FactsView,
-    NewMessageView, Overlay, ReactionChip, ThreadItem, ThreadView, ViewModel,
+    AgentPendingBannerView, AgentPendingRowView, AgentPendingView, AiStripView, Bubble,
+    BubbleStatus, ChatRow, ComposerView, ConnectionStatus, DossierView, DraftReviewView, FactRow,
+    FactsView, NeedsYouRow, NeedsYouView, NewMessageView, OperateBannerView, Overlay, ReactionChip,
+    ThreadItem, ThreadView, ToneView, ViewModel,
 };
 
 pub fn build_view_model(
@@ -35,11 +36,21 @@ pub fn build_view_model_with_ai(
         .chats
         .iter()
         .filter(|c| {
-            super::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
+            super::noise::chat_passes_filters(
+                c,
+                &state.chat_filter,
+                state.noise_filter,
+                &state.noise_guids,
+            )
         })
         .map(|c| {
             let unread = state.effective_unread(&c.guid, c.last_activity_ms, c.unread_count);
-            chat_row(c, state.is_favorite(&c.guid), unread)
+            chat_row(
+                c,
+                state.is_favorite(&c.guid),
+                state.is_noise_marked(&c.guid),
+                unread,
+            )
         })
         .collect();
     sort_chats_favorites_first(&mut chats);
@@ -92,6 +103,8 @@ pub fn build_view_model_with_ai(
         },
     );
 
+    let operate_banner = build_operate_banner(state, &data.chats);
+
     let ai_strip = if state.ai.strip_visible && state.open_chat_guid.is_some() {
         let pace_alert = if data.open_messages.is_empty() {
             None
@@ -118,10 +131,7 @@ pub fn build_view_model_with_ai(
         selected_chat,
         thread,
         composer,
-        noise_filter_label: state
-            .noise_filter
-            .status_label()
-            .map(str::to_owned),
+        noise_filter_label: state.noise_filter.status_label().map(str::to_owned),
         focus: state.focus,
         overlay,
         now_ms,
@@ -130,7 +140,60 @@ pub fn build_view_model_with_ai(
         favorite_count,
         ai_strip,
         ai_configured,
+        operate_banner,
     }
+}
+
+fn build_operate_banner(state: &AppState, chats: &[tm_proto::Chat]) -> Option<OperateBannerView> {
+    let ready_count = state.ready_replies.len();
+    let agent_pending_count = state.agent_pending.len();
+    if ready_count == 0 && agent_pending_count == 0 {
+        return None;
+    }
+    let ready_index = if ready_count == 0 {
+        0
+    } else {
+        state.ready_reply_cursor.min(ready_count - 1)
+    };
+    let ready_chat_title = state
+        .ready_replies
+        .get(ready_index)
+        .map(|r| r.chat_title.clone())
+        .unwrap_or_default();
+    let agent_preview = state.agent_pending.first().map(|e| {
+        AgentPendingBannerView {
+            client_id: e.client_id.clone(),
+            chat_label: agent_chat_label(e, chats),
+            preview: truncate_preview(&e.text, 72),
+        }
+    });
+    Some(OperateBannerView {
+        ready_count,
+        ready_index,
+        ready_chat_title,
+        agent_pending_count,
+        agent_preview,
+    })
+}
+
+fn agent_chat_label(entry: &super::agent_pending::AgentPendingEntry, chats: &[tm_proto::Chat]) -> String {
+    if let Some(ref g) = entry.chat_guid {
+        if let Some(c) = chats.iter().find(|c| &c.guid == g) {
+            return c.name.clone();
+        }
+    }
+    entry
+        .to
+        .clone()
+        .unwrap_or_else(|| "Conversation".into())
+}
+
+fn truncate_preview(text: &str, max: usize) -> String {
+    let line = text.lines().next().unwrap_or(text).trim();
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    format!("{}…", line.chars().take(max.saturating_sub(1)).collect::<String>())
 }
 
 /// Favorites first (by activity), then the rest by activity DESC.
@@ -170,7 +233,7 @@ fn map_connection(st: &SyncStatus) -> ConnectionStatus {
     }
 }
 
-fn chat_row(c: &Chat, favorited: bool, unread: u32) -> ChatRow {
+fn chat_row(c: &Chat, favorited: bool, noise_marked: bool, unread: u32) -> ChatRow {
     let preview_from_me = c.last_message.as_ref().is_some_and(|p| p.is_from_me);
     let preview = c
         .last_message
@@ -186,6 +249,7 @@ fn chat_row(c: &Chat, favorited: bool, unread: u32) -> ChatRow {
         unread,
         is_group: matches!(c.kind, tm_proto::model::ChatKind::Group),
         favorited,
+        noise_marked,
     }
 }
 
@@ -353,10 +417,8 @@ fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String)
     let attachment_label = attachment_display_label(msg);
     let attachment_mime = msg.attachments.first().and_then(|a| a.mime.clone());
     let attachment_name = msg.attachments.first().and_then(|a| a.name.clone());
-    let attachment_is_image = crate::media::looks_like_image(
-        attachment_mime.as_deref(),
-        attachment_name.as_deref(),
-    );
+    let attachment_is_image =
+        crate::media::looks_like_image(attachment_mime.as_deref(), attachment_name.as_deref());
     let text = if msg.retracted {
         "[message unsent]".into()
     } else if msg.text.trim().is_empty() {
@@ -582,9 +644,7 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
             let total = all.len();
             let facts: Vec<FactRow> = all
                 .into_iter()
-                .filter(|f| {
-                    crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter)
-                })
+                .filter(|f| crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter))
                 .collect();
             let sel = if facts.is_empty() {
                 0
@@ -622,9 +682,7 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
             let total = all.len();
             let facts: Vec<FactRow> = all
                 .into_iter()
-                .filter(|f| {
-                    crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter)
-                })
+                .filter(|f| crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter))
                 .collect();
             let sel = if facts.is_empty() {
                 0
@@ -651,6 +709,84 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 rewrite: d.rewrite.clone(),
                 error: d.error.clone(),
                 model: d.model.clone(),
+            }))
+        }
+        Some(OverlayState::NeedsYou { filter, selected }) => {
+            let items = super::needs_you::build_needs_you(
+                &data.chats,
+                &state.noise_guids,
+                now_ms,
+                |_| Vec::new(),
+            );
+            let q = filter.trim().to_ascii_lowercase();
+            let rows: Vec<NeedsYouRow> = items
+                .into_iter()
+                .filter(|i| !state.needs_you_handled.iter().any(|g| g == &i.chat_guid))
+                .filter(|i| {
+                    q.is_empty()
+                        || i.title.to_ascii_lowercase().contains(&q)
+                        || i.beat.to_ascii_lowercase().contains(&q)
+                        || i.kind.label().to_ascii_lowercase().contains(&q)
+                })
+                .map(|i| NeedsYouRow {
+                    kind_label: i.kind.label().to_string(),
+                    chat_guid: i.chat_guid,
+                    title: i.title,
+                    beat: i.beat,
+                    age_label: i.age_label,
+                })
+                .collect();
+            let sel = if rows.is_empty() {
+                0
+            } else {
+                (*selected).min(rows.len().saturating_sub(1))
+            };
+            Some(Overlay::NeedsYou(NeedsYouView {
+                filter: filter.clone(),
+                items: rows,
+                selected: sel,
+            }))
+        }
+        Some(OverlayState::AgentPending { selected }) => {
+            let items: Vec<AgentPendingRowView> = state
+                .agent_pending
+                .iter()
+                .map(|e| AgentPendingRowView {
+                    client_id: e.client_id.clone(),
+                    chat_label: agent_chat_label(e, &data.chats),
+                    preview: truncate_preview(&e.text, 120),
+                })
+                .collect();
+            let sel = if items.is_empty() {
+                0
+            } else {
+                (*selected).min(items.len().saturating_sub(1))
+            };
+            Some(Overlay::AgentPending(AgentPendingView {
+                items,
+                selected: sel,
+            }))
+        }
+        Some(OverlayState::Tone) => {
+            let profile = crate::ai::load_tone();
+            let effective = crate::ai::tone_prompt_block();
+            let mut summary_lines: Vec<String> = effective
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .take(12)
+                .collect();
+            if summary_lines.is_empty() {
+                summary_lines.push("No tone mined yet — keep typing.".into());
+            }
+            if profile.mining_paused {
+                summary_lines.insert(0, "Mining paused".into());
+            }
+            Some(Overlay::Tone(ToneView {
+                mining_paused: profile.mining_paused,
+                sample_count: profile.sample_count,
+                summary_lines,
+                selected: 0,
             }))
         }
         // GUI owns MessageSearch / Album rendering from AppState.
@@ -729,7 +865,17 @@ mod tests {
             state: "sending".into(),
             error: None,
         }];
-        let thread = build_thread(&chat, &[m], &pending, 0, 0, false, false, 0, tm_client::NoiseFilterMode::All);
+        let thread = build_thread(
+            &chat,
+            &[m],
+            &pending,
+            0,
+            0,
+            false,
+            false,
+            0,
+            tm_client::NoiseFilterMode::All,
+        );
         let keys: Vec<_> = thread
             .items
             .iter()
@@ -749,7 +895,17 @@ mod tests {
             msg("b", false, 86_400_000 + 1000, "d1b"),
             msg("c", false, 2 * 86_400_000, "d2"),
         ];
-        let thread = build_thread(&chat, &msgs, &[], 0, 0, false, false, 0, tm_client::NoiseFilterMode::All);
+        let thread = build_thread(
+            &chat,
+            &msgs,
+            &[],
+            0,
+            0,
+            false,
+            false,
+            0,
+            tm_client::NoiseFilterMode::All,
+        );
         let sep_count = thread
             .items
             .iter()
@@ -768,7 +924,17 @@ mod tests {
             state: "failed".into(),
             error: Some("offline".into()),
         }];
-        let thread = build_thread(&chat, &[], &pending, 0, 0, false, false, 0, tm_client::NoiseFilterMode::All);
+        let thread = build_thread(
+            &chat,
+            &[],
+            &pending,
+            0,
+            0,
+            false,
+            false,
+            0,
+            tm_client::NoiseFilterMode::All,
+        );
         let b = thread
             .items
             .iter()

@@ -9,8 +9,14 @@ use crate::viewmodel::Focus;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayState {
-    QuickSwitcher { query: String, selected: usize },
-    NewMessage { to_input: String, selected: usize },
+    QuickSwitcher {
+        query: String,
+        selected: usize,
+    },
+    NewMessage {
+        to_input: String,
+        selected: usize,
+    },
     Help,
     Facts {
         selected: usize,
@@ -33,6 +39,17 @@ pub enum OverlayState {
     MessageSearch,
     /// Shared-image album / library (Shift+P).
     Album,
+    /// Cross-inbox open-loop radar (Needs You).
+    NeedsYou {
+        filter: String,
+        selected: usize,
+    },
+    /// Agent sends waiting for human Approve (Shift+A).
+    AgentPending {
+        selected: usize,
+    },
+    /// Tone profile editor (GUI primary).
+    Tone,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -84,12 +101,16 @@ pub struct AppState {
     pub noise_filter: NoiseFilterMode,
     /// Client-local favorite chat GUIDs (mirrors config; mutated then persisted).
     pub favorite_guids: Vec<String>,
+    /// Manual noise marks (client-local GUID list).
+    pub noise_guids: Vec<String>,
     pub open_chat_guid: Option<String>,
     pub scroll_from_bottom: usize,
     /// Selected bubble in the open thread: 0 = newest message, 1 = one older, …
     pub thread_sel_from_bottom: usize,
     pub composer_text: String,
     pub composer_cursor: usize,
+    /// Where the current composer text came from. Only `Typed` is mined into the tone profile.
+    pub composer_source: crate::ai::ToneSampleSource,
     pub overlay: Option<OverlayState>,
     pub toast: Option<(String, i64)>,
     pub sync_status: SyncStatus,
@@ -113,6 +134,23 @@ pub struct AppState {
     pub album: AlbumState,
     /// After opening a search hit, keep loading older until this guid is selected.
     pub pending_select_message_guid: Option<String>,
+    /// Needs You: snoozed / handled chat GUIDs (session-local).
+    pub needs_you_handled: Vec<String>,
+    /// Ready-reply drafts waiting for one-key send (chat_guid → draft).
+    pub ready_replies: Vec<ReadyReply>,
+    /// Index into `ready_replies` when cycling (`[` / `]`).
+    pub ready_reply_cursor: usize,
+    /// Outbox items in `agent_pending` (refreshed from server).
+    pub agent_pending: Vec<super::agent_pending::AgentPendingEntry>,
+}
+
+/// One staged AI draft for Ready Replies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadyReply {
+    pub chat_guid: String,
+    pub chat_title: String,
+    pub draft: String,
+    pub created_ms: i64,
 }
 
 impl Default for AppState {
@@ -125,11 +163,13 @@ impl Default for AppState {
             filter_active: false,
             noise_filter: NoiseFilterMode::default(),
             favorite_guids: Vec::new(),
+            noise_guids: Vec::new(),
             open_chat_guid: None,
             scroll_from_bottom: 0,
             thread_sel_from_bottom: 0,
             composer_text: String::new(),
             composer_cursor: 0,
+            composer_source: crate::ai::ToneSampleSource::Typed,
             overlay: None,
             toast: None,
             sync_status: SyncStatus::Connecting,
@@ -145,6 +185,10 @@ impl Default for AppState {
             message_search: MessageSearchState::default(),
             album: AlbumState::default(),
             pending_select_message_guid: None,
+            needs_you_handled: Vec::new(),
+            ready_replies: Vec::new(),
+            ready_reply_cursor: 0,
+            agent_pending: Vec::new(),
         }
     }
 }
@@ -180,6 +224,18 @@ impl AppState {
         }
     }
 
+    /// Tag the composer so the next successful send is mined only when `source` is typed.
+    pub fn tag_composer(&mut self, source: crate::ai::ToneSampleSource) {
+        self.composer_source = source;
+    }
+
+    /// A cleared composer starts a fresh typed sample.
+    pub fn note_composer_if_blank(&mut self) {
+        if self.composer_text.trim().is_empty() {
+            self.composer_source = crate::ai::ToneSampleSource::Typed;
+        }
+    }
+
     pub fn is_favorite(&self, guid: &str) -> bool {
         self.favorite_guids.iter().any(|g| g == guid)
     }
@@ -190,6 +246,21 @@ impl AppState {
             false
         } else {
             self.favorite_guids.push(guid.to_string());
+            true
+        }
+    }
+
+    pub fn is_noise_marked(&self, guid: &str) -> bool {
+        self.noise_guids.iter().any(|g| g == guid)
+    }
+
+    /// Returns true if the chat is now marked as noise.
+    pub fn toggle_noise(&mut self, guid: &str) -> bool {
+        if let Some(pos) = self.noise_guids.iter().position(|g| g == guid) {
+            self.noise_guids.remove(pos);
+            false
+        } else {
+            self.noise_guids.push(guid.to_string());
             true
         }
     }

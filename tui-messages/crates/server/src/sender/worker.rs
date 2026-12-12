@@ -168,9 +168,7 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
                         %handle,
                         "file send: chat id failed; retrying via buddy handle"
                     );
-                    sender
-                        .send_file(&SendTarget::Handle(handle), &p)
-                        .await
+                    sender.send_file(&SendTarget::Handle(handle), &p).await
                 } else {
                     tracing::warn!(
                         client_id = %client_id,

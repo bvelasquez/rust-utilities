@@ -106,13 +106,19 @@ pub fn draw_thread(
     let height = y1.saturating_sub(y0).saturating_add(1);
     // Match bubble horizontal alignment roughly.
     let (x, width) = if pixel_is_me {
-        let w = body_area.width.saturating_sub(gutter.saturating_mul(2)).min(crate::media::PREVIEW_MAX_COLS);
+        let w = body_area
+            .width
+            .saturating_sub(gutter.saturating_mul(2))
+            .min(crate::media::PREVIEW_MAX_COLS);
         let x = body_area
             .x
             .saturating_add(body_area.width.saturating_sub(w.saturating_add(gutter)));
         (x, w)
     } else {
-        let w = body_area.width.saturating_sub(gutter.saturating_mul(2)).min(crate::media::PREVIEW_MAX_COLS);
+        let w = body_area
+            .width
+            .saturating_sub(gutter.saturating_mul(2))
+            .min(crate::media::PREVIEW_MAX_COLS);
         (body_area.x.saturating_add(gutter), w)
     };
     Some(Rect {
@@ -245,15 +251,13 @@ pub(crate) fn render_thread_line_styled(
             };
             meta_line(&row.text, w, is_from_me, style, theme)
         }
-        ThreadLineKind::BubbleReactions { is_from_me } => {
-            meta_line(
-                &row.text,
-                w,
-                is_from_me,
-                theme.style_muted().add_modifier(Modifier::DIM),
-                theme,
-            )
-        }
+        ThreadLineKind::BubbleReactions { is_from_me } => meta_line(
+            &row.text,
+            w,
+            is_from_me,
+            theme.style_muted().add_modifier(Modifier::DIM),
+            theme,
+        ),
     }
 }
 

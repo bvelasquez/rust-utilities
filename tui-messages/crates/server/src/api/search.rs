@@ -15,7 +15,9 @@ const MAX_LIMIT: usize = 100;
 const MAX_SCAN: usize = 80_000;
 
 pub fn clamp_limit(limit: Option<u32>) -> usize {
-    limit.unwrap_or(DEFAULT_LIMIT as u32).clamp(1, MAX_LIMIT as u32) as usize
+    limit
+        .unwrap_or(DEFAULT_LIMIT as u32)
+        .clamp(1, MAX_LIMIT as u32) as usize
 }
 
 /// Rank messages against `query`; returns up to `limit` hits, best first.
@@ -38,16 +40,13 @@ pub fn search_store(store: &dyn Store, query: &str, limit: usize) -> StoreResult
         for chat in &chats {
             let mut msg_before: Option<String> = None;
             loop {
-                let (page, next_before) = store.list_messages(&chat.guid, msg_before.as_deref(), 200)?;
+                let (page, next_before) =
+                    store.list_messages(&chat.guid, msg_before.as_deref(), 200)?;
                 for msg in page {
                     scanned += 1;
                     if scanned > MAX_SCAN {
                         scored.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
-                        return Ok(scored
-                            .into_iter()
-                            .take(limit)
-                            .map(|(_, h)| h)
-                            .collect());
+                        return Ok(scored.into_iter().take(limit).map(|(_, h)| h).collect());
                     }
                     if let Some(score) = score_message(&matcher, &q_lower, q, &msg) {
                         scored.push((
@@ -79,12 +78,7 @@ pub fn search_store(store: &dyn Store, query: &str, limit: usize) -> StoreResult
     Ok(scored.into_iter().take(limit).map(|(_, h)| h).collect())
 }
 
-fn score_message(
-    matcher: &SkimMatcherV2,
-    q_lower: &str,
-    q: &str,
-    msg: &Message,
-) -> Option<i64> {
+fn score_message(matcher: &SkimMatcherV2, q_lower: &str, q: &str, msg: &Message) -> Option<i64> {
     let text = msg.display_text();
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -115,9 +109,9 @@ fn snippet(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::mem_store::MemStore;
     use tm_proto::model::{ChatKind, MessageKind};
     use tm_proto::{Chat, EventData};
-    use crate::testutil::mem_store::MemStore;
 
     fn seed() -> MemStore {
         let store = MemStore::new();

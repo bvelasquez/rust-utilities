@@ -342,6 +342,9 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let _ = load_facts(guid);
         let after = std::fs::read(&path).unwrap();
-        assert_eq!(before, after, "load must not rewrite Them facts on every UI frame");
+        assert_eq!(
+            before, after,
+            "load must not rewrite Them facts on every UI frame"
+        );
     }
 }

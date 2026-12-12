@@ -11,6 +11,7 @@ mod effects;
 mod glyphs;
 mod hit;
 mod layout;
+mod operate_banner;
 mod overlays;
 mod paint;
 mod status_bar;
@@ -93,7 +94,12 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) -> Option<Rect> {
         0
     };
 
-    let ui_layout = layout::compute_layout(area, vm.focus, composer_h, ai_h);
+    let operate_h = if vm.operate_banner.is_some() {
+        operate_banner::OPERATE_ROWS
+    } else {
+        0
+    };
+    let ui_layout = layout::compute_layout(area, vm.focus, composer_h, ai_h, operate_h);
 
     if ui_layout.too_small {
         draw_too_small(frame, area, theme);
@@ -138,6 +144,10 @@ pub fn draw(frame: &mut Frame, vm: &ViewModel) -> Option<Rect> {
         composer::draw_composer(frame, vm, comp, theme, set_cursor);
     }
 
+    if let Some(op) = ui_layout.operate {
+        operate_banner::draw_operate_banner(frame, vm, op, theme);
+    }
+
     status_bar::draw_status_bar(frame, vm, ui_layout.status, theme);
 
     if vm.overlay.is_some() {
@@ -178,7 +188,12 @@ pub fn thread_metrics(vm: &ViewModel, area: Rect) -> ThreadMetrics {
         .as_ref()
         .map(|s| ai_strip::ai_strip_row_count(s, dock_w))
         .unwrap_or(0);
-    let ui = layout::compute_layout(area, vm.focus, composer_h, ai_h);
+    let operate_h = if vm.operate_banner.is_some() {
+        operate_banner::OPERATE_ROWS
+    } else {
+        0
+    };
+    let ui = layout::compute_layout(area, vm.focus, composer_h, ai_h, operate_h);
 
     let Some(thread_rect) = ui.thread else {
         return ThreadMetrics::default();

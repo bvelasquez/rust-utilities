@@ -183,6 +183,8 @@ pub trait Store: Send + Sync + 'static {
     ) -> StoreResult<Option<OutboxItem>>;
     /// Non-terminal items (`queued`, `sending`, `sent`), oldest `created_ms` first.
     fn outbox_pending(&self) -> StoreResult<Vec<OutboxItem>>;
+    /// Items waiting for human approval (`agent_pending`).
+    fn outbox_agent_pending(&self) -> StoreResult<Vec<OutboxItem>>;
 
     // ---- small key/value metadata (ingest watermark, etc.) ---------------------
     fn meta_get(&self, key: &str) -> StoreResult<Option<String>>;

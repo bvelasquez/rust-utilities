@@ -209,7 +209,10 @@ impl Cache {
                 )
                 .map_err(|e| ClientError::Cache(e.to_string()))?;
             }
-            OutboxState::Queued | OutboxState::Sending | OutboxState::Sent => {
+            OutboxState::Queued
+            | OutboxState::Sending
+            | OutboxState::Sent
+            | OutboxState::AgentPending => {
                 tx.execute(
                     "UPDATE pending SET state='sending' WHERE client_id=?1",
                     params![outbox.client_id],
@@ -332,8 +335,8 @@ impl Cache {
         limit: usize,
         chat_guid: Option<&str>,
     ) -> Result<Vec<ImageAttachmentHit>> {
-        let limit_i =
-            i64::try_from(limit.max(1)).map_err(|_| ClientError::Cache("limit too large".into()))?;
+        let limit_i = i64::try_from(limit.max(1))
+            .map_err(|_| ClientError::Cache("limit too large".into()))?;
         // Cheap prefilter — only rows whose JSON mentions attachments arrays.
         let mut stmt = match chat_guid {
             Some(_) => self
@@ -427,6 +430,74 @@ fn attachment_looks_like_image(mime: Option<&str>, name: Option<&str>) -> bool {
 }
 
 impl Cache {
+    /// Recent outbound text messages for tone backfill (newest first).
+    ///
+    /// Scans newest rows and keeps `is_from_me` text (skips attachments / system).
+    pub fn recent_from_me(&self, limit: usize) -> Result<Vec<Message>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let scan = limit.saturating_mul(8).max(limit).min(2_000);
+        let scan_i =
+            i64::try_from(scan).map_err(|_| ClientError::Cache("limit too large".into()))?;
+        // Prefer json_extract when available; fall back to a plain newest scan.
+        let mut out = Vec::with_capacity(limit);
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT json FROM messages
+             WHERE json_extract(json, '$.is_from_me') = 1
+             ORDER BY sent_ms DESC, guid DESC
+             LIMIT ?1",
+        ) {
+            let mut rows = stmt
+                .query(params![scan_i])
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+            while let Some(row) = rows.next().map_err(|e| ClientError::Cache(e.to_string()))? {
+                let json: String = row.get(0).map_err(|e| ClientError::Cache(e.to_string()))?;
+                let msg: Message = serde_json::from_str(&json)
+                    .map_err(|e| ClientError::Cache(e.to_string()))?;
+                if !msg.is_from_me || msg.kind != tm_proto::MessageKind::Text {
+                    continue;
+                }
+                if msg.text.trim().is_empty() {
+                    continue;
+                }
+                out.push(msg);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT json FROM messages
+                 ORDER BY sent_ms DESC, guid DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let mut rows = stmt
+            .query(params![scan_i])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        while let Some(row) = rows.next().map_err(|e| ClientError::Cache(e.to_string()))? {
+            let json: String = row.get(0).map_err(|e| ClientError::Cache(e.to_string()))?;
+            let msg: Message =
+                serde_json::from_str(&json).map_err(|e| ClientError::Cache(e.to_string()))?;
+            if !msg.is_from_me || msg.kind != tm_proto::MessageKind::Text {
+                continue;
+            }
+            if msg.text.trim().is_empty() {
+                continue;
+            }
+            out.push(msg);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn messages(
         &self,
         chat_guid: &str,

@@ -176,6 +176,7 @@ async fn post_with_retry(
             },
             text: text.to_string(),
             attachment_id: None,
+            require_approval: false,
         };
 
         match client.send(&req).await {
@@ -198,7 +199,7 @@ async fn post_with_retry(
                     c.update_pending(client_id, "failed", Some(&msg), 0)?;
                     return Err(ClientError::Config(msg));
                 }
-                OutboxState::Queued | OutboxState::Sending => {
+                OutboxState::Queued | OutboxState::Sending | OutboxState::AgentPending => {
                     let mut c = cache
                         .lock()
                         .map_err(|_| ClientError::Cache("lock".into()))?;

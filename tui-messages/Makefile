@@ -4,7 +4,7 @@ TMD_BIN := target/release/tmd
 TM_BIN := target/release/tm
 TM_GUI_BIN := target/release/tm-gui
 
-.PHONY: build release test check fmt install install-mac install-client uninstall clean dist update-beast e2e
+.PHONY: build release test check fmt install install-mac install-client install-desktop-icon uninstall clean dist update-beast e2e
 LAUNCH_AGENT_LABEL := com.tui-messages.tmd
 
 build:
@@ -57,22 +57,43 @@ install-mac: install
 	@echo "  Check: tmd doctor   (ingest + contacts should be ok)"
 
 # Client-only install (Linux / remote boxes that only need `tm` / `tm-gui`).
+# Wayland/GNOME docks ignore window bitmaps — they match app_id → .desktop → Icon=.
 install-client:
 	cargo build --release -p tm-tui -p tm-gui
 	install -d $(PREFIX)
 	install -m 0755 $(TM_BIN) $(PREFIX)/tm
 	install -m 0755 $(TM_GUI_BIN) $(PREFIX)/tm-gui
-	@# Desktop entry + hicolor icon so tm-gui shows in app launchers / taskbars.
+	@$(MAKE) install-desktop-icon PREFIX=$(PREFIX)
+
+# Desktop entry + hicolor icons (safe to re-run without rebuilding).
+install-desktop-icon:
 	install -d $(HOME)/.local/share/applications
-	install -d $(HOME)/.local/share/icons/hicolor/256x256/apps
-	install -m 0644 assets/icon/tm-gui.desktop $(HOME)/.local/share/applications/tm-gui.desktop
-	install -m 0644 assets/icon/tm-icon-256.png $(HOME)/.local/share/icons/hicolor/256x256/apps/tm-gui.png
+	install -d $(HOME)/.local/share/icons/hicolor
+	@# User hicolor needs an index.theme or GTK/GNOME often won't resolve Icon=tm-gui.
+	@if [ ! -f $(HOME)/.local/share/icons/hicolor/index.theme ]; then \
+		install -m 0644 assets/icon/hicolor-index.theme $(HOME)/.local/share/icons/hicolor/index.theme; \
+	fi
+	@for s in 16 32 48 64 128 256 512; do \
+		install -d $(HOME)/.local/share/icons/hicolor/$${s}x$${s}/apps; \
+		install -m 0644 assets/icon/tm-icon-$${s}.png \
+			$(HOME)/.local/share/icons/hicolor/$${s}x$${s}/apps/tm-gui.png; \
+	done
+	@# Absolute Exec/Icon so the dock finds the binary and glyph without a flaky theme cache.
+	@sed -e 's|^Exec=.*|Exec=$(PREFIX)/tm-gui|' \
+		-e 's|^TryExec=.*|TryExec=$(PREFIX)/tm-gui|' \
+		-e 's|^Icon=.*|Icon=$(HOME)/.local/share/icons/hicolor/256x256/apps/tm-gui.png|' \
+		assets/icon/tm-gui.desktop \
+		> $(HOME)/.local/share/applications/tm-gui.desktop
+	chmod 0644 $(HOME)/.local/share/applications/tm-gui.desktop
 	-gtk-update-icon-cache -f -t $(HOME)/.local/share/icons/hicolor 2>/dev/null || true
 	-update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
-	@echo "installed $(PREFIX)/tm and $(PREFIX)/tm-gui (+ desktop icon)"
+	@echo "installed desktop icon → $(HOME)/.local/share/applications/tm-gui.desktop"
+	@echo "  (Wayland: quit tm-gui fully, then relaunch so the dock rebinds app_id)"
 
 uninstall:
 	rm -f $(PREFIX)/tmd $(PREFIX)/tm $(PREFIX)/tm-gui
+	rm -f $(HOME)/.local/share/applications/tm-gui.desktop
+	rm -f $(HOME)/.local/share/icons/hicolor/*/apps/tm-gui.png
 
 clean:
 	cargo clean

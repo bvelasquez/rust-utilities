@@ -34,7 +34,7 @@ Timing / cadence (use the provided Thread pacing block):
 
 Other rules:
 - Messages are oldest → newest with relative timestamps — keep that order in the commentary.
-- suggested_replies: natural, short, ready to send (no quotes), matching the newest open thread. Use known Me-facts when they help voice/fit. Empty if pace is let_settle/ok and no reply is needed.
+- suggested_replies: natural, short, ready to send (no quotes), matching the newest open thread. Use known Me-facts when they help voice/fit. When a Tone profile block is present, match that voice (length, formality, emoji, slang, warmth) and do not mention the profile. Empty if pace is let_settle/ok and no reply is needed.
 - facts: durable details about *Them only* (the other person): names, dates, prefs, numbers. Never put Me/user details here. Skip small talk. Shared plans may go here only if framed about them or the relationship from their side.
 - user_facts: durable details about *Me only* (local user / "Me:" lines): prefs, constraints, standing plans, identity. Never put their details here. Empty array if none.
 - Keep the two lists strictly separate — no mixing, no duplicates across lists.
@@ -71,7 +71,7 @@ What "their_read" should be:
 What "suggested_replies" should be:
 - 1–3 natural messages the user could send now.
 - Match reply_posture and the emotional climate (not generic logistics unless that is the feel).
-- Short, ready to send, no quotes. Use Me-dossier voice when helpful.
+- Short, ready to send, no quotes. Use Me-dossier voice when helpful. When a Tone profile block is present, match that voice.
 - If pace is let_settle or ok and no reply is owed, return an empty array (or one optional light reopen only if clearly useful).
 
 Timing / cadence (use the provided Thread pacing block):
@@ -102,7 +102,7 @@ Rules:
 - score: integer 1–10 (send-worthiness).
 - fit: exactly one of good | ok | risky | bad.
 - Be concise. Prefer 0–4 issues. Mention spelling/grammar only when real.
-- rewrite: keep the user's intent and voice; fix problems; empty string if no change needed.
+- rewrite: keep the user's intent and voice; fix problems; empty string if no change needed. When a Tone profile block is present, keep the rewrite in that voice and mention a mismatch in issues.
 - Do not invent personal facts. Do not refuse casual/slang tone unless it misfires for the thread.
 - Use thread pacing/cadence: if the local read says let settle / ok and the draft reopens without need, mention it gently."#;
 
@@ -155,11 +155,7 @@ fn append_ordered_messages(out: &mut String, messages: &[Message]) {
     }
     // Defensive: ensure chronological even if a caller passes DESC.
     let mut ordered: Vec<&Message> = messages.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.sent_ms
-            .cmp(&b.sent_ms)
-            .then_with(|| a.guid.cmp(&b.guid))
-    });
+    ordered.sort_by(|a, b| a.sent_ms.cmp(&b.sent_ms).then_with(|| a.guid.cmp(&b.guid)));
 
     let newest_ms = ordered.last().map(|m| m.sent_ms).unwrap_or(0);
     for m in ordered {
@@ -186,7 +182,9 @@ fn append_ordered_messages(out: &mut String, messages: &[Message]) {
         if reacts.is_empty() {
             out.push_str(&format!("- [{when}] {who}: {body}\n"));
         } else {
-            out.push_str(&format!("- [{when}] {who}: {body}  [reactions: {reacts}]\n"));
+            out.push_str(&format!(
+                "- [{when}] {who}: {body}  [reactions: {reacts}]\n"
+            ));
         }
     }
 }
@@ -241,10 +239,7 @@ mod tests {
 
     #[test]
     fn prompt_includes_senders() {
-        let msgs = vec![
-            msg("1", false, 100, "hi"),
-            msg("2", true, 200, "hey"),
-        ];
+        let msgs = vec![msg("1", false, 100, "hi"), msg("2", true, 200, "hey")];
         let p = build_user_prompt("Alex", &msgs, 250);
         assert!(p.contains("Alex:"));
         assert!(p.contains("Me:"));

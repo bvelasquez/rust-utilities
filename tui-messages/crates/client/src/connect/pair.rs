@@ -38,6 +38,7 @@ pub async fn pair(link: &TmLink, code: &str, device_name: &str) -> Result<Config
         .pair(&PairRequest {
             code: normalized,
             device_name: device_name.to_string(),
+            full_trust: true,
         })
         .await?;
 
@@ -53,6 +54,7 @@ pub async fn pair(link: &TmLink, code: &str, device_name: &str) -> Result<Config
         font_size: None,
         noise_filter: crate::NoiseFilterMode::default(),
         favorite_guids: Vec::new(),
+        noise_guids: Vec::new(),
         ai: None,
     };
     cfg.save()?;

@@ -2,6 +2,7 @@
 
 mod error;
 mod handlers;
+mod help;
 mod middleware;
 mod router;
 mod search;

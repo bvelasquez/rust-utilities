@@ -209,16 +209,20 @@ See [docs/theme.example.yaml](docs/theme.example.yaml) for the schema (colors, `
 
 ## Agent CLI (`tm`)
 
+Prefer `tm … --json` over raw HTTP. Discover the live cookbook at `GET /v1/help` and feature flags at `GET /v1/capabilities` (no token required; a bearer token adds scopes, limits, and a CLI hint). Machine-readable API: `GET /v1/openapi.json`.
+
 | Command | Flags | JSON stdout |
 |---|---|---|
 | `connect` | `[target]`, `--code`, `--name`, `--json` | `connected`, `server` |
 | `doctor` | `--json` | check array |
 | `chats` | `--limit` (default 50), `--json` | `{ "chats": [Chat] }` |
 | `history` | `<chat>`, `--limit` (50), `--json` | `{ "chat", "messages" }` |
+| `search` | `<query>`, `--limit` (default 50, max 100), `--json` | `{ "query", "hits" }` |
 | `send` | `--chat` \| `--to`, `[text]`, `--no-wait`, `--json` | `OutboxItem` |
 | `capabilities` | `--json` | CLI + exit codes + env |
 | `config` | `--json` | path, redacted secrets |
 | `facts` | `[chat]` \| `--open`, `--json` | AI facts for a chat |
+| `noise` | `list` \| `add <chat>` \| `remove <chat>`, `--json` | manual noise GUIDs |
 | *(no subcommand)* | `--json` | TUI |
 
 **Exit codes:** `0` ok · `1` error · `2` not configured / unauthorized · `3` ambiguous chat · `4` not found · `5` send failed · `6` timeout. With `--json`, errors go to stderr as `{"error":{"code","message"}}`.
@@ -290,11 +294,15 @@ make dist     # release tarball under dist/
 
 **Server test env:** `TMD_DATA_DIR`, `TMD_CHAT_DB`, `TMD_SENDER=dry-run`, `TMD_SERVER_NAME`.
 
-**Protocol:** [docs/PROTOCOL.md](docs/PROTOCOL.md) · [docs/openapi.json](docs/openapi.json)
+**Protocol:** [docs/PROTOCOL.md](docs/PROTOCOL.md) · [docs/openapi.json](docs/openapi.json) · live `GET /v1/help`, `GET /v1/capabilities`, `GET /v1/openapi.json`
 
 **Minimal third-party client (curl):**
 
 ```bash
+# 0) Discover (no token). A bearer token extends /v1/capabilities.
+curl -sS "http://mac:7878/v1/capabilities"
+curl -sS "http://mac:7878/v1/help"
+
 # 1) Pair (code from tmd setup / tmd pair)
 curl -sS -X POST "http://mac:7878/v1/pair" \
   -H 'Content-Type: application/json' \

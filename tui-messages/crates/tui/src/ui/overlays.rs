@@ -43,6 +43,9 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         Overlay::Facts(f) => draw_facts(frame, popup, theme, f),
         Overlay::Dossier(d) => draw_dossier(frame, popup, theme, d),
         Overlay::DraftReview(d) => draw_draft_review(frame, popup, theme, d),
+        Overlay::NeedsYou(n) => draw_needs_you(frame, popup, theme, n),
+        Overlay::AgentPending(a) => draw_agent_pending(frame, popup, theme, a),
+        Overlay::Tone(t) => draw_tone(frame, popup, theme, t),
     }
 }
 
@@ -193,12 +196,7 @@ Draft: Ctrl-G reviews composer text; Enter applies rewrite";
     );
 }
 
-fn draw_facts(
-    frame: &mut Frame,
-    area: Rect,
-    theme: &Theme,
-    facts: &crate::viewmodel::FactsView,
-) {
+fn draw_facts(frame: &mut Frame, area: Rect, theme: &Theme, facts: &crate::viewmodel::FactsView) {
     let title = format!("Them · {}", facts.chat_title);
     let block = modal_block(&title, theme);
     let inner = block.inner(area);
@@ -208,7 +206,12 @@ fn draw_facts(
     let filter_label = if facts.filter.trim().is_empty() {
         format!(" {} facts", facts.total)
     } else {
-        format!(" filter: {} · {}/{}", facts.filter, facts.facts.len(), facts.total)
+        format!(
+            " filter: {} · {}/{}",
+            facts.filter,
+            facts.facts.len(),
+            facts.total
+        )
     };
     lines.push(Line::from(Span::styled(
         truncate_ellipsis(&filter_label, inner.width.saturating_sub(1)),
@@ -230,7 +233,12 @@ fn draw_facts(
         let start = facts
             .selected
             .saturating_sub(max_rows.saturating_sub(1) / 2)
-            .min(facts.facts.len().saturating_sub(max_rows.min(facts.facts.len())));
+            .min(
+                facts
+                    .facts
+                    .len()
+                    .saturating_sub(max_rows.min(facts.facts.len())),
+            );
         let end = (start + max_rows).min(facts.facts.len());
         for (i, f) in facts.facts[start..end].iter().enumerate() {
             let idx = start + i;
@@ -244,7 +252,10 @@ fn draw_facts(
                 text = format!("[{cat}] {text}");
             }
             lines.push(Line::from(Span::styled(
-                format!(" {}", truncate_ellipsis(&text, inner.width.saturating_sub(2))),
+                format!(
+                    " {}",
+                    truncate_ellipsis(&text, inner.width.saturating_sub(2))
+                ),
                 style,
             )));
         }
@@ -297,7 +308,12 @@ fn draw_dossier(
         let start = dossier
             .selected
             .saturating_sub(max_rows.saturating_sub(1) / 2)
-            .min(dossier.facts.len().saturating_sub(max_rows.min(dossier.facts.len())));
+            .min(
+                dossier
+                    .facts
+                    .len()
+                    .saturating_sub(max_rows.min(dossier.facts.len())),
+            );
         let end = (start + max_rows).min(dossier.facts.len());
         for (i, f) in dossier.facts[start..end].iter().enumerate() {
             let idx = start + i;
@@ -311,7 +327,10 @@ fn draw_dossier(
                 text = format!("[{cat}] {text}");
             }
             lines.push(Line::from(Span::styled(
-                format!(" {}", truncate_ellipsis(&text, inner.width.saturating_sub(2))),
+                format!(
+                    " {}",
+                    truncate_ellipsis(&text, inner.width.saturating_sub(2))
+                ),
                 style,
             )));
         }
@@ -413,6 +432,149 @@ fn draw_draft_review(
     };
     lines.push(Line::from(Span::styled(
         footer,
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_needs_you(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &crate::viewmodel::NeedsYouView,
+) {
+    let block = modal_block("Needs You", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(" Filter: {}_", view.filter),
+        theme.style_muted().bg(theme.surface),
+    )));
+    lines.push(Line::from(Span::raw("")));
+    if view.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Nothing waiting — you're clear.",
+            theme.style_text().bg(theme.surface),
+        )));
+    } else {
+        for (i, row) in view.items.iter().enumerate() {
+            let selected = i == view.selected;
+            let style = if selected {
+                theme.style_selected_row()
+            } else {
+                theme.style_text().bg(theme.surface)
+            };
+            let kind_style = if selected {
+                theme.style_accent().bg(theme.surface)
+            } else {
+                theme.style_muted().bg(theme.surface)
+            };
+            let title = truncate_ellipsis(&row.title, 22);
+            let beat = truncate_ellipsis(&row.beat, 40);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:<14} ", row.kind_label), kind_style),
+                Span::styled(format!("{title:<22} "), style),
+                Span::styled(format!("{:<6} ", row.age_label), kind_style),
+                Span::styled(beat, style),
+            ]));
+        }
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(Span::styled(
+        " Enter open · h mark handled · type to filter · Esc close",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_agent_pending(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &crate::viewmodel::AgentPendingView,
+) {
+    let block = modal_block("Agent pending — approve send", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line> = Vec::new();
+    if view.items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No agent sends waiting.",
+            theme.style_text().bg(theme.surface),
+        )));
+    } else {
+        for (i, row) in view.items.iter().enumerate() {
+            let selected = i == view.selected;
+            let style = if selected {
+                theme.style_selected_row()
+            } else {
+                theme.style_text().bg(theme.surface)
+            };
+            let title = truncate_ellipsis(&row.chat_label, 20);
+            let preview = truncate_ellipsis(&row.preview, 48);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {title:<20} "), style),
+                Span::styled(preview, theme.style_muted().bg(theme.surface)),
+            ]));
+        }
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(Span::styled(
+        " y approve · x reject · Enter open chat · Esc close",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_tone(frame: &mut Frame, area: Rect, theme: &Theme, view: &crate::viewmodel::ToneView) {
+    let block = modal_block("Tone", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![Line::from(Span::styled(
+        if view.mining_paused {
+            " Mining paused"
+        } else {
+            " Mining on (typed sends)"
+        },
+        theme.style_muted().bg(theme.surface),
+    ))];
+    lines.push(Line::from(Span::styled(
+        format!(" Samples: {}", view.sample_count),
+        theme.style_text().bg(theme.surface),
+    )));
+    for line in &view.summary_lines {
+        lines.push(Line::from(Span::styled(
+            format!(" {line}"),
+            theme.style_text().bg(theme.surface),
+        )));
+    }
+    if view.summary_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No tone profile yet — keep typing, or edit in tm-gui (Shift+T).",
+            theme.style_muted().bg(theme.surface),
+        )));
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(Span::styled(
+        " Esc close",
         theme.style_muted().bg(theme.surface),
     )));
     frame.render_widget(

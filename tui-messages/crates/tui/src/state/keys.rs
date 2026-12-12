@@ -1,8 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{Action, AppState, OverlayState};
-use tm_shell::state::composer_edit;
 use tm_client::SendTarget;
+use tm_shell::state::composer_edit;
 
 use crate::viewmodel::Focus;
 
@@ -67,6 +67,22 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
         return handle_overlay_key(state, key, ctx);
     }
 
+    if ctrl && shift {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if let Some(id) = state.agent_pending.first().map(|e| e.client_id.clone()) {
+                    return vec![Action::ApproveAgentPending(id)];
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                if let Some(id) = state.agent_pending.first().map(|e| e.client_id.clone()) {
+                    return vec![Action::RejectAgentPending(id)];
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Ctrl-T: attach composer text as a local file path. Works from any focus,
     // so you don't have to be sitting in the composer to attach a file.
     if ctrl && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T')) {
@@ -79,6 +95,17 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
         return vec![Action::ShowToast(
             "Type a file path in the composer, then press Ctrl-T".into(),
         )];
+    }
+
+    // Shift+T opens a read-only peek. Composer still types a capital T.
+    if shift
+        && !ctrl
+        && !super_key
+        && matches!(key.code, KeyCode::Char('T'))
+        && state.focus != Focus::Composer
+    {
+        state.overlay = Some(OverlayState::Tone);
+        return vec![Action::ShowToast("Edit Tone in tm-gui".into())];
     }
 
     match state.focus {
@@ -121,6 +148,66 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
                 selected: 0,
             });
         }
+        (_, KeyCode::Char('U')) => {
+            if !typing_in_filter(state) {
+                state.overlay = Some(OverlayState::NeedsYou {
+                    filter: String::new(),
+                    selected: 0,
+                });
+            }
+        }
+        (m, KeyCode::Char('A')) if m.contains(KeyModifiers::SHIFT) && !typing_in_filter(state) => {
+            if !state.agent_pending.is_empty() {
+                state.overlay = Some(OverlayState::AgentPending { selected: 0 });
+            } else {
+                actions.push(Action::ShowToast("No agent sends pending".into()));
+            }
+        }
+        (_, KeyCode::Char(']')) => {
+            if !typing_in_filter(state) && !state.ready_replies.is_empty() {
+                state.ready_reply_cursor =
+                    (state.ready_reply_cursor + 1) % state.ready_replies.len();
+                let title = state.ready_replies[state.ready_reply_cursor]
+                    .chat_title
+                    .clone();
+                actions.push(Action::ShowToast(format!(
+                    "Ready reply {}/{} · {title}",
+                    state.ready_reply_cursor + 1,
+                    state.ready_replies.len()
+                )));
+            }
+        }
+        (_, KeyCode::Char('[')) => {
+            if !typing_in_filter(state) && !state.ready_replies.is_empty() {
+                if state.ready_reply_cursor == 0 {
+                    state.ready_reply_cursor = state.ready_replies.len() - 1;
+                } else {
+                    state.ready_reply_cursor -= 1;
+                }
+                let title = state.ready_replies[state.ready_reply_cursor]
+                    .chat_title
+                    .clone();
+                actions.push(Action::ShowToast(format!(
+                    "Ready reply {}/{} · {title}",
+                    state.ready_reply_cursor + 1,
+                    state.ready_replies.len()
+                )));
+            }
+        }
+        (m, KeyCode::Char('y'))
+            if m.contains(KeyModifiers::CONTROL) && !typing_in_filter(state) =>
+        {
+            if !state.ready_replies.is_empty() {
+                actions.push(Action::SendReadyReply);
+            }
+        }
+        (m, KeyCode::Char('x'))
+            if m.contains(KeyModifiers::CONTROL) && !typing_in_filter(state) =>
+        {
+            if !state.ready_replies.is_empty() {
+                actions.push(Action::DiscardReadyReply);
+            }
+        }
         (_, KeyCode::Char('?')) => {
             state.overlay = Some(OverlayState::Help);
         }
@@ -155,6 +242,11 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
         (_, KeyCode::Char('*')) => {
             if !typing_in_filter(state) {
                 actions.extend(toggle_favorite_action(state));
+            }
+        }
+        (_, KeyCode::Char('#')) => {
+            if !typing_in_filter(state) {
+                actions.extend(toggle_noise_action(state));
             }
         }
         (_, KeyCode::Char('a')) => {
@@ -327,7 +419,6 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-
     match key.code {
         KeyCode::Enter if !(shift || alt || ctrl) => {
             let text = state.composer_text.trim().to_string();
@@ -342,6 +433,7 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 actions.push(Action::SendMessage { target, text });
                 state.composer_text.clear();
                 state.composer_cursor = 0;
+                return actions;
             }
         }
         KeyCode::Esc => {
@@ -412,6 +504,7 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
         }
         _ => {}
     }
+    state.note_composer_if_blank();
     actions
 }
 
@@ -505,6 +598,81 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
         }
         return actions;
     }
+    if matches!(state.overlay, Some(OverlayState::NeedsYou { .. })) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up => bump_overlay_selection(state, -1),
+            KeyCode::Down => bump_overlay_selection(state, 1),
+            KeyCode::Backspace => {
+                if let Some(OverlayState::NeedsYou {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.pop();
+                    *selected = 0;
+                }
+            }
+            KeyCode::Char('h') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Mark handled without opening.
+                if let Some(OverlayState::NeedsYou { selected, .. }) = state.overlay.as_ref() {
+                    let sel = *selected;
+                    if let Some(choice) = ctx.overlay_choices.get(sel) {
+                        if let Some(ref g) = choice.chat_guid {
+                            actions.push(Action::MarkNeedsYouHandled(g.clone()));
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                actions.extend(overlay_confirm(state, ctx));
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::NeedsYou {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.push(c);
+                    *selected = 0;
+                }
+            }
+            _ => {}
+        }
+        return actions;
+    }
+    if matches!(state.overlay, Some(OverlayState::AgentPending { .. })) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up => bump_overlay_selection(state, -1),
+            KeyCode::Down => bump_overlay_selection(state, 1),
+            KeyCode::Char('y') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::AgentPending { selected, .. }) = state.overlay.as_ref() {
+                    if let Some(e) = state.agent_pending.get(*selected) {
+                        actions.push(Action::ApproveAgentPending(e.client_id.clone()));
+                    }
+                }
+            }
+            KeyCode::Char('x') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::AgentPending { selected, .. }) = state.overlay.as_ref() {
+                    if let Some(e) = state.agent_pending.get(*selected) {
+                        actions.push(Action::RejectAgentPending(e.client_id.clone()));
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                actions.extend(overlay_confirm(state, ctx));
+            }
+            _ => {}
+        }
+        return actions;
+    }
+    if matches!(state.overlay, Some(OverlayState::Tone)) {
+        if key.code == KeyCode::Esc {
+            state.overlay = None;
+        } else {
+            actions.push(Action::ShowToast("Edit Tone in tm-gui".into()));
+        }
+        return actions;
+    }
     match key.code {
         KeyCode::Esc => {
             state.overlay = None;
@@ -558,13 +726,16 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
     };
     let selected = match overlay {
         OverlayState::QuickSwitcher { selected, .. }
-        | OverlayState::NewMessage { selected, .. } => *selected,
+        | OverlayState::NewMessage { selected, .. }
+        | OverlayState::NeedsYou { selected, .. }
+        | OverlayState::AgentPending { selected, .. } => *selected,
         OverlayState::Help
         | OverlayState::Facts { .. }
         | OverlayState::Dossier { .. }
         | OverlayState::DraftReview
         | OverlayState::MessageSearch
-        | OverlayState::Album => {
+        | OverlayState::Album
+        | OverlayState::Tone => {
             state.overlay = None;
             return actions;
         }
@@ -620,7 +791,9 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
         OverlayState::QuickSwitcher { selected, .. }
         | OverlayState::NewMessage { selected, .. }
         | OverlayState::Facts { selected, .. }
-        | OverlayState::Dossier { selected, .. } => {
+        | OverlayState::Dossier { selected, .. }
+        | OverlayState::NeedsYou { selected, .. }
+        | OverlayState::AgentPending { selected, .. } => {
             if delta < 0 {
                 *selected = selected.saturating_sub(1);
             } else {
@@ -630,7 +803,8 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
         OverlayState::Help
         | OverlayState::DraftReview
         | OverlayState::MessageSearch
-        | OverlayState::Album => {}
+        | OverlayState::Album
+        | OverlayState::Tone => {}
     }
 }
 
@@ -667,6 +841,25 @@ fn toggle_favorite_action(state: &mut AppState) -> Vec<Action> {
             "Favorited".into()
         } else {
             "Unfavorited".into()
+        }),
+    ]
+}
+
+fn toggle_noise_action(state: &mut AppState) -> Vec<Action> {
+    let Some(guid) = state
+        .open_chat_guid
+        .clone()
+        .or_else(|| state.selected_chat_guid.clone())
+    else {
+        return vec![Action::ShowToast("No chat to mark as noise".into())];
+    };
+    let on = state.toggle_noise(&guid);
+    vec![
+        Action::PersistNoiseGuids,
+        Action::ShowToast(if on {
+            "Marked as noise".into()
+        } else {
+            "Unmarked noise".into()
         }),
     ]
 }
@@ -830,9 +1023,7 @@ mod tests {
         assert_eq!(st.noise_filter, NoiseFilterMode::Hide);
         let acts = handle_key(&mut st, key_char('f'), &KeyContext::default());
         assert_eq!(st.noise_filter, NoiseFilterMode::Only);
-        assert!(acts
-            .iter()
-            .any(|a| matches!(a, Action::PersistNoiseFilter)));
+        assert!(acts.iter().any(|a| matches!(a, Action::PersistNoiseFilter)));
         handle_key(&mut st, key_char('f'), &KeyContext::default());
         assert_eq!(st.noise_filter, NoiseFilterMode::All);
         handle_key(&mut st, key_char('f'), &KeyContext::default());
@@ -892,9 +1083,7 @@ mod tests {
         assert!(acts
             .iter()
             .any(|a| matches!(a, Action::PersistAiStripVisible)));
-        assert!(acts
-            .iter()
-            .any(|a| matches!(a, Action::RequestAiAnalysis)));
+        assert!(acts.iter().any(|a| matches!(a, Action::RequestAiAnalysis)));
     }
 
     #[test]
@@ -959,7 +1148,9 @@ mod tests {
         st.focus = Focus::Composer;
         st.composer_text = "/tmp/a.pdf".into();
         let acts = handle_key(&mut st, ctrl_t(), &KeyContext::default());
-        assert!(acts.iter().any(|a| matches!(a, Action::AttachFile(p) if p == "/tmp/a.pdf")));
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::AttachFile(p) if p == "/tmp/a.pdf")));
         assert!(st.composer_text.is_empty());
 
         // Works even when focus is Thread (not just Composer).
@@ -968,7 +1159,9 @@ mod tests {
         st.focus = Focus::Thread;
         st.composer_text = "/tmp/a.pdf".into();
         let acts = handle_key(&mut st, ctrl_t(), &KeyContext::default());
-        assert!(acts.iter().any(|a| matches!(a, Action::AttachFile(p) if p == "/tmp/a.pdf")));
+        assert!(acts
+            .iter()
+            .any(|a| matches!(a, Action::AttachFile(p) if p == "/tmp/a.pdf")));
 
         // Empty composer -> explanatory toast, not silence.
         let mut st = AppState::default();

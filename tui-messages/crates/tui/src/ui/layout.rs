@@ -22,6 +22,7 @@ pub struct UiLayout {
     pub show_list: bool,
     pub show_thread: bool,
     pub body: Rect,
+    pub operate: Option<Rect>,
     pub status: Rect,
     pub list: Option<Rect>,
     /// 1-col separator between list and thread (wide layout only).
@@ -38,6 +39,7 @@ pub fn compute_layout(
     focus: crate::viewmodel::Focus,
     composer_height: u16,
     ai_strip_height: u16,
+    operate_rows: u16,
 ) -> UiLayout {
     if area.width < MIN_COLS || area.height < MIN_ROWS {
         let status = Rect::default();
@@ -47,6 +49,7 @@ pub fn compute_layout(
             show_list: false,
             show_thread: false,
             body: area,
+            operate: None,
             status,
             list: None,
             divider: None,
@@ -58,12 +61,22 @@ pub fn compute_layout(
         };
     }
 
+    let operate_rows = operate_rows.min(area.height.saturating_sub(STATUS_ROWS));
+    let mut v_constraints = vec![Constraint::Min(1)];
+    if operate_rows > 0 {
+        v_constraints.push(Constraint::Length(operate_rows));
+    }
+    v_constraints.push(Constraint::Length(STATUS_ROWS));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(STATUS_ROWS)])
+        .constraints(v_constraints)
         .split(area);
     let body = chunks[0];
-    let status = chunks[1];
+    let (operate, status) = if operate_rows > 0 {
+        (Some(chunks[1]), chunks[2])
+    } else {
+        (None, chunks[1])
+    };
 
     let narrow = area.width < NARROW_BREAK;
     let show_list = !narrow || focus == crate::viewmodel::Focus::ChatList;
@@ -129,8 +142,16 @@ pub fn compute_layout(
                 .split(tb);
             (
                 Some(v[0]),
-                if ai_strip_height > 0 { Some(v[2]) } else { None },
-                if composer_height > 0 { Some(v[3]) } else { None },
+                if ai_strip_height > 0 {
+                    Some(v[2])
+                } else {
+                    None
+                },
+                if composer_height > 0 {
+                    Some(v[3])
+                } else {
+                    None
+                },
             )
         }
     } else {
@@ -143,6 +164,7 @@ pub fn compute_layout(
         show_list,
         show_thread,
         body,
+        operate,
         status,
         list,
         divider,
@@ -168,7 +190,7 @@ mod tests {
     #[test]
     fn collapsed_ai_strip_has_no_rect() {
         let area = Rect::new(0, 0, 120, 40);
-        let ui = compute_layout(area, Focus::Composer, 4, 0);
+        let ui = compute_layout(area, Focus::Composer, 4, 0, 0);
         assert!(ui.ai_strip.is_none());
         assert!(ui.composer.is_some());
         assert!(ui.thread.is_some());
@@ -177,7 +199,7 @@ mod tests {
     #[test]
     fn visible_ai_strip_sits_above_composer() {
         let area = Rect::new(0, 0, 120, 40);
-        let ui = compute_layout(area, Focus::Composer, 4, 5);
+        let ui = compute_layout(area, Focus::Composer, 4, 5, 0);
         let strip = ui.ai_strip.expect("strip");
         let comp = ui.composer.expect("composer");
         assert_eq!(strip.height, 5);

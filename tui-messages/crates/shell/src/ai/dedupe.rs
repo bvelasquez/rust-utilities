@@ -45,10 +45,7 @@ pub fn near_duplicate(a: &str, b: &str) -> bool {
     let nums_b = extract_numbers(b);
     let shared_nums: HashSet<_> = nums_a.intersection(&nums_b).cloned().collect();
     let num_overlap = !shared_nums.is_empty();
-    let shared_anchors = ta
-        .intersection(&tb)
-        .filter(|t| is_anchor(t))
-        .count();
+    let shared_anchors = ta.intersection(&tb).filter(|t| is_anchor(t)).count();
 
     // Same dollars / Mbps / years / percents → tolerate more paraphrase.
     if num_overlap && (jac >= 0.40 || cover >= 0.55) {
@@ -157,7 +154,9 @@ fn content_tokens(normalized: &str) -> HashSet<String> {
 }
 
 fn canonicalize_token(tok: &str) -> String {
-    let mut t = tok.trim_matches(|c: char| c == '\'' || c == '"').to_string();
+    let mut t = tok
+        .trim_matches(|c: char| c == '\'' || c == '"')
+        .to_string();
     // Possessives / contractions leftovers: deepseek's → deepseek
     if let Some(stripped) = t.strip_suffix("'s") {
         t = stripped.to_string();
@@ -167,14 +166,16 @@ fn canonicalize_token(tok: &str) -> String {
     }
     match t.as_str() {
         // Pronoun / operator aliases — helps Me-dossier paraphrases merge.
-        "user" | "you're" | "youre" | "you've" | "youve" | "your" | "you" | "barry"
-        | "users" => "me".into(),
+        "user" | "you're" | "youre" | "you've" | "youve" | "your" | "you" | "barry" | "users" => {
+            "me".into()
+        }
         "works" | "worked" | "working" => "work".into(),
         "gets" | "got" | "getting" => "get".into(),
         "uses" | "used" | "using" => "use".into(),
-        "suggested" | "suggests" | "proposing" | "proposed" | "propose" | "offering"
-        | "offers" | "offer" | "mentioned" | "recommends" | "recommend"
-        | "counterproposal" => "suggest".into(),
+        "suggested" | "suggests" | "proposing" | "proposed" | "propose" | "offering" | "offers"
+        | "offer" | "mentioned" | "recommends" | "recommend" | "counterproposal" => {
+            "suggest".into()
+        }
         "considering" | "considers" | "considered" | "upgrading" | "upgrade" | "upgrades" => {
             "upgrade".into()
         }
@@ -302,14 +303,14 @@ const ANCHORS: &[&str] = &[
 ];
 
 const STOP: &[&str] = &[
-    "a", "an", "the", "and", "or", "to", "of", "in", "on", "for", "with", "his", "her",
-    "their", "is", "are", "was", "were", "be", "been", "being", "as", "at", "by", "from",
-    "that", "this", "it", "its", "after", "because", "said", "about", "around", "into",
-    "than", "then", "also", "just", "not", "no", "yes", "he", "she", "they", "them",
-    "when", "who", "whom", "which", "what", "will", "can", "may", "much", "many", "few",
-    "some", "any", "all", "have", "has", "had", "do", "does", "did", "so", "if", "but",
-    "up", "out", "off", "over", "under", "again", "still", "very", "really", "now",
-    "him", "her", "me", "my", "our", "us", "would", "could", "should", "might",
+    "a", "an", "the", "and", "or", "to", "of", "in", "on", "for", "with", "his", "her", "their",
+    "is", "are", "was", "were", "be", "been", "being", "as", "at", "by", "from", "that", "this",
+    "it", "its", "after", "because", "said", "about", "around", "into", "than", "then", "also",
+    "just", "not", "no", "yes", "he", "she", "they", "them", "when", "who", "whom", "which",
+    "what", "will", "can", "may", "much", "many", "few", "some", "any", "all", "have", "has",
+    "had", "do", "does", "did", "so", "if", "but", "up", "out", "off", "over", "under", "again",
+    "still", "very", "really", "now", "him", "her", "me", "my", "our", "us", "would", "could",
+    "should", "might",
 ];
 
 #[cfg(test)]

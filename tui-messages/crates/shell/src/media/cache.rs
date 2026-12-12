@@ -61,8 +61,7 @@ impl ImageCache {
 
     pub fn finish_err(&mut self, attachment_id: String, err: String) {
         self.in_flight.remove(&attachment_id);
-        self.entries
-            .insert(attachment_id, ThumbStatus::Failed(err));
+        self.entries.insert(attachment_id, ThumbStatus::Failed(err));
     }
 
     pub fn clear(&mut self) {

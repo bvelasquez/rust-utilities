@@ -74,6 +74,7 @@ mod tests {
                 created_ms: 0,
                 last_seen_ms: None,
                 current: false,
+                scopes: None,
             },
             Device {
                 id: "abcd9999-1111".into(),
@@ -81,6 +82,7 @@ mod tests {
                 created_ms: 0,
                 last_seen_ms: None,
                 current: false,
+                scopes: None,
             },
         ];
         assert_eq!(

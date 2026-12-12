@@ -327,6 +327,9 @@ async fn sync_long_poll_sees_append_during_subscribe() {
         fn outbox_pending(&self) -> StoreResult<Vec<OutboxItem>> {
             self.inner.outbox_pending()
         }
+        fn outbox_agent_pending(&self) -> StoreResult<Vec<OutboxItem>> {
+            self.inner.outbox_agent_pending()
+        }
         fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {
             self.inner.meta_get(key)
         }

@@ -22,10 +22,10 @@ use crate::state::{
     apply_paste, build_view_model_with_ai, handle_key, selected_image_for_graphics,
     sync_list_selection, Action, AppState, DataSnapshot, KeyContext, OverlayChoice,
 };
-use image::DynamicImage;
 use crate::sync_bridge::{self, Bridge};
 use crate::ui;
 use crate::viewmodel::Focus;
+use image::DynamicImage;
 
 const FRAME_MIN_MS: u64 = 16;
 const TOAST_MS: i64 = 4_000;
@@ -111,6 +111,7 @@ async fn run_loop(
         sync_status: bridge.initial_status(),
         noise_filter: config.noise_filter,
         favorite_guids: config.favorite_guids.clone(),
+        noise_guids: config.noise_guids.clone(),
         ai: AiSession::from_config(config.ai.as_ref()),
         ..AppState::default()
     };
@@ -127,6 +128,7 @@ async fn run_loop(
     let backend = CrosstermBackend::new(io::stdout());
     let mut term = Terminal::new(backend)?;
     let unicode = terminal_supports_unicode();
+    refresh_agent_pending(&mut state, &bridge).await;
 
     loop {
         tokio::select! {
@@ -155,7 +157,11 @@ async fn run_loop(
             }
             maybe_ai = ai_rx.recv() => {
                 if let Some(msg) = maybe_ai {
-                    apply_ai_result(&mut state, &msg);
+                    let chats = build_snapshot(&bridge, &state)
+                        .ok()
+                        .map(|s| s.chats)
+                        .unwrap_or_default();
+                    apply_ai_result(&mut state, &msg, &chats);
                     dirty = true;
                 }
             }
@@ -514,6 +520,7 @@ async fn execute_actions(
                 if let Some(guid) = state.open_chat_guid.clone() {
                     spawn_refresh_messages(bridge, guid);
                 }
+                refresh_agent_pending(state, bridge).await;
                 state.toast = Some(("Refreshing…".into(), now_ms() + TOAST_MS));
             }
             Action::OpenChat(guid) => {
@@ -542,7 +549,20 @@ async fn execute_actions(
                 }
             }
             Action::SendMessage { target, text } => {
-                let _ = bridge.outbox.send(target, &text).map_err(log_client_err);
+                let chat_guid = match &target {
+                    tm_client::SendTarget::Chat(g) => g.clone(),
+                    tm_client::SendTarget::To(_) => String::new(),
+                };
+                let source = state.composer_source;
+                state.tag_composer(ai::ToneSampleSource::Typed);
+                if bridge
+                    .outbox
+                    .send(target, &text)
+                    .map_err(log_client_err)
+                    .is_ok()
+                {
+                    let _ = ai::record_outgoing(&text, &chat_guid, source, now_ms());
+                }
                 if state.draft_to.is_some() {
                     state.draft_to = None;
                 }
@@ -563,13 +583,131 @@ async fn execute_actions(
             Action::PersistNoiseFilter => {
                 config.noise_filter = state.noise_filter;
                 if let Err(e) = config.save() {
-                    state.toast = Some((format!("noise filter save failed: {e}"), now_ms() + TOAST_MS));
+                    state.toast = Some((
+                        format!("noise filter save failed: {e}"),
+                        now_ms() + TOAST_MS,
+                    ));
                 }
             }
             Action::PersistFavorites => {
                 config.favorite_guids = state.favorite_guids.clone();
                 if let Err(e) = config.save() {
-                    state.toast = Some((format!("favorites save failed: {e}"), now_ms() + TOAST_MS));
+                    state.toast =
+                        Some((format!("favorites save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::PersistNoiseGuids => {
+                config.noise_guids = state.noise_guids.clone();
+                if let Err(e) = config.save() {
+                    state.toast =
+                        Some((format!("noise marks save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::MarkNeedsYouHandled(guid) => {
+                if !state.needs_you_handled.iter().any(|g| g == &guid) {
+                    state.needs_you_handled.push(guid);
+                    state.toast = Some(("Marked handled".into(), now_ms() + TOAST_MS));
+                }
+            }
+            Action::ApproveAgentPending(client_id) => {
+                match bridge.client.approve_agent_pending(&client_id).await {
+                    Ok(item) => {
+                        let _ = tm_shell::ai::append_audit(&tm_shell::ai::AuditEntry {
+                            ts_ms: now_ms(),
+                            kind: "agent_approve".into(),
+                            device_id: None,
+                            chat_guid: item.chat_guid.clone(),
+                            client_id: Some(client_id),
+                            preview: item.text.chars().take(80).collect(),
+                            decision: Some("approved".into()),
+                        });
+                        refresh_agent_pending(state, bridge).await;
+                        state.overlay = None;
+                        state.toast = Some(("Approved — sending…".into(), now_ms() + TOAST_MS));
+                    }
+                    Err(e) => {
+                        state.toast = Some((format!("Approve failed: {e}"), now_ms() + TOAST_MS));
+                    }
+                }
+            }
+            Action::RejectAgentPending(client_id) => {
+                match bridge.client.reject_agent_pending(&client_id).await {
+                    Ok(item) => {
+                        let _ = tm_shell::ai::append_audit(&tm_shell::ai::AuditEntry {
+                            ts_ms: now_ms(),
+                            kind: "agent_reject".into(),
+                            device_id: None,
+                            chat_guid: item.chat_guid.clone(),
+                            client_id: Some(client_id),
+                            preview: item.text.chars().take(80).collect(),
+                            decision: Some("rejected".into()),
+                        });
+                        refresh_agent_pending(state, bridge).await;
+                        state.overlay = None;
+                        state.toast = Some(("Rejected pending send".into(), now_ms() + TOAST_MS));
+                    }
+                    Err(e) => {
+                        state.toast = Some((format!("Reject failed: {e}"), now_ms() + TOAST_MS));
+                    }
+                }
+            }
+            Action::SendReadyReply => {
+                if let Some(rr) = state.ready_replies.get(state.ready_reply_cursor).cloned() {
+                    state.open_chat_guid = Some(rr.chat_guid.clone());
+                    state.selected_chat_guid = Some(rr.chat_guid);
+                    state.composer_text = rr.draft;
+                    state.composer_cursor = state.composer_text.chars().count();
+                    state.tag_composer(ai::ToneSampleSource::Ready);
+                    state.focus = Focus::Composer;
+                    state.toast = Some((
+                        "Ready reply in composer — Enter to send".into(),
+                        now_ms() + TOAST_MS,
+                    ));
+                }
+            }
+            Action::DiscardReadyReply => {
+                if state.ready_reply_cursor < state.ready_replies.len() {
+                    state.ready_replies.remove(state.ready_reply_cursor);
+                    if !state.ready_replies.is_empty()
+                        && state.ready_reply_cursor >= state.ready_replies.len()
+                    {
+                        state.ready_reply_cursor = state.ready_replies.len() - 1;
+                    } else if state.ready_replies.is_empty() {
+                        state.ready_reply_cursor = 0;
+                    }
+                }
+            }
+            Action::BackfillTone { limit } => {
+                let Ok(guard) = bridge.cache.lock() else {
+                    state.toast = Some(("Cache locked — try again".into(), now_ms() + TOAST_MS));
+                    continue;
+                };
+                match guard.recent_from_me(limit.saturating_mul(2).max(limit)) {
+                    Ok(msgs) => {
+                        let iter = msgs
+                            .iter()
+                            .map(|m| (m.chat_guid.as_str(), m.text.as_str(), m.sent_ms));
+                        match ai::backfill_from_outgoing(iter, limit) {
+                            Ok(r) => {
+                                state.toast = Some((
+                                    format!("Tone backfill: {} new sample(s)", r.added),
+                                    now_ms() + TOAST_MS,
+                                ));
+                            }
+                            Err(e) => {
+                                state.toast = Some((
+                                    format!("Tone backfill failed: {e}"),
+                                    now_ms() + TOAST_MS,
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        state.toast = Some((
+                            format!("Tone backfill scan failed: {e}"),
+                            now_ms() + TOAST_MS,
+                        ));
+                    }
                 }
             }
             Action::PersistAiStripVisible => {
@@ -600,6 +738,7 @@ async fn execute_actions(
             Action::FillComposer(text) => {
                 state.composer_text = text;
                 state.composer_cursor = state.composer_text.chars().count();
+                state.tag_composer(ai::ToneSampleSource::Chip);
                 state.focus = Focus::Composer;
             }
             Action::RequestAiAnalysis => {
@@ -619,6 +758,7 @@ async fn execute_actions(
                     if !text.is_empty() {
                         state.composer_text = text;
                         state.composer_cursor = state.composer_text.chars().count();
+                        state.tag_composer(ai::ToneSampleSource::Chip);
                         state.focus = Focus::Composer;
                         state.toast = Some(("Rewrite applied".into(), now_ms() + TOAST_MS));
                     }
@@ -768,6 +908,40 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
         Some(OverlayState::NewMessage { to_input, .. }) => {
             overlay_choices_from_picker(overlay::new_message_suggestions(&data.chats, to_input))
         }
+        Some(OverlayState::NeedsYou { filter, .. }) => {
+            let now = chrono::Utc::now().timestamp_millis();
+            let items = tm_shell::state::needs_you::build_needs_you(
+                &data.chats,
+                &state.noise_guids,
+                now,
+                |_| Vec::new(),
+            );
+            let q = filter.trim().to_ascii_lowercase();
+            items
+                .into_iter()
+                .filter(|i| !state.needs_you_handled.iter().any(|g| g == &i.chat_guid))
+                .filter(|i| {
+                    q.is_empty()
+                        || i.title.to_ascii_lowercase().contains(&q)
+                        || i.beat.to_ascii_lowercase().contains(&q)
+                        || i.kind.label().to_ascii_lowercase().contains(&q)
+                })
+                .map(|i| OverlayChoice {
+                    chat_guid: Some(i.chat_guid),
+                    handle: None,
+                })
+                .collect()
+        }
+        Some(OverlayState::AgentPending { .. }) => state
+            .agent_pending
+            .iter()
+            .filter_map(|e| {
+                e.chat_guid.clone().map(|g| OverlayChoice {
+                    chat_guid: Some(g),
+                    handle: None,
+                })
+            })
+            .collect(),
         _ => Vec::new(),
     };
 
@@ -801,7 +975,12 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
         .chats
         .iter()
         .filter(|c| {
-            crate::state::noise::chat_passes_filters(c, &state.chat_filter, state.noise_filter)
+            crate::state::noise::chat_passes_filters(
+                c,
+                &state.chat_filter,
+                state.noise_filter,
+                &state.noise_guids,
+            )
         })
         .map(|c| crate::viewmodel::ChatRow {
             guid: c.guid.clone(),
@@ -812,6 +991,7 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
             unread: 0,
             is_group: false,
             favorited: state.is_favorite(&c.guid),
+            noise_marked: state.is_noise_marked(&c.guid),
         })
         .collect();
     crate::state::sort_chats_favorites_first(&mut rows);
@@ -848,7 +1028,14 @@ fn ai_ui_flags(config: &tm_client::Config) -> (Option<String>, bool) {
     (hint, true)
 }
 
-fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
+async fn refresh_agent_pending(state: &mut AppState, bridge: &Bridge) {
+    match bridge.client.agent_pending().await {
+        Ok(items) => tm_shell::state::replace_agent_pending(state, items),
+        Err(e) => tracing::debug!("agent_pending refresh: {e}"),
+    }
+}
+
+fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::Chat]) {
     match msg {
         AiResultMsg::Analysis {
             generation,
@@ -884,6 +1071,14 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
                     }
                     let _ = ai::merge_and_save_facts(chat_guid, &analysis.facts, now_ms());
                     let _ = ai::merge_ai_user_facts(&analysis.user_facts, now_ms());
+                    if let Some(chat) = chats.iter().find(|c| &c.guid == chat_guid) {
+                        tm_shell::state::maybe_queue_ready_reply(
+                            state,
+                            chat,
+                            &analysis.suggested_replies,
+                            now_ms(),
+                        );
+                    }
                 }
                 Err(e) => {
                     state.ai.error = Some(e.clone());
@@ -940,10 +1135,8 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg) {
                     state.ai.draft_review.fit = critique.fit.clone();
                     state.ai.draft_review.summary = critique.summary.clone();
                     state.ai.draft_review.issues = critique.issues.clone();
-                    state.ai.draft_review.rewrite = critique
-                        .rewrite
-                        .clone()
-                        .filter(|s| !s.trim().is_empty());
+                    state.ai.draft_review.rewrite =
+                        critique.rewrite.clone().filter(|s| !s.trim().is_empty());
                     if !matches!(state.overlay, Some(OverlayState::DraftReview)) {
                         state.overlay = Some(OverlayState::DraftReview);
                     }
@@ -1184,8 +1377,7 @@ fn spawn_draft_critique(
     }
     let Some(ai_cfg) = config.ai.clone() else {
         state.ai.draft_review.loading = false;
-        state.ai.draft_review.error =
-            Some("Enable [ai] in ~/.config/tm/config.toml".into());
+        state.ai.draft_review.error = Some("Enable [ai] in ~/.config/tm/config.toml".into());
         return;
     };
     if !ai_cfg.enabled || !ai_cfg.has_credentials() {
@@ -1226,7 +1418,10 @@ fn spawn_draft_critique(
             .unwrap_or(guid);
         (messages, title)
     } else {
-        (Vec::new(), state.draft_to.clone().unwrap_or_else(|| "Draft".into()))
+        (
+            Vec::new(),
+            state.draft_to.clone().unwrap_or_else(|| "Draft".into()),
+        )
     };
 
     let tx = ai_tx.clone();
@@ -1419,7 +1614,10 @@ fn nudge_thread_selection(state: &mut AppState, bridge: &Bridge, delta: i32) {
         let Ok(guard) = bridge.cache.lock() else {
             return;
         };
-        guard.messages(&chat, 200, None).map(|m| m.len()).unwrap_or(0)
+        guard
+            .messages(&chat, 200, None)
+            .map(|m| m.len())
+            .unwrap_or(0)
     };
     if count == 0 {
         state.thread_sel_from_bottom = 0;

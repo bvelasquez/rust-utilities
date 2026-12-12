@@ -20,14 +20,73 @@ pub enum Command {
     Chats(ChatsArgs),
     /// Message history for a chat.
     History(HistoryArgs),
+    /// Search messages across chats.
+    Search(SearchArgs),
     /// Send a message.
     Send(SendArgs),
     /// Query server capabilities.
     Capabilities,
+    /// Agent cookbook (`GET /v1/help`, offline fallback when unreachable).
+    Help,
     /// Show config path and redacted values.
     Config,
     /// Show AI-extracted facts for a chat.
     Facts(FactsArgs),
+    /// Manual noise marks (list / add / remove).
+    Noise {
+        #[command(subcommand)]
+        cmd: NoiseCmd,
+    },
+    /// Local messaging voice profile (show / overrides / mining).
+    Tone {
+        #[command(subcommand)]
+        cmd: Option<ToneCmd>,
+    },
+    /// Local audit log (agent pending / approve / reject).
+    Audit(AuditArgs),
+}
+
+#[derive(Args)]
+pub struct AuditArgs {
+    /// Maximum entries to return (newest retained, chronological output).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+}
+
+#[derive(Subcommand)]
+pub enum ToneCmd {
+    /// Show mined + override tone dimensions.
+    Show,
+    /// Set a manual override (`formality`, `length`, `emoji`, …).
+    Set { key: String, value: String },
+    /// Clear all manual overrides.
+    Clear,
+    /// Stop learning from sent messages.
+    Pause,
+    /// Resume learning from sent messages.
+    Resume,
+    /// Mine recent outbound texts from the local sync cache into the profile.
+    Backfill {
+        /// Max new samples to add (default 40, capped at 40).
+        #[arg(long, default_value_t = 40)]
+        limit: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum NoiseCmd {
+    /// List manually marked noise chat GUIDs.
+    List,
+    /// Mark a chat as noise (GUID or name fragment).
+    Add {
+        /// Chat GUID or name fragment.
+        chat: String,
+    },
+    /// Remove a manual noise mark.
+    Remove {
+        /// Chat GUID or name fragment.
+        chat: String,
+    },
 }
 
 #[derive(Args)]
@@ -68,6 +127,16 @@ pub struct HistoryArgs {
 }
 
 #[derive(Args)]
+pub struct SearchArgs {
+    /// Search query (substring / fuzzy match on message text).
+    pub query: String,
+
+    /// Maximum hits to return (1–100).
+    #[arg(long, default_value_t = 50)]
+    pub limit: u32,
+}
+
+#[derive(Args)]
 pub struct SendArgs {
     #[arg(long)]
     pub chat: Option<String>,
@@ -80,4 +149,8 @@ pub struct SendArgs {
 
     #[arg(long)]
     pub no_wait: bool,
+
+    /// Queue as agent_pending — requires human Approve in tm / tm-gui.
+    #[arg(long)]
+    pub pending: bool,
 }

@@ -38,7 +38,12 @@ pub enum HitTarget {
 pub fn hit_test(vm: &ViewModel, area: Rect, column: u16, row: u16) -> HitTarget {
     let theme = Theme::current();
     let (composer_h, ai_h) = dock_heights(vm, area);
-    let ui = layout::compute_layout(area, vm.focus, composer_h, ai_h);
+    let operate_h = if vm.operate_banner.is_some() {
+        super::operate_banner::OPERATE_ROWS
+    } else {
+        0
+    };
+    let ui = layout::compute_layout(area, vm.focus, composer_h, ai_h, operate_h);
     if ui.too_small {
         return HitTarget::Outside;
     }
@@ -105,13 +110,7 @@ fn hit_thread(vm: &ViewModel, thread_rect: Rect, column: u16, row: u16) -> HitTa
     }
 
     let offset_secs = Local::now().offset().local_minus_utc();
-    let ctx = ThreadLayoutCtx::new(
-        thread,
-        body.width,
-        vm.unicode,
-        vm.now_ms,
-        offset_secs,
-    );
+    let ctx = ThreadLayoutCtx::new(thread, body.width, vm.unicode, vm.now_ms, offset_secs);
     let total = ctx.total_line_count();
     if total == 0 {
         return HitTarget::ThreadBody;

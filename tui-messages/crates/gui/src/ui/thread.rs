@@ -131,12 +131,7 @@ pub fn show_thread(
                     }
                     ThreadItem::System { text } => {
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(text)
-                                    .size(12.0)
-                                    .italics()
-                                    .color(theme.muted),
-                            );
+                            ui.label(RichText::new(text).size(12.0).italics().color(theme.muted));
                         });
                     }
                     ThreadItem::Bubble(bubble) => {
@@ -221,6 +216,37 @@ fn header(
                     filter: String::new(),
                 });
             }
+            if tool_button(ui, "Tone", theme)
+                .on_hover_text("Your writing voice — mined from typed sends (Shift+T)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Tone);
+            }
+            let noise_on = state
+                .open_chat_guid
+                .as_ref()
+                .is_some_and(|g| state.is_noise_marked(g));
+            if tool_button_colored(ui, "Noise", theme.warn, theme, noise_on)
+                .on_hover_text(if noise_on {
+                    "Unmark this chat as noise (Shift+N)"
+                } else {
+                    "Mark this chat as noise — Hide filter (Shift+N)"
+                })
+                .clicked()
+            {
+                if let Some(guid) = state.open_chat_guid.clone() {
+                    let on = state.toggle_noise(&guid);
+                    actions.push(Action::PersistNoiseGuids);
+                    actions.push(Action::ShowToast(
+                        if on {
+                            "Marked as noise"
+                        } else {
+                            "Unmarked noise"
+                        }
+                        .into(),
+                    ));
+                }
+            }
             if tool_button(ui, "Photos", theme)
                 .on_hover_text("Photos shared in this chat (Shift+P)")
                 .clicked()
@@ -229,17 +255,21 @@ fn header(
                 state.album.chat_only = true;
                 actions.push(Action::OpenAlbum);
             }
-            let feel_on = state.ai.strip_visible
-                && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
+            let feel_on =
+                state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
             if tool_button_colored(ui, "Feel", theme.accent, theme, feel_on)
                 .on_hover_text("Feel / direction reading (e)")
                 .clicked()
             {
                 actions.extend(activate_feel_mode(state));
             }
-            let ai_on = state.ai.strip_visible
-                && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief;
-            let ai_label = if state.ai.strip_visible { "AI" } else { "AI off" };
+            let ai_on =
+                state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief;
+            let ai_label = if state.ai.strip_visible {
+                "AI"
+            } else {
+                "AI off"
+            };
             let ai_hint = if ai_on {
                 "Hide brief AI strip (a)"
             } else {
@@ -259,11 +289,31 @@ fn header(
                 .on_hover_text("Favorite (f)")
                 .clicked()
             {
-                if let Some(guid) = guid {
+                if let Some(guid) = guid.clone() {
                     let on = state.toggle_favorite(&guid);
                     actions.push(Action::PersistFavorites);
                     actions.push(Action::ShowToast(
                         if on { "Favorited" } else { "Unfavorited" }.into(),
+                    ));
+                }
+            }
+            let noised = guid.as_deref().is_some_and(|g| state.is_noise_marked(g));
+            let noise_label = if noised { "# noise" } else { "# quiet" };
+            let noise_color = if noised { theme.warn } else { theme.muted };
+            if tool_button_colored(ui, noise_label, noise_color, theme, noised)
+                .on_hover_text("Mark as noise (Shift+N)")
+                .clicked()
+            {
+                if let Some(guid) = guid {
+                    let on = state.toggle_noise(&guid);
+                    actions.push(Action::PersistNoiseGuids);
+                    actions.push(Action::ShowToast(
+                        if on {
+                            "Marked as noise"
+                        } else {
+                            "Unmarked noise"
+                        }
+                        .into(),
                     ));
                 }
             }
@@ -423,11 +473,7 @@ fn reaction_chip(ui: &mut Ui, reaction: &tm_shell::ReactionChip, theme: &Theme) 
         .inner_margin(Margin::symmetric(8, 3))
         .corner_radius(CornerRadius::same(255))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(label)
-                    .size(15.0)
-                    .color(theme.text),
-            );
+            ui.label(RichText::new(label).size(15.0).color(theme.text));
         });
 }
 
@@ -742,6 +788,7 @@ fn show_composer(
             if response.changed() {
                 state.composer_cursor = state.composer_text.chars().count();
                 state.focus = Focus::Composer;
+                state.note_composer_if_blank();
             }
             if response.has_focus() {
                 state.focus = Focus::Composer;
@@ -822,11 +869,9 @@ fn show_composer(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(
-                            "Enter send · Shift+Enter newline · Ctrl+V paste/screenshot",
-                        )
-                        .size(11.0)
-                        .color(theme.muted),
+                        RichText::new("Enter send · Shift+Enter newline · Ctrl+V paste/screenshot")
+                            .size(11.0)
+                            .color(theme.muted),
                     );
                 });
             });
@@ -866,9 +911,8 @@ mod tests {
 
     #[test]
     fn splits_literal_escaped_newlines() {
-        let blocks = summary_blocks(
-            "Intro logistics.\\n* Marcus is the hub.\\n* Best message about pets.",
-        );
+        let blocks =
+            summary_blocks("Intro logistics.\\n* Marcus is the hub.\\n* Best message about pets.");
         assert_eq!(blocks.len(), 3);
         assert!(blocks[0].contains("Intro logistics"));
         assert_eq!(blocks[1], "Marcus is the hub.");

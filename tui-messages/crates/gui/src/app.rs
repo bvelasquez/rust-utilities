@@ -29,6 +29,7 @@ enum Inbox {
     Image(ImageResultMsg),
     Search(SearchResultMsg),
     Toast(String),
+    AgentPending(Result<Vec<tm_proto::OutboxItem>, String>),
 }
 
 struct SearchResultMsg {
@@ -82,6 +83,7 @@ pub struct GuiApp {
     scroll_list: bool,
     scroll_thread: bool,
     quit: bool,
+    agent_pending_boot: bool,
 }
 
 impl Drop for GuiApp {
@@ -119,6 +121,7 @@ pub fn run() -> anyhow::Result<()> {
         sync_status: bridge.initial_status(),
         noise_filter: config.noise_filter,
         favorite_guids: config.favorite_guids.clone(),
+        noise_guids: config.noise_guids.clone(),
         ai: tm_shell::ai::AiSession::from_config(config.ai.as_ref()),
         ..AppState::default()
     };
@@ -141,6 +144,7 @@ pub fn run() -> anyhow::Result<()> {
         scroll_list: false,
         scroll_thread: false,
         quit: false,
+        agent_pending_boot: false,
     };
 
     // `enter` lets `tokio::spawn` inside the outbox see this thread's runtime.
@@ -181,6 +185,10 @@ impl eframe::App for GuiApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_inbox();
+        if !self.agent_pending_boot {
+            self.agent_pending_boot = true;
+            self.spawn_agent_pending_fetch();
+        }
         self.state.clear_toast_if_expired(now_ms());
         self.tick_load_older();
         self.tick_ai();
@@ -226,7 +234,14 @@ impl GuiApp {
         while let Ok(msg) = self.inbox_rx.try_recv() {
             match msg {
                 Inbox::Sync(upd) => self.on_sync(upd),
-                Inbox::Ai(msg) => apply_ai_result(&mut self.state, msg),
+                Inbox::Ai(msg) => {
+                    let chats = self.build_snapshot().chats;
+                    apply_ai_result(&mut self.state, msg, &chats);
+                }
+                Inbox::AgentPending(result) => match result {
+                    Ok(items) => tm_shell::state::replace_agent_pending(&mut self.state, items),
+                    Err(e) => tracing::debug!("agent_pending: {e}"),
+                },
                 Inbox::Image(msg) => match msg.result {
                     Ok(img) => self.state.images.finish_ok(msg.attachment_id, img),
                     Err(err) => self.state.images.finish_err(msg.attachment_id, err),
@@ -354,6 +369,20 @@ impl GuiApp {
         let scroll_thread = std::mem::take(&mut self.scroll_thread);
         let mut actions = Vec::new();
 
+        if vm.operate_banner.is_some() {
+            egui::TopBottomPanel::bottom("operate")
+                .exact_height(32.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.surface)
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .stroke(egui::Stroke::new(1.0_f32, theme.hairline)),
+                )
+                .show(ctx, |ui| {
+                    actions.extend(ui::show_operate_strip(ui, vm, &mut self.state, &theme));
+                });
+        }
+
         egui::TopBottomPanel::bottom("status")
             .exact_height(36.0)
             .frame(
@@ -461,9 +490,7 @@ impl GuiApp {
             }
             // Own paste so Flameshot / image clipboard can attach (egui only does text).
             if input.consume_key(egui::Modifiers::COMMAND, egui::Key::V) {
-                input
-                    .events
-                    .retain(|e| !matches!(e, egui::Event::Paste(_)));
+                input.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
                 actions.push(Action::PasteClipboard);
                 return;
             }
@@ -486,10 +513,92 @@ impl GuiApp {
                 return;
             }
 
+            // Global Shift+ overlays work even while the composer / filter has focus.
+            if input.modifiers.shift && input.key_pressed(egui::Key::T) {
+                self.state.overlay = Some(OverlayState::Tone);
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::U) {
+                self.state.overlay = Some(OverlayState::NeedsYou {
+                    filter: String::new(),
+                    selected: 0,
+                });
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::A) {
+                if self.state.agent_pending.is_empty() {
+                    actions.push(Action::ShowToast("No agent sends pending".into()));
+                } else {
+                    self.state.overlay = Some(OverlayState::AgentPending { selected: 0 });
+                }
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::D) {
+                self.state.overlay = Some(OverlayState::Dossier {
+                    selected: 0,
+                    draft: String::new(),
+                    category: String::new(),
+                    filter: String::new(),
+                });
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::F) {
+                if self.state.open_chat_guid.is_none() {
+                    actions.push(Action::ShowToast("Open a chat to view facts".into()));
+                } else {
+                    self.state.overlay = Some(OverlayState::Facts {
+                        selected: 0,
+                        filter: String::new(),
+                    });
+                }
+                return;
+            }
+
             if typing {
                 return;
             }
 
+            if input.key_pressed(egui::Key::CloseBracket) && !self.state.ready_replies.is_empty() {
+                self.state.ready_reply_cursor =
+                    (self.state.ready_reply_cursor + 1) % self.state.ready_replies.len();
+                if let Some(rr) = self.state.ready_replies.get(self.state.ready_reply_cursor) {
+                    actions.push(Action::ShowToast(format!(
+                        "Ready reply {}/{} · {}",
+                        self.state.ready_reply_cursor + 1,
+                        self.state.ready_replies.len(),
+                        rr.chat_title
+                    )));
+                }
+                return;
+            }
+            if input.key_pressed(egui::Key::OpenBracket) && !self.state.ready_replies.is_empty() {
+                if self.state.ready_reply_cursor == 0 {
+                    self.state.ready_reply_cursor = self.state.ready_replies.len() - 1;
+                } else {
+                    self.state.ready_reply_cursor -= 1;
+                }
+                if let Some(rr) = self.state.ready_replies.get(self.state.ready_reply_cursor) {
+                    actions.push(Action::ShowToast(format!(
+                        "Ready reply {}/{} · {}",
+                        self.state.ready_reply_cursor + 1,
+                        self.state.ready_replies.len(),
+                        rr.chat_title
+                    )));
+                }
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+                && !self.state.ready_replies.is_empty()
+            {
+                actions.push(Action::SendReadyReply);
+                return;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::X)
+                && !self.state.ready_replies.is_empty()
+            {
+                actions.push(Action::DiscardReadyReply);
+                return;
+            }
             let down = input.key_pressed(egui::Key::J) || input.key_pressed(egui::Key::ArrowDown);
             let up = input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::ArrowUp);
             if down || up {
@@ -523,26 +632,6 @@ impl GuiApp {
                 self.state.focus = Focus::ChatList;
                 return;
             }
-            if input.modifiers.shift && input.key_pressed(egui::Key::F) {
-                if self.state.open_chat_guid.is_none() {
-                    actions.push(Action::ShowToast("Open a chat to view facts".into()));
-                } else {
-                    self.state.overlay = Some(OverlayState::Facts {
-                        selected: 0,
-                        filter: String::new(),
-                    });
-                }
-                return;
-            }
-            if input.modifiers.shift && input.key_pressed(egui::Key::D) {
-                self.state.overlay = Some(OverlayState::Dossier {
-                    selected: 0,
-                    draft: String::new(),
-                    category: String::new(),
-                    filter: String::new(),
-                });
-                return;
-            }
             if input.modifiers.shift && input.key_pressed(egui::Key::P) {
                 // Always open scoped to the conversation you're viewing.
                 self.state.album.chat_only = true;
@@ -551,6 +640,10 @@ impl GuiApp {
             }
             if input.key_pressed(egui::Key::F) {
                 actions.extend(self.toggle_favorite(None));
+                return;
+            }
+            if input.modifiers.shift && input.key_pressed(egui::Key::N) {
+                actions.extend(self.toggle_noise_mark(None));
                 return;
             }
             if input.key_pressed(egui::Key::N) {
@@ -797,6 +890,7 @@ impl GuiApp {
                             let _ = sync.refresh_messages(&guid).await;
                         });
                     }
+                    self.spawn_agent_pending_fetch();
                     self.toast("Refreshing…");
                 }
                 Action::OpenChat(guid) => self.open_chat(guid),
@@ -819,8 +913,21 @@ impl GuiApp {
                     self.try_select_pending_message();
                 }
                 Action::SendMessage { target, text } => {
+                    let chat_guid = match &target {
+                        tm_client::SendTarget::Chat(g) => g.clone(),
+                        tm_client::SendTarget::To(_) => String::new(),
+                    };
+                    let source = self.state.composer_source;
+                    self.state
+                        .tag_composer(tm_shell::ai::ToneSampleSource::Typed);
                     if let Err(err) = self.bridge.outbox.send(target, &text) {
                         self.toast(format!("Send failed: {err}"));
+                    } else {
+                        let sent_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let _ = tm_shell::ai::record_outgoing(&text, &chat_guid, source, sent_ms);
                     }
                     self.state.draft_to = None;
                 }
@@ -844,6 +951,12 @@ impl GuiApp {
                         self.toast(format!("favorites save failed: {err}"));
                     }
                 }
+                Action::PersistNoiseGuids => {
+                    self.config.noise_guids = self.state.noise_guids.clone();
+                    if let Err(err) = self.config.save() {
+                        self.toast(format!("noise marks save failed: {err}"));
+                    }
+                }
                 Action::PersistAiStripVisible => {
                     let ai = self
                         .config
@@ -865,10 +978,7 @@ impl GuiApp {
                 Action::NudgeThreadSelection { delta } => self.nudge_thread(delta),
                 Action::PasteClipboard => match crate::clipboard::paste_payload() {
                     Ok(crate::clipboard::PastePayload::Image(path)) => {
-                        self.send_attachment_file_cleanup(
-                            path.display().to_string(),
-                            true,
-                        );
+                        self.send_attachment_file_cleanup(path.display().to_string(), true);
                     }
                     Ok(crate::clipboard::PastePayload::Text(text)) => {
                         tm_shell::state::composer_edit::insert_paste(
@@ -884,6 +994,8 @@ impl GuiApp {
                 Action::FillComposer(text) => {
                     self.state.composer_text = text;
                     self.state.composer_cursor = self.state.composer_text.chars().count();
+                    self.state
+                        .tag_composer(tm_shell::ai::ToneSampleSource::Chip);
                     self.state.focus = Focus::Composer;
                     self.focus_composer = true;
                 }
@@ -908,6 +1020,8 @@ impl GuiApp {
                         if !text.is_empty() {
                             self.state.composer_text = text;
                             self.state.composer_cursor = self.state.composer_text.chars().count();
+                            self.state
+                                .tag_composer(tm_shell::ai::ToneSampleSource::Chip);
                             self.state.focus = Focus::Composer;
                             self.focus_composer = true;
                             self.state.overlay = None;
@@ -919,6 +1033,120 @@ impl GuiApp {
                 Action::CopySelectedDossierFact => self.copy_dossier_fact(),
                 Action::AddDossierFact => self.add_dossier_fact(),
                 Action::DeleteDossierFact => self.delete_dossier_fact(),
+                Action::MarkNeedsYouHandled(guid) => {
+                    if !self.state.needs_you_handled.iter().any(|g| g == &guid) {
+                        self.state.needs_you_handled.push(guid);
+                        self.toast("Marked handled");
+                    }
+                }
+                Action::ApproveAgentPending(client_id) => {
+                    let client = self.bridge.client.clone();
+                    let tx = self.inbox_tx.clone();
+                    let fetch_tx = self.inbox_tx.clone();
+                    self.rt.spawn(async move {
+                        let msg = match client.approve_agent_pending(&client_id).await {
+                            Ok(item) => {
+                                let _ = tm_shell::ai::append_audit(&tm_shell::ai::AuditEntry {
+                                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                                    kind: "agent_approve".into(),
+                                    device_id: None,
+                                    chat_guid: item.chat_guid.clone(),
+                                    client_id: Some(client_id),
+                                    preview: item.text.chars().take(80).collect(),
+                                    decision: Some("approved".into()),
+                                });
+                                "Approved — sending…".into()
+                            }
+                            Err(e) => format!("Approve failed: {e}"),
+                        };
+                        let _ = tx.send(Inbox::Toast(msg));
+                        if let Ok(items) = client.agent_pending().await {
+                            let _ = fetch_tx.send(Inbox::AgentPending(Ok(items)));
+                        }
+                    });
+                    self.state.overlay = None;
+                }
+                Action::RejectAgentPending(client_id) => {
+                    let client = self.bridge.client.clone();
+                    let tx = self.inbox_tx.clone();
+                    let fetch_tx = self.inbox_tx.clone();
+                    self.rt.spawn(async move {
+                        let msg = match client.reject_agent_pending(&client_id).await {
+                            Ok(item) => {
+                                let _ = tm_shell::ai::append_audit(&tm_shell::ai::AuditEntry {
+                                    ts_ms: chrono::Utc::now().timestamp_millis(),
+                                    kind: "agent_reject".into(),
+                                    device_id: None,
+                                    chat_guid: item.chat_guid.clone(),
+                                    client_id: Some(client_id),
+                                    preview: item.text.chars().take(80).collect(),
+                                    decision: Some("rejected".into()),
+                                });
+                                "Rejected pending send".into()
+                            }
+                            Err(e) => format!("Reject failed: {e}"),
+                        };
+                        let _ = tx.send(Inbox::Toast(msg));
+                        if let Ok(items) = client.agent_pending().await {
+                            let _ = fetch_tx.send(Inbox::AgentPending(Ok(items)));
+                        }
+                    });
+                    self.state.overlay = None;
+                }
+                Action::SendReadyReply => {
+                    if let Some(rr) = self
+                        .state
+                        .ready_replies
+                        .get(self.state.ready_reply_cursor)
+                        .cloned()
+                    {
+                        self.state.open_chat_guid = Some(rr.chat_guid.clone());
+                        self.state.selected_chat_guid = Some(rr.chat_guid);
+                        self.state.composer_text = rr.draft;
+                        self.state.composer_cursor = self.state.composer_text.chars().count();
+                        self.state
+                            .tag_composer(tm_shell::ai::ToneSampleSource::Ready);
+                        self.state.focus = Focus::Composer;
+                        self.focus_composer = true;
+                        self.toast("Ready reply in composer — Enter to send");
+                    }
+                }
+                Action::DiscardReadyReply => {
+                    if self.state.ready_reply_cursor < self.state.ready_replies.len() {
+                        self.state
+                            .ready_replies
+                            .remove(self.state.ready_reply_cursor);
+                        if self.state.ready_replies.is_empty() {
+                            self.state.ready_reply_cursor = 0;
+                        } else if self.state.ready_reply_cursor >= self.state.ready_replies.len() {
+                            self.state.ready_reply_cursor = self.state.ready_replies.len() - 1;
+                        }
+                    }
+                }
+                Action::BackfillTone { limit } => {
+                    let scanned = {
+                        let Ok(guard) = self.bridge.cache.lock() else {
+                            self.toast("Cache locked — try again");
+                            continue;
+                        };
+                        guard.recent_from_me(limit.saturating_mul(2).max(limit))
+                    };
+                    match scanned {
+                        Ok(msgs) => {
+                            let iter = msgs.iter().map(|m| {
+                                (m.chat_guid.as_str(), m.text.as_str(), m.sent_ms)
+                            });
+                            match tm_shell::ai::backfill_from_outgoing(iter, limit) {
+                                Ok(r) => self.toast(format!(
+                                    "Tone backfill: {} new sample(s)",
+                                    r.added
+                                )),
+                                Err(e) => self.toast(format!("Tone backfill failed: {e}")),
+                            }
+                        }
+                        Err(e) => self.toast(format!("Tone backfill scan failed: {e}")),
+                    }
+                }
             }
         }
         true
@@ -1083,8 +1311,7 @@ impl GuiApp {
             return;
         };
         if let Some(chat) = snap.chats.iter().find(|c| c.guid == guid) {
-            self.state
-                .mark_chat_viewed(&guid, chat.last_activity_ms);
+            self.state.mark_chat_viewed(&guid, chat.last_activity_ms);
         }
     }
 
@@ -1126,6 +1353,36 @@ impl GuiApp {
         vec![
             Action::PersistFavorites,
             Action::ShowToast(if on { "Favorited" } else { "Unfavorited" }.into()),
+        ]
+    }
+
+    fn toggle_noise_mark(&mut self, guid: Option<String>) -> Vec<Action> {
+        let guid = guid.or_else(|| match self.state.focus {
+            Focus::Thread | Focus::Composer => self
+                .state
+                .open_chat_guid
+                .clone()
+                .or_else(|| self.state.selected_chat_guid.clone()),
+            Focus::ChatList => self
+                .state
+                .selected_chat_guid
+                .clone()
+                .or_else(|| self.state.open_chat_guid.clone()),
+        });
+        let Some(guid) = guid else {
+            return vec![Action::ShowToast("Select a chat first".into())];
+        };
+        let on = self.state.toggle_noise(&guid);
+        vec![
+            Action::PersistNoiseGuids,
+            Action::ShowToast(
+                if on {
+                    "Marked as noise"
+                } else {
+                    "Unmarked noise"
+                }
+                .into(),
+            ),
         ]
     }
 
@@ -1799,11 +2056,8 @@ impl GuiApp {
             return;
         }
         self.search_fired_query = Some(q.clone());
-        self.state.message_search.generation = self
-            .state
-            .message_search
-            .generation
-            .saturating_add(1);
+        self.state.message_search.generation =
+            self.state.message_search.generation.saturating_add(1);
         self.state.message_search.loading = true;
         self.state.message_search.error = None;
         let generation = self.state.message_search.generation;
@@ -1914,7 +2168,18 @@ impl GuiApp {
     }
 }
 
-fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
+impl GuiApp {
+    fn spawn_agent_pending_fetch(&self) {
+        let client = self.bridge.client.clone();
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let result = client.agent_pending().await.map_err(|e| e.to_string());
+            let _ = tx.send(Inbox::AgentPending(result));
+        });
+    }
+}
+
+fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
     match msg.kind {
         AiKind::Analysis {
             generation,
@@ -1950,6 +2215,14 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg) {
                     let _ =
                         tm_shell::ai::merge_and_save_facts(&chat_guid, &analysis.facts, now_ms());
                     let _ = tm_shell::ai::merge_ai_user_facts(&analysis.user_facts, now_ms());
+                    if let Some(chat) = chats.iter().find(|c| c.guid == chat_guid) {
+                        tm_shell::state::maybe_queue_ready_reply(
+                            state,
+                            chat,
+                            &analysis.suggested_replies,
+                            now_ms(),
+                        );
+                    }
                 }
                 Err(err) => state.ai.error = Some(err),
             }
@@ -2066,6 +2339,7 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
                 chat,
                 &state.chat_filter,
                 state.noise_filter,
+                &state.noise_guids,
             )
         })
         .map(|chat| ChatRow {
@@ -2077,6 +2351,7 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
             unread: 0,
             is_group: false,
             favorited: state.is_favorite(&chat.guid),
+            noise_marked: state.is_noise_marked(&chat.guid),
         })
         .collect();
     sort_chats_favorites_first(&mut rows);

@@ -21,7 +21,10 @@ the network layer (Tailscale/WireGuard) or by TLS in front of the server
 - Optional fields are omitted when absent. Clients MUST ignore unknown fields
   and unknown event types.
 - Authentication: `Authorization: Bearer <token>` on every endpoint except
-  `GET /v1/info` (minimal form) and `POST /v1/pair`.
+  `GET /v1/info` (minimal form), `GET /v1/capabilities` (public form),
+  `GET /v1/help`, `GET /v1/openapi.json`, and `POST /v1/pair`. A missing or
+  invalid token on `/v1/info` and `/v1/capabilities` is the public form, not
+  `401`. Other routes return `401 unauthorized`.
 - Errors: non-2xx responses carry
   `{"error":{"code":"<code>","message":"<text>","retry_after_ms":<optional>}}`.
 
@@ -81,9 +84,9 @@ chat GUIDs start with `any;` (`any;-;<handle>` direct, `any;+;chat…` group).
 }
 ```
 v1 servers render attachment-only messages with `kind:"attachment"` and an empty
-`text`; clients SHOULD show a placeholder such as `[Attachment]`. `attachments`
-metadata is informational; there is no download endpoint in v1. `reactions` MAY
-be empty in v1.
+`text`; clients SHOULD show a placeholder such as `[Attachment]`. Download the
+bytes with `GET /v1/attachments/{id}`. `reactions` MAY be empty in v1; sending
+a reaction is not implemented.
 
 ### Event
 Every event is `{"seq": <int>, "ts_ms": <int>, "type": "<type>", …payload}`.
@@ -114,12 +117,15 @@ Returns `name`, `server_id`, `version`, `protocol`, `pairing_open`, and
 `send.text`, `sync.longpoll`, `pairing`), `epoch` and `head`. Clients use the
 minimal form to verify a server before pairing. `ready` is false while the
 initial chat.db scan is still filling the cache. `GET /v1/info` stays
-available either way.
+available either way. Feature flags, token scopes, and limits are
+`GET /v1/capabilities`. A public agent cookbook is `GET /v1/help`.
 
 ### `POST /v1/pair` (no auth)
-Body `{"code":"K7QX-92MF","device_name":"beast-pc-linux"}`. Codes are 8 chars of
-the Crockford base32 alphabet shown as `XXXX-XXXX`, case-insensitive, single
-use, valid 10 minutes. The server rate-limits failures (429 +
+Body `{"code":"K7QX-92MF","device_name":"beast-pc-linux","full_trust":false}`.
+Optional `full_trust` defaults to `false` (agent scopes: `read`, `search`,
+`send_pending`). `true` stores full trust for personal `tm connect`. Codes are
+8 chars of the Crockford base32 alphabet shown as `XXXX-XXXX`, case-insensitive,
+single use, valid 10 minutes. The server rate-limits failures (429 +
 `retry_after_ms`). Success returns
 `{"token":"tm_…","device_id":"…","server_id":"…","server_name":"…"}`. The token
 is shown only once and stored hashed on the server.
@@ -186,13 +192,72 @@ after that send created the chat is still the same body. `text`, `chat_guid`,
 Progress is observable through `outbox.update` events in `/v1/sync` or by
 `GET /v1/outbox/{client_id}`. The resulting message arrives as a
 `message.upsert` with `client_id` set.
-Limits: `text` ≤ 16 KiB, non-empty.
+Limits: `text` ≤ 16 KiB. `text` must be non-empty unless `attachment_id`
+(from `POST /v1/attachments`) is set; then `text` may be empty.
 
 ### `GET /v1/outbox/{client_id}`
 Current OutboxItem, or `404`.
 
-### Reserved (return `501 not_implemented` in v1)
-`GET /v1/attachments/{id}`, `GET /v1/search?q=`, `POST /v1/chats/{guid}/read`.
+### `GET /v1/search?q=&limit=`
+Authenticated. Substring/fuzzy search across cached message text. An empty or
+omitted `q` returns `hits: []`. `limit` is 1..=100 (default 50). Response
+`{"query","hits":[{"chat_guid","message_guid","sent_ms","chat_title","snippet","score"}]}`.
+Until `ready` is true this endpoint returns `503 unavailable`.
+
+### `POST /v1/attachments`
+Authenticated. Body is the raw file (max 25 MiB). Optional header
+`X-Filename` (default `upload.bin`). Success is `200`
+`{"id","name","size"}`. Send the file with `POST /v1/messages` and
+`attachment_id` set to `id`. Empty body or a larger file is `400`.
+
+### `GET /v1/attachments/{id}`
+Authenticated. Streams the file (`Content-Type` from Messages, or
+`application/octet-stream`, and `Content-Disposition: attachment`). Optional
+query `message=<message guid>` resolves a stale id from that message's current
+attachment rows. An unknown id, a missing file, or a path outside the
+attachments root is `404`. Unreadable chat.db is `503`.
+
+### `GET /v1/capabilities`
+No auth required for the public form: `protocol`, `name`, `server_id`,
+`pairing_open`, `authenticated: false`, and `features`. A valid token sets
+`authenticated: true` and adds `scopes`, the same `features` map, `limits`,
+and `cli`.
+
+`features` (public and authenticated; false means not implemented):
+`send.text`, `send.attachment`, `sync.longpoll`, `search`, `attachments`,
+`pairing`, and `agent.pending_send` are true. `mark_read` and `reactions.send`
+are false.
+
+`scopes` come from the device token. A missing or empty list (devices paired
+before per-token scopes) is full trust: `read`, `search`, `send`,
+`send_attachment`, `device_admin`, `send_pending`. Agent pairing can be
+limited to `read`, `search`, and `send_pending`. `send_pending` covers
+`require_approval` sends and the `/v1/agent/pending/*` approve/reject routes.
+
+`limits`: `text_bytes` 16384, `attachment_bytes` 26214400 (25 MiB),
+`search_limit_max` 100. `cli`: `binary` `tm`, `capabilities_command`
+`tm capabilities --json`.
+
+A missing or invalid token is the public form, not `401`.
+
+### `GET /v1/help`
+No auth. Static JSON cookbook: `title`, `auth` (header placeholder `tm_…`,
+config path `~/.config/tm/config.toml`, env `TM_SERVER`, `TM_TOKEN`,
+`TM_CONFIG_DIR`, `TM_DATA_DIR`), `prefer` `"cli"`, a `cli` note, `http`
+entries (`method`, `path`, `summary`, `example` using `$TM_SERVER` and
+`$TM_TOKEN`), `workflows` (`answer_question_about_a_thread`, and `send` with
+`careful: true`), `safety` (`never_print_token`, `prefer_not_silent_send`),
+`exit_codes`, and `openapi` (`/v1/openapi.json`). The body never contains a
+real token.
+
+### Agent pending sends
+`POST /v1/messages` accepts optional `require_approval: true`. The outbox item
+stays `agent_pending` until a human Approves in tm / tm-gui or the client calls
+`POST /v1/agent/pending/{client_id}/approve` (queued) or `…/reject` (failed).
+`GET /v1/agent/pending` lists pending items. Prefer `tm send --pending`.
+
+### Reserved (return `501 not_implemented`)
+`POST /v1/chats/{guid}/read`.
 
 ## 4. Client algorithm (reference)
 

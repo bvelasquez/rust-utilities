@@ -67,9 +67,7 @@ fn summary_text(strip: &AiStripView) -> String {
 
 /// True when the strip is showing model commentary (not hint/error/placeholder).
 fn is_commentary(strip: &AiStripView) -> bool {
-    strip.setup_hint.is_none()
-        && strip.error.is_none()
-        && !strip.summary.is_empty()
+    strip.setup_hint.is_none() && strip.error.is_none() && !strip.summary.is_empty()
 }
 
 /// Split commentary into discrete beats and prefix each with `* `.
@@ -100,10 +98,7 @@ fn format_summary_beats(raw: &str) -> Vec<String> {
     if beats.is_empty() {
         return vec![];
     }
-    beats
-        .into_iter()
-        .map(|b| format!("* {b}"))
-        .collect()
+    beats.into_iter().map(|b| format!("* {b}")).collect()
 }
 
 fn strip_leading_bullet(s: &str) -> &str {
@@ -139,10 +134,7 @@ fn split_sentences(s: &str) -> Vec<String> {
         let trimmed = rest.trim_start();
         let at_end = trimmed.is_empty();
         // Require whitespace after the stop, then a capital / digit (avoids "U.S.").
-        let looks_new = rest
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_whitespace())
+        let looks_new = rest.chars().next().is_some_and(|ch| ch.is_whitespace())
             && trimmed
                 .chars()
                 .next()
@@ -253,7 +245,13 @@ fn layout_chip_rows(replies: &[String], width: u16) -> Vec<Vec<(usize, String)>>
     rows
 }
 
-pub fn draw_ai_strip(frame: &mut Frame, vm: &ViewModel, strip: &AiStripView, area: Rect, theme: &Theme) {
+pub fn draw_ai_strip(
+    frame: &mut Frame,
+    vm: &ViewModel,
+    strip: &AiStripView,
+    area: Rect,
+    theme: &Theme,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -388,7 +386,11 @@ pub fn chip_at(strip: &AiStripView, strip_area: Rect, column: u16, row: u16) -> 
     let first_chip_y = strip_area
         .y
         .saturating_add(strip_area.height.saturating_sub(1 + chip_h));
-    if row < first_chip_y || row >= strip_area.y.saturating_add(strip_area.height.saturating_sub(1))
+    if row < first_chip_y
+        || row
+            >= strip_area
+                .y
+                .saturating_add(strip_area.height.saturating_sub(1))
     {
         return None;
     }
@@ -471,7 +473,9 @@ mod tests {
     #[test]
     fn glued_sentences_become_separate_beats() {
         let strip = AiStripView {
-            summary: "Extender reboot fixed the dropouts. Open question is whether to keep the old AP.".into(),
+            summary:
+                "Extender reboot fixed the dropouts. Open question is whether to keep the old AP."
+                    .into(),
             ..Default::default()
         };
         let lines = wrapped_summary(&strip, 100);

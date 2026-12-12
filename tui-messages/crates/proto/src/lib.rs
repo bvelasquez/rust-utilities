@@ -20,8 +20,9 @@ pub mod model;
 pub mod pair;
 
 pub use api::{
-    ChatsPage, Info, MessagesPage, SearchHit, SearchPage, SendRequest, SyncQuery, SyncResponse,
-    DEFAULT_SYNC_LIMIT, MAX_ATTACHMENT_BYTES, MAX_SYNC_LIMIT, MAX_TEXT_BYTES, MAX_WAIT_SECS,
+    Capabilities, CapabilityLimits, ChatsPage, CliHint, FeatureFlags, Info, MessagesPage,
+    SearchHit, SearchPage, SendRequest, SyncQuery, SyncResponse, DEFAULT_SYNC_LIMIT,
+    MAX_ATTACHMENT_BYTES, MAX_SEARCH_LIMIT, MAX_SYNC_LIMIT, MAX_TEXT_BYTES, MAX_WAIT_SECS,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use events::{Event, EventData, OutboxItem, OutboxState};
@@ -45,20 +46,55 @@ pub const MDNS_SERVICE_TYPE: &str = "_tmd._tcp.local.";
 /// Prefix of device bearer tokens (`tm_` + base64url of 32 random bytes).
 pub const TOKEN_PREFIX: &str = "tm_";
 
-/// Capability strings reported in [`Info::capabilities`].
+/// Capability strings reported in [`Info::capabilities`] and keys of
+/// [`FeatureFlags`] on `GET /v1/capabilities`.
 pub mod capabilities {
     /// Server can send text messages (`POST /v1/messages`).
     pub const SEND_TEXT: &str = "send.text";
+    /// Server can send a staged file (`POST /v1/attachments` then `attachment_id`).
+    pub const SEND_ATTACHMENT: &str = "send.attachment";
     /// `GET /v1/sync?wait=` long-polls.
     pub const SYNC_LONGPOLL: &str = "sync.longpoll";
     /// Device pairing (`POST /v1/pair`).
     pub const PAIRING: &str = "pairing";
-    /// Reserved, not implemented in v1.
+    /// Attachment download and staging (`GET`/`POST /v1/attachments`).
     pub const ATTACHMENTS: &str = "attachments";
-    /// Reserved, not implemented in v1.
+    /// Reactions appear on messages. Sending one is [`REACTIONS_SEND`], which is false.
     pub const REACTIONS: &str = "reactions";
+    /// Sending a tapback. Not implemented.
+    pub const REACTIONS_SEND: &str = "reactions.send";
     /// Cross-chat message search (`GET /v1/search`).
     pub const SEARCH: &str = "search";
-    /// Reserved, not implemented in v1.
+    /// Mark a chat read. Not implemented (`POST /v1/chats/{guid}/read` is 501).
     pub const MARK_READ: &str = "mark_read";
+    /// Queue a send for human approval (`require_approval`, then approve/reject).
+    pub const AGENT_PENDING_SEND: &str = "agent.pending_send";
+
+    /// Token scopes on an authenticated `GET /v1/capabilities` document.
+    ///
+    /// The auth store records scopes per device. A missing or empty list is
+    /// full trust ([`FULL_TRUST_SCOPES`]), which is what devices paired before
+    /// scoping received.
+    pub mod scope {
+        pub const READ: &str = "read";
+        pub const SEARCH: &str = "search";
+        pub const SEND: &str = "send";
+        pub const SEND_ATTACHMENT: &str = "send_attachment";
+        pub const DEVICE_ADMIN: &str = "device_admin";
+        /// Queue a send that waits for human approval (`agent.pending_send`).
+        pub const SEND_PENDING: &str = "send_pending";
+    }
+
+    /// Scopes for interactive human clients (tm / tm-gui).
+    pub const FULL_TRUST_SCOPES: &[&str] = &[
+        scope::READ,
+        scope::SEARCH,
+        scope::SEND,
+        scope::SEND_ATTACHMENT,
+        scope::DEVICE_ADMIN,
+        scope::SEND_PENDING,
+    ];
+
+    /// Default scopes for agent-style pairing (queue-only send).
+    pub const AGENT_SCOPES: &[&str] = &[scope::READ, scope::SEARCH, scope::SEND_PENDING];
 }

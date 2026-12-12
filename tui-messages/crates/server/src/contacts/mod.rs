@@ -123,8 +123,7 @@ fn prefer_name(
         }
         std::collections::hash_map::Entry::Occupied(mut e) => {
             let (old_score, old_name) = e.get();
-            let better = score > *old_score
-                || (score == *old_score && name.len() > old_name.len());
+            let better = score > *old_score || (score == *old_score && name.len() > old_name.len());
             if better {
                 e.insert((score, name));
             }
@@ -180,7 +179,10 @@ fn load_map_from_disk() -> HashMap<String, String> {
             }
         }
     }
-    ranked.into_iter().map(|(k, (_score, name))| (k, name)).collect()
+    ranked
+        .into_iter()
+        .map(|(k, (_score, name))| (k, name))
+        .collect()
 }
 
 /// Thread-safe contacts map; never panics on load failure.

@@ -8,7 +8,7 @@ use axum::{
     body::Body,
     extract::{
         rejection::{JsonRejection, QueryRejection},
-        Path, Query, Request, State,
+        Extension, Path, Query, Request, State,
     },
     http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
@@ -17,20 +17,22 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use tm_proto::{
-    capabilities, ChatsPage, DevicesResponse, Info, MessagesPage, OutboxItem, OutboxState,
-    PairRequest, SearchPage, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
+    capabilities, Capabilities, ChatsPage, DevicesResponse, Info, MessagesPage, OutboxItem,
+    OutboxState, PairRequest, SearchPage, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
 };
 use tokio_util::io::ReaderStream;
 
+use crate::auth::{device_has_any_scope, device_has_scope};
 use crate::chatdb::ChatDb;
 use crate::store::{OutboxCreate, Store, INGEST_WATERMARK_META};
+use tm_proto::capabilities::scope;
 
 use super::error::ApiErrorResponse;
 use super::middleware::current_device;
 use super::state::ApiState;
 use super::util::{
-    self, auth_call, bad_request, client_key, conflict, not_found, not_implemented, store_call,
-    unauthorized, unavailable,
+    self, auth_call, bad_request, client_key, conflict, forbidden, not_found, not_implemented,
+    store_call, unauthorized, unavailable,
 };
 
 const DEFAULT_CHATS_LIMIT: u32 = 100;
@@ -50,7 +52,13 @@ fn messages_limit(limit: Option<u32>) -> usize {
         .clamp(1, MAX_MESSAGES_LIMIT) as usize
 }
 
-async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResponse> {
+struct ServerIdentity {
+    name: String,
+    server_id: String,
+    pairing_open: bool,
+}
+
+async fn server_identity(state: &ApiState) -> Result<ServerIdentity, ApiErrorResponse> {
     let name = {
         let a = state.auth.clone();
         auth_call(a, |auth| Ok(auth.server_name())).await?
@@ -63,13 +71,37 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
         let a = state.auth.clone();
         auth_call(a, |auth| Ok(auth.pairing_open())).await?
     };
-    let ready = cache_ready(state).await?;
-    let mut info = Info {
+    Ok(ServerIdentity {
         name,
         server_id,
+        pairing_open,
+    })
+}
+
+/// Missing or invalid bearer tokens are unauthenticated, not 401.
+/// `/v1/info` uses this so a stale token still returns the public document.
+async fn presented_token_ok_headers(
+    state: &ApiState,
+    headers: &axum::http::HeaderMap,
+) -> Result<bool, ApiErrorResponse> {
+    let Some(token) = util::bearer_token(headers) else {
+        return Ok(false);
+    };
+    let auth = state.auth.clone();
+    tokio::task::spawn_blocking(move || auth.authenticate(&token).is_some())
+        .await
+        .map_err(ApiErrorResponse::spawn_join)
+}
+
+async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResponse> {
+    let id = server_identity(state).await?;
+    let ready = cache_ready(state).await?;
+    let mut info = Info {
+        name: id.name,
+        server_id: id.server_id,
         version: state.version.to_string(),
         protocol: PROTOCOL_VERSION,
-        pairing_open,
+        pairing_open: id.pairing_open,
         ready,
         capabilities: vec![],
         epoch: None,
@@ -94,18 +126,56 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
 
 pub async fn get_info(
     State(state): State<ApiState>,
-    req: Request,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<Info>, ApiErrorResponse> {
-    let authed = if let Some(token) = util::bearer_token(req.headers()) {
-        let auth = state.auth.clone();
-        let ok = tokio::task::spawn_blocking(move || auth.authenticate(&token).is_some())
-            .await
-            .map_err(ApiErrorResponse::spawn_join)?;
-        ok
-    } else {
-        false
-    };
+    let authed = presented_token_ok_headers(&state, &headers).await?;
     Ok(Json(build_info(&state, authed).await?))
+}
+
+/// `GET /v1/capabilities`. Public without a valid token; a valid token adds
+/// full-trust scopes, limits, and the CLI hint. See [`Capabilities`].
+pub async fn get_capabilities(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    authed_device: Option<Extension<tm_proto::Device>>,
+) -> Result<Json<Capabilities>, ApiErrorResponse> {
+    let device = if let Some(Extension(d)) = authed_device {
+        Some(d)
+    } else {
+        presented_device_from_headers(&state, &headers).await?
+    };
+    let id = server_identity(&state).await?;
+    // Existing devices with no stored scopes are full trust. A token that
+    // carries scopes (including agent pairing) keeps that list.
+    let scopes = device.map(|d| {
+        d.scopes.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+            capabilities::FULL_TRUST_SCOPES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        })
+    });
+    Ok(Json(Capabilities::from_auth(
+        id.name,
+        id.server_id,
+        id.pairing_open,
+        scopes,
+    )))
+}
+
+async fn presented_device_from_headers(
+    state: &ApiState,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<tm_proto::Device>, ApiErrorResponse> {
+    let Some(token) = util::bearer_token(headers) else {
+        return Ok(None);
+    };
+    let auth = state.auth.clone();
+    Ok(
+        tokio::task::spawn_blocking(move || auth.authenticate(&token))
+            .await
+            .map_err(ApiErrorResponse::spawn_join)?,
+    )
 }
 
 pub async fn post_pair(
@@ -121,7 +191,8 @@ pub async fn post_pair(
     let auth = state.auth.clone();
     let code = body.code;
     let device_name = body.device_name;
-    tokio::task::spawn_blocking(move || auth.redeem(&client_key, &code, &device_name))
+    let full_trust = body.full_trust;
+    tokio::task::spawn_blocking(move || auth.redeem(&client_key, &code, &device_name, full_trust))
         .await
         .map_err(ApiErrorResponse::spawn_join)?
         .map(Json)
@@ -439,11 +510,20 @@ fn same_requested_send(
 }
 
 pub async fn post_messages(
+    Extension(device): Extension<tm_proto::Device>,
     State(state): State<ApiState>,
     body: Result<Json<SendRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiErrorResponse> {
     let Json(req) = body.map_err(|_| bad_request("invalid json body"))?;
     req.validate().map_err(ApiErrorResponse)?;
+    let device = &device;
+    if req.require_approval {
+        if !device_has_any_scope(device, &[scope::SEND_PENDING, scope::SEND]) {
+            return Err(forbidden("token lacks send_pending scope"));
+        }
+    } else if !device_has_scope(device, scope::SEND) {
+        return Err(forbidden("token lacks send scope"));
+    }
 
     let requested_chat = requested_target(&req.chat_guid);
     let requested_to = requested_target(&req.to);
@@ -487,12 +567,17 @@ pub async fn post_messages(
     } else {
         req.text.clone()
     };
+    let initial_state = if req.require_approval {
+        OutboxState::AgentPending
+    } else {
+        OutboxState::Queued
+    };
     let item = OutboxItem {
         client_id: req.client_id.clone(),
         chat_guid: stored_chat,
         to: requested_to.clone(),
         text,
-        state: OutboxState::Queued,
+        state: initial_state,
         message_guid: None,
         error: None,
         attachment_path,
@@ -506,7 +591,9 @@ pub async fn post_messages(
 
     match created {
         OutboxCreate::Created(out) => {
-            send.enqueue(out.client_id.clone());
+            if out.state == OutboxState::Queued {
+                send.enqueue(out.client_id.clone());
+            }
             Ok((StatusCode::ACCEPTED, Json(out)))
         }
         OutboxCreate::Existing(existing) => {
@@ -517,6 +604,64 @@ pub async fn post_messages(
             }
         }
     }
+}
+
+/// List outbox items waiting for human approval.
+pub async fn list_agent_pending(
+    State(state): State<ApiState>,
+) -> Result<Json<serde_json::Value>, ApiErrorResponse> {
+    let store = Arc::clone(&state.store);
+    let pending = store_call(store, |s| s.outbox_agent_pending()).await?;
+    Ok(Json(serde_json::json!({ "pending": pending })))
+}
+
+pub async fn approve_agent_pending(
+    State(state): State<ApiState>,
+    Path(client_id): Path<String>,
+) -> Result<Json<OutboxItem>, ApiErrorResponse> {
+    let store = Arc::clone(&state.store);
+    let cid = client_id.clone();
+    let item = store_call(store.clone(), move |s| s.outbox_get(&cid)).await?;
+    let Some(item) = item else {
+        return Err(not_found("outbox item not found"));
+    };
+    if item.state != OutboxState::AgentPending {
+        return Err(conflict("outbox item is not agent_pending"));
+    }
+    let store = Arc::clone(&state.store);
+    let cid = client_id.clone();
+    store_call(store, move |s| {
+        s.outbox_set_state(&cid, OutboxState::Queued, None, None)
+    })
+    .await?;
+    state.send.enqueue(client_id.clone());
+    let store = Arc::clone(&state.store);
+    let item = store_call(store, move |s| s.outbox_get(&client_id)).await?;
+    Ok(Json(item.expect("just updated")))
+}
+
+pub async fn reject_agent_pending(
+    State(state): State<ApiState>,
+    Path(client_id): Path<String>,
+) -> Result<Json<OutboxItem>, ApiErrorResponse> {
+    let store = Arc::clone(&state.store);
+    let cid = client_id.clone();
+    let item = store_call(store.clone(), move |s| s.outbox_get(&cid)).await?;
+    let Some(item) = item else {
+        return Err(not_found("outbox item not found"));
+    };
+    if item.state != OutboxState::AgentPending {
+        return Err(conflict("outbox item is not agent_pending"));
+    }
+    let store = Arc::clone(&state.store);
+    let cid = client_id.clone();
+    store_call(store, move |s| {
+        s.outbox_set_state(&cid, OutboxState::Failed, None, Some("rejected by human"))
+    })
+    .await?;
+    let store = Arc::clone(&state.store);
+    let item = store_call(store, move |s| s.outbox_get(&client_id)).await?;
+    Ok(Json(item.expect("just updated")))
 }
 
 pub async fn get_outbox(
@@ -558,11 +703,10 @@ pub async fn get_search(
     let limit = super::search::clamp_limit(q.limit);
     let store = Arc::clone(&state.store);
     let q_for_search = query.clone();
-    let hits =
-        store_call(store, move |s| {
-            super::search::search_store(s.as_ref(), &q_for_search, limit)
-        })
-        .await?;
+    let hits = store_call(store, move |s| {
+        super::search::search_store(s.as_ref(), &q_for_search, limit)
+    })
+    .await?;
     Ok(Json(SearchPage { query, hits }))
 }
 
@@ -675,9 +819,8 @@ pub async fn get_attachment(
     let chat_db_path = state.chat_db_path.clone();
     let jail = state.attachments_root.clone();
     let row = tokio::task::spawn_blocking(move || -> Result<_, ApiErrorResponse> {
-        let db = ChatDb::open(&chat_db_path).map_err(|_| {
-            unavailable("Messages database not readable (grant Full Disk Access)")
-        })?;
+        let db = ChatDb::open(&chat_db_path)
+            .map_err(|_| unavailable("Messages database not readable (grant Full Disk Access)"))?;
         if let Some(row) = db
             .attachment_by_guid(&id)
             .map_err(|_| unavailable("failed to query attachment"))?
@@ -722,30 +865,33 @@ pub async fn get_attachment(
     let name = row
         .transfer_name
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "attachment".into());
     let disp = format!("attachment; filename=\"{}\"", sanitize_filename(&name));
 
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        HeaderValue::from_str(&mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&disp).unwrap_or_else(|_| {
-            HeaderValue::from_static("attachment; filename=\"attachment\"")
-        }),
+        HeaderValue::from_str(&disp)
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"attachment\"")),
     );
     Ok((StatusCode::OK, headers, body))
 }
 
 fn sanitize_filename(name: &str) -> String {
     name.chars()
-        .map(|c| if matches!(c, '"' | '/' | '\\' | '\0') { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '"' | '/' | '\\' | '\0') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -773,17 +919,15 @@ fn resolve_attachment_for_message(
             a.mime_type
                 .as_deref()
                 .is_some_and(|m| m.starts_with("image/"))
-                || a.transfer_name
-                    .as_deref()
-                    .is_some_and(|n| {
-                        let n = n.to_ascii_lowercase();
-                        n.ends_with(".png")
-                            || n.ends_with(".jpg")
-                            || n.ends_with(".jpeg")
-                            || n.ends_with(".heic")
-                            || n.ends_with(".gif")
-                            || n.ends_with(".webp")
-                    })
+                || a.transfer_name.as_deref().is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.ends_with(".png")
+                        || n.ends_with(".jpg")
+                        || n.ends_with(".jpeg")
+                        || n.ends_with(".heic")
+                        || n.ends_with(".gif")
+                        || n.ends_with(".webp")
+                })
         })
         .or_else(|| atts.first())
         .cloned();

@@ -322,6 +322,12 @@ fn draw_row(
         String::new()
     };
     let star_w = star.chars().count() as u16;
+    let noise = if chat.noise_marked {
+        "# ".to_string()
+    } else {
+        String::new()
+    };
+    let noise_w = noise.chars().count() as u16;
 
     let mut title = chat.title.clone();
     if chat.is_group {
@@ -330,7 +336,7 @@ fn draw_row(
     }
 
     let title_max = text_w
-        .saturating_sub(time_w + 2 + badge_w + star_w)
+        .saturating_sub(time_w + 2 + badge_w + star_w + noise_w)
         .saturating_sub(1);
     let title_show = truncate_ellipsis(&title, title_max);
 
@@ -353,11 +359,20 @@ fn draw_row(
 
     let mut line1 = Vec::new();
     if chat.favorited {
-        line1.push(Span::styled(star, theme.style_favorite().bg(if selected {
-            theme.surface
-        } else {
-            theme.bg
-        })));
+        line1.push(Span::styled(
+            star,
+            theme
+                .style_favorite()
+                .bg(if selected { theme.surface } else { theme.bg }),
+        ));
+    }
+    if chat.noise_marked {
+        line1.push(Span::styled(
+            noise,
+            theme
+                .style_warn()
+                .bg(if selected { theme.surface } else { theme.bg }),
+        ));
     }
     line1.push(Span::styled(title_show, title_style));
     line1.push(Span::raw(" "));

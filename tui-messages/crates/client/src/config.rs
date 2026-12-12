@@ -88,6 +88,9 @@ pub struct Config {
     /// Chat GUIDs pinned to the top of the list (client-local).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub favorite_guids: Vec<String>,
+    /// Chat GUIDs manually marked as noise (client-local; unioned with OTP heuristics).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub noise_guids: Vec<String>,
     /// Optional OpenAI-compatible AI assistant settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiConfig>,
@@ -210,7 +213,9 @@ impl AiConfig {
         if self.api_key.as_ref().is_some_and(|s| !s.is_empty()) {
             return true;
         }
-        self.api_key_cmd.as_ref().is_some_and(|s| !s.trim().is_empty())
+        self.api_key_cmd
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty())
     }
 
     pub fn effective_base_url(&self) -> String {
@@ -309,6 +314,7 @@ impl Config {
                     font_size: None,
                     noise_filter: NoiseFilterMode::default(),
                     favorite_guids: Vec::new(),
+                    noise_guids: Vec::new(),
                     ai: None,
                 });
             }
@@ -415,7 +421,13 @@ impl Config {
         }
         lines.push(format!("noise_filter = {}", self.noise_filter.as_str()));
         if !self.favorite_guids.is_empty() {
-            lines.push(format!("favorite_guids = {} chats", self.favorite_guids.len()));
+            lines.push(format!(
+                "favorite_guids = {} chats",
+                self.favorite_guids.len()
+            ));
+        }
+        if !self.noise_guids.is_empty() {
+            lines.push(format!("noise_guids = {} chats", self.noise_guids.len()));
         }
         if self.token.is_some() || self.token_cmd.is_some() {
             if let Some(t) = &self.token {
@@ -456,6 +468,21 @@ impl Config {
             false
         } else {
             self.favorite_guids.push(guid.to_string());
+            true
+        }
+    }
+
+    pub fn is_noise_marked(&self, guid: &str) -> bool {
+        self.noise_guids.iter().any(|g| g == guid)
+    }
+
+    /// Returns true if the chat is now marked as noise.
+    pub fn toggle_noise(&mut self, guid: &str) -> bool {
+        if let Some(pos) = self.noise_guids.iter().position(|g| g == guid) {
+            self.noise_guids.remove(pos);
+            false
+        } else {
+            self.noise_guids.push(guid.to_string());
             true
         }
     }

@@ -18,6 +18,10 @@ pub struct PairRequest {
     pub code: String,
     /// Label for this device, shown in `tmd devices`.
     pub device_name: String,
+    /// When true, the device receives [`crate::capabilities::FULL_TRUST_SCOPES`].
+    /// Default false (read + search + send_pending only).
+    #[serde(default)]
+    pub full_trust: bool,
 }
 
 /// `POST /v1/pair` response.
@@ -40,6 +44,9 @@ pub struct Device {
     /// True for the device making the request.
     #[serde(default)]
     pub current: bool,
+    /// Token scopes when known (authenticated handlers only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
 }
 
 /// `GET /v1/devices` response.

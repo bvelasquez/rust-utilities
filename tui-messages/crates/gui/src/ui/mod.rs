@@ -1,10 +1,12 @@
 mod chat_list;
 mod helpers;
+mod operate_strip;
 mod overlays;
 mod status;
 mod thread;
 
 pub use chat_list::show_chat_list;
+pub use operate_strip::show_operate_strip;
 pub use overlays::show_overlays;
 pub use status::show_status;
 pub use thread::{activate_feel_mode, queue_send, show_thread, toggle_ai_strip};

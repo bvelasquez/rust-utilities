@@ -24,8 +24,13 @@ Ctrl+F             search messages (server, fuzzy)
 f                  favorite the selection
 Shift+F            recipient (Them) facts for this chat
 Shift+D            Me dossier — your facts only (add / copy / delete)
+Shift+T / Tone     writing-voice profile (mined from typed sends)
+Shift+U / Needs You who is waiting, cold threads, noise parked
+Shift+A            agent sends waiting for Approve
+Shift+N / Noise    mark or unmark this chat as noise
 Shift+P            photos shared in this chat (toggle All inside)
-n                  cycle noise filter (all / hide / only)
+n / People btn     cycle noise filter (all / people / noise-only)
+[ ]                cycle Ready Replies · Ctrl/Cmd+Y use · Ctrl/Cmd+X discard
 a                  brief AI strip (analyze when turning on)
 e                  feel / direction reading
 1–3                fill AI reply suggestion
@@ -88,7 +93,11 @@ pub fn show_overlays(
                     .first()
                     .map(|e| format!("Photos · {}", e.chat_title))
                     .or_else(|| {
-                        state.album.chat_guid.as_ref().map(|_| "Photos · this chat".into())
+                        state
+                            .album
+                            .chat_guid
+                            .as_ref()
+                            .map(|_| "Photos · this chat".into())
                     })
                     .unwrap_or_else(|| "Photos · this chat".into())
             } else {
@@ -98,11 +107,164 @@ pub fn show_overlays(
                 draw_album(ui, state, theme, textures, &mut actions);
             })
         }
+        OverlayState::NeedsYou { .. } => modal_card(ctx, "Needs You", theme, |ui| {
+            draw_needs_you(ui, state, chats, theme, &mut actions);
+        }),
+        OverlayState::AgentPending { .. } => modal_card(ctx, "Agent pending", theme, |ui| {
+            draw_agent_pending(ui, state, chats, theme, &mut actions);
+        }),
+        OverlayState::Tone => modal_card(ctx, "Tone profile", theme, |ui| {
+            draw_tone_editor(ui, theme, &mut actions);
+            keybind_footer(ui, "Esc closes", theme);
+        }),
     };
     if dismiss {
         state.overlay = None;
     }
     actions
+}
+
+const TONE_KEYS: &[&str] = tm_shell::ai::TONE_KEYS;
+
+fn draw_tone_editor(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
+    let profile = tm_shell::ai::load_tone();
+    ui.label(
+        RichText::new("Voice mined from your typed sends. Overrides shape AI suggestions.")
+            .size(13.5)
+            .color(theme.muted),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Samples: {}  ·  {}",
+                profile.sample_count,
+                if profile.mining_paused {
+                    "mining paused"
+                } else {
+                    "mining on"
+                }
+            ))
+            .color(theme.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("Backfill from cache")
+                .on_hover_text("Pull recent texts you sent from the local sync cache")
+                .clicked()
+            {
+                actions.push(Action::BackfillTone { limit: 40 });
+            }
+            if ui
+                .button(if profile.mining_paused {
+                    "Resume mining"
+                } else {
+                    "Pause mining"
+                })
+                .clicked()
+            {
+                let _ = tm_shell::ai::set_mining_paused(!profile.mining_paused);
+            }
+            if ui.button("Clear overrides").clicked() {
+                let _ = tm_shell::ai::clear_overrides();
+            }
+            if ui.button("Reset mined").clicked() {
+                let _ = tm_shell::ai::reset_mined();
+            }
+            if ui.button("Delete samples").clicked() {
+                let _ = tm_shell::ai::delete_samples();
+            }
+        });
+    });
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Dimensions (mined, unless an override is set)")
+            .strong()
+            .color(theme.text),
+    );
+    ui.add_space(4.0);
+    for key in TONE_KEYS {
+        let mined = tm_shell::ai::dimension_str(&profile.dimensions, key);
+        let over = tm_shell::ai::override_str(&profile.manual_overrides, key);
+        let line = if over.is_empty() {
+            if mined.is_empty() {
+                format!("{key}: —")
+            } else {
+                format!("{key}: {mined}")
+            }
+        } else {
+            format!("{key}: {over}  (override)")
+        };
+        ui.label(RichText::new(line).size(12.5).color(theme.text));
+    }
+    if !profile.examples.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Recent typed samples")
+                .strong()
+                .color(theme.text),
+        );
+        for sample in profile.examples.iter().rev().take(4) {
+            ui.label(
+                RichText::new(one_line(&sample.text, 96))
+                    .size(12.0)
+                    .color(theme.muted),
+            );
+        }
+    }
+    ui.add_space(8.0);
+    ui.label(RichText::new("Manual overrides").strong().color(theme.text));
+    ui.add_space(4.0);
+    let key_id = egui::Id::new("tone_override_key");
+    let draft_id = egui::Id::new("tone_override_draft");
+    let mut selected_key = ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_insert_with(key_id, || TONE_KEYS[0].to_string())
+            .clone()
+    });
+    let mut draft = ui
+        .ctx()
+        .data_mut(|d| d.get_temp_mut_or_insert_with(draft_id, String::new).clone());
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("tone-key")
+            .selected_text(&selected_key)
+            .show_ui(ui, |ui| {
+                for key in TONE_KEYS {
+                    if ui.selectable_label(selected_key == *key, *key).clicked() {
+                        selected_key = (*key).to_string();
+                    }
+                }
+            });
+        ui.add(
+            TextEdit::singleline(&mut draft)
+                .id(egui::Id::new("tone-override-value"))
+                .hint_text("Override value…")
+                .desired_width(280.0),
+        );
+        if ui.button("Set").clicked() {
+            let _ = tm_shell::ai::set_override(&selected_key, &draft);
+            draft.clear();
+        }
+    });
+    ui.ctx().data_mut(|d| {
+        *d.get_temp_mut_or_insert_with(key_id, || TONE_KEYS[0].to_string()) = selected_key;
+        *d.get_temp_mut_or_insert_with(draft_id, String::new) = draft;
+    });
+    ui.add_space(8.0);
+    let block = tm_shell::ai::tone_prompt_block();
+    ui.label(
+        RichText::new("Effective (for AI prompts)")
+            .strong()
+            .color(theme.text),
+    );
+    ui.add_space(4.0);
+    ScrollArea::vertical()
+        .id_salt("tone-effective")
+        .max_height(200.0)
+        .show(ui, |ui| {
+            for line in block.lines().filter(|l| !l.trim().is_empty()) {
+                ui.label(RichText::new(line.trim()).color(theme.muted).size(12.5));
+            }
+        });
 }
 
 fn draw_message_search(
@@ -152,7 +314,11 @@ fn draw_message_search(
                         hit.chat_title.clone()
                     };
                     let response = data_row(ui, ("search-hit", i), i == selected, theme, |ui| {
-                        ui.label(RichText::new(one_line(&title, 40)).strong().color(theme.text));
+                        ui.label(
+                            RichText::new(one_line(&title, 40))
+                                .strong()
+                                .color(theme.text),
+                        );
                         ui.label(
                             RichText::new(one_line(&hit.snippet, 72))
                                 .size(12.5)
@@ -230,9 +396,7 @@ fn draw_facts(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Ve
     let filtered: Vec<(usize, &tm_shell::ai::FactRecord)> = facts
         .iter()
         .enumerate()
-        .filter(|(_, f)| {
-            tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter)
-        })
+        .filter(|(_, f)| tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter))
         .map(|(i, f)| (i, f))
         .collect();
 
@@ -324,8 +488,7 @@ fn draw_facts(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Ve
                     ui.label(one_line(&fact.text, 160));
                 });
                 if response.clicked() {
-                    if let Some(OverlayState::Facts { selected: slot, .. }) =
-                        state.overlay.as_mut()
+                    if let Some(OverlayState::Facts { selected: slot, .. }) = state.overlay.as_mut()
                     {
                         *slot = row;
                     }
@@ -344,9 +507,7 @@ fn draw_dossier(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut 
     let filtered: Vec<(usize, &tm_shell::ai::DossierFact)> = facts
         .iter()
         .enumerate()
-        .filter(|(_, f)| {
-            tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter)
-        })
+        .filter(|(_, f)| tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter))
         .map(|(i, f)| (i, f))
         .collect();
 
@@ -583,11 +744,7 @@ fn draw_album(
                     state.album.lightbox = None;
                 }
                 let chat_only = state.album.chat_only;
-                let label = if chat_only {
-                    "This chat"
-                } else {
-                    "All chats"
-                };
+                let label = if chat_only { "This chat" } else { "All chats" };
                 if ui
                     .button(label)
                     .on_hover_text("This chat (default) vs every synced chat")
@@ -660,10 +817,8 @@ fn draw_album(
                         egui::vec2(ALBUM_THUMB, ALBUM_THUMB + 28.0),
                         egui::Sense::click(),
                     );
-                    let thumb_rect = egui::Rect::from_min_size(
-                        rect.min,
-                        egui::vec2(ALBUM_THUMB, ALBUM_THUMB),
-                    );
+                    let thumb_rect =
+                        egui::Rect::from_min_size(rect.min, egui::vec2(ALBUM_THUMB, ALBUM_THUMB));
                     let fill = if selected_cell {
                         theme.selected
                     } else if response.hovered() {
@@ -798,4 +953,173 @@ fn draw_album_lightbox(
             }
         }
     }
+}
+
+fn draw_agent_pending(
+    ui: &mut Ui,
+    state: &mut AppState,
+    chats: &[tm_proto::Chat],
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let selected = match state.overlay.as_ref() {
+        Some(OverlayState::AgentPending { selected, .. }) => *selected,
+        _ => 0,
+    };
+    if state.agent_pending.is_empty() {
+        ui.label(RichText::new("No agent sends waiting.").color(theme.text));
+        keybind_footer(ui, "Esc closes", theme);
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("agent-pending")
+        .max_height(360.0)
+        .show(ui, |ui| {
+            for (i, entry) in state.agent_pending.iter().enumerate() {
+                let label = chats
+                    .iter()
+                    .find(|c| Some(&c.guid) == entry.chat_guid.as_ref())
+                    .map(|c| c.name.as_str())
+                    .or(entry.to.as_deref())
+                    .unwrap_or("Conversation");
+                let preview = super::one_line(&entry.text, 100);
+                let sel = i == selected.min(state.agent_pending.len() - 1);
+                let row = ui.selectable_label(sel, format!("{label}: {preview}"));
+                if row.clicked() {
+                    if let Some(OverlayState::AgentPending { selected, .. }) =
+                        state.overlay.as_mut()
+                    {
+                        *selected = i;
+                    }
+                }
+                row.context_menu(|ui| {
+                    if ui.button("Approve").clicked() {
+                        actions.push(Action::ApproveAgentPending(entry.client_id.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Reject").clicked() {
+                        actions.push(Action::RejectAgentPending(entry.client_id.clone()));
+                        ui.close_menu();
+                    }
+                    if let Some(ref g) = entry.chat_guid {
+                        if ui.button("Open chat").clicked() {
+                            actions.push(Action::OpenChat(g.clone()));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+        });
+    ui.horizontal(|ui| {
+        if let Some(entry) = state.agent_pending.get(selected) {
+            if ui.button("Approve").clicked() {
+                actions.push(Action::ApproveAgentPending(entry.client_id.clone()));
+            }
+            if ui.button("Reject").clicked() {
+                actions.push(Action::RejectAgentPending(entry.client_id.clone()));
+            }
+            if let Some(ref g) = entry.chat_guid {
+                if ui.button("Open chat").clicked() {
+                    actions.push(Action::OpenChat(g.clone()));
+                }
+            }
+        }
+    });
+    keybind_footer(ui, "Approve/Reject · right-click menu · Esc closes", theme);
+}
+
+fn draw_needs_you(
+    ui: &mut Ui,
+    state: &mut AppState,
+    chats: &[tm_proto::Chat],
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let now = chrono::Utc::now().timestamp_millis();
+    let (filter, selected) = match state.overlay.as_ref() {
+        Some(OverlayState::NeedsYou { filter, selected }) => (filter.clone(), *selected),
+        _ => return,
+    };
+    let items =
+        tm_shell::state::needs_you::build_needs_you(chats, &state.noise_guids, now, |_| Vec::new());
+    let q = filter.trim().to_ascii_lowercase();
+    let rows: Vec<_> = items
+        .into_iter()
+        .filter(|i| !state.needs_you_handled.iter().any(|g| g == &i.chat_guid))
+        .filter(|i| {
+            q.is_empty()
+                || i.title.to_ascii_lowercase().contains(&q)
+                || i.beat.to_ascii_lowercase().contains(&q)
+                || i.kind.label().to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Filter").small().color(theme.muted));
+        let mut f = filter;
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut f)
+                    .desired_width(220.0)
+                    .hint_text("name or beat"),
+            )
+            .changed()
+        {
+            if let Some(OverlayState::NeedsYou {
+                filter, selected, ..
+            }) = state.overlay.as_mut()
+            {
+                *filter = f;
+                *selected = 0;
+            }
+        }
+    });
+    ui.add_space(6.0);
+
+    if rows.is_empty() {
+        ui.label(
+            RichText::new("Nothing waiting — you're clear.")
+                .size(14.0)
+                .color(theme.text),
+        );
+        keybind_footer(ui, "Esc closes · Shift+U opens", theme);
+        return;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("needs-you")
+        .max_height(360.0)
+        .show(ui, |ui| {
+            for (i, row) in rows.iter().enumerate() {
+                let sel = i == selected.min(rows.len() - 1);
+                let response = ui.selectable_label(
+                    sel,
+                    format!(
+                        "{:<14}  {}  ·  {}  ·  {}",
+                        row.kind.label(),
+                        row.title,
+                        row.age_label,
+                        row.beat
+                    ),
+                );
+                if response.clicked() {
+                    if let Some(OverlayState::NeedsYou { selected, .. }) = state.overlay.as_mut() {
+                        *selected = i;
+                    }
+                    actions.push(Action::OpenChat(row.chat_guid.clone()));
+                    state.overlay = None;
+                }
+                response.context_menu(|ui| {
+                    if ui.button("Mark handled").clicked() {
+                        actions.push(Action::MarkNeedsYouHandled(row.chat_guid.clone()));
+                        ui.close_menu();
+                    }
+                });
+            }
+        });
+    keybind_footer(
+        ui,
+        "Click to open · right-click mark handled · Esc closes",
+        theme,
+    );
 }

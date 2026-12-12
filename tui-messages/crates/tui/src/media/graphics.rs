@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::Frame;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::StatefulProtocol;
-use ratatui_image::{StatefulImage, Resize};
+use ratatui_image::{Resize, StatefulImage};
 
 pub struct GraphicsHost {
     picker: Picker,
@@ -110,4 +110,3 @@ impl GraphicsHost {
         }
     }
 }
-

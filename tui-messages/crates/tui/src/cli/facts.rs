@@ -4,7 +4,9 @@ use serde::Serialize;
 
 use crate::args::FactsArgs;
 
-use super::common::{connect, fail, fetch_all_chats, print_json, print_text, resolve_chat, CliError};
+use super::common::{
+    connect, fail, fetch_all_chats, print_json, print_text, resolve_chat, CliError,
+};
 
 #[derive(Debug, Serialize)]
 struct FactOut {
@@ -35,9 +37,8 @@ pub async fn run(args: &FactsArgs, json_mode: bool) -> anyhow::Result<()> {
 
 async fn load(args: &FactsArgs) -> Result<FactsReport, CliError> {
     let (guid, chat_name) = if args.open {
-        let guid = last_open_guid().ok_or_else(|| {
-            CliError::not_configured("no last-open chat; pass a chat name/guid")
-        })?;
+        let guid = last_open_guid()
+            .ok_or_else(|| CliError::not_configured("no last-open chat; pass a chat name/guid"))?;
         let (client, _) = connect()?;
         let chats = fetch_all_chats(&client).await.unwrap_or_default();
         let name = chats
@@ -47,9 +48,10 @@ async fn load(args: &FactsArgs) -> Result<FactsReport, CliError> {
             .unwrap_or_else(|| guid.clone());
         (guid, name)
     } else {
-        let chat = args.chat.as_deref().ok_or_else(|| {
-            CliError::not_configured("pass a chat or --open")
-        })?;
+        let chat = args
+            .chat
+            .as_deref()
+            .ok_or_else(|| CliError::not_configured("pass a chat or --open"))?;
         let (client, _) = connect()?;
         let chats = fetch_all_chats(&client).await?;
         let c = resolve_chat(&chats, chat)?;

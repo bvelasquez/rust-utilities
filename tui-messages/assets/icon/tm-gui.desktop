@@ -1,11 +1,14 @@
 [Desktop Entry]
 Type=Application
+Version=1.0
 Name=Messages (tm-gui)
 GenericName=Messages
 Comment=Remote iMessage client — tui-messages desktop UI
 Exec=tm-gui
+TryExec=tm-gui
 Icon=tm-gui
 Terminal=false
 Categories=Network;InstantMessaging;
+StartupNotify=true
 StartupWMClass=tm-gui
 Keywords=imessage;messages;tm;tui-messages;

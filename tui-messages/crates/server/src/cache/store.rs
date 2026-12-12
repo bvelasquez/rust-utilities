@@ -221,6 +221,7 @@ impl SqliteStore {
 
     fn outbox_state_str(state: OutboxState) -> &'static str {
         match state {
+            OutboxState::AgentPending => "agent_pending",
             OutboxState::Queued => "queued",
             OutboxState::Sending => "sending",
             OutboxState::Sent => "sent",
@@ -231,11 +232,12 @@ impl SqliteStore {
 
     fn outbox_rank(state: OutboxState) -> u8 {
         match state {
-            OutboxState::Queued => 0,
-            OutboxState::Sending => 1,
-            OutboxState::Sent => 2,
-            OutboxState::Confirmed => 3,
-            OutboxState::Failed => 3,
+            OutboxState::AgentPending => 0,
+            OutboxState::Queued => 1,
+            OutboxState::Sending => 2,
+            OutboxState::Sent => 3,
+            OutboxState::Confirmed => 4,
+            OutboxState::Failed => 4,
         }
     }
 
@@ -713,6 +715,23 @@ impl Store for SqliteStore {
             let mut stmt = conn.prepare(
                 "SELECT json FROM outbox
                  WHERE state IN ('queued', 'sending', 'sent')
+                 ORDER BY created_ms ASC, client_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let j = row?;
+                out.push(serde_json::from_str(&j)?);
+            }
+            Ok(out)
+        })
+    }
+
+    fn outbox_agent_pending(&self) -> StoreResult<Vec<OutboxItem>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT json FROM outbox
+                 WHERE state = 'agent_pending'
                  ORDER BY created_ms ASC, client_id ASC",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;

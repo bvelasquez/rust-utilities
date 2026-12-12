@@ -28,13 +28,29 @@ pub fn show_status(ui: &mut Ui, vm: &ViewModel, theme: &Theme) {
                     };
                     ui.label(RichText::new(ai).size(11.0).color(theme.accent));
                 }
+                if let Some(banner) = vm.operate_banner.as_ref() {
+                    if banner.ready_count > 0 {
+                        ui.label(
+                            RichText::new(format!("Ready {}", banner.ready_count))
+                                .size(11.0)
+                                .color(theme.accent),
+                        );
+                    }
+                    if banner.agent_pending_count > 0 {
+                        ui.label(
+                            RichText::new(format!("Agent {}", banner.agent_pending_count))
+                                .size(11.0)
+                                .color(theme.warn),
+                        );
+                    }
+                }
                 if let Some(toast) = vm.toast.as_deref() {
                     ui.label(RichText::new(toast).size(12.5).color(theme.warn).strong());
                 }
                 ui.label(RichText::new("·").size(11.0).color(theme.muted));
                 ui.label(
                     RichText::new(
-                        "j/k · Enter send · Ctrl+F search · a AI · e Feel · n noise · ? help",
+                        "j/k · Enter send · Ctrl+F search · a AI · e Feel · People/n · ? help",
                     )
                     .size(11.0)
                     .color(theme.muted),

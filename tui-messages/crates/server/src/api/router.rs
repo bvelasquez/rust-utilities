@@ -28,6 +28,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/info", get(handlers::get_info))
         .route("/v1/pair", post(handlers::post_pair))
         .route("/v1/openapi.json", get(handlers::get_openapi))
+        .route("/v1/capabilities", get(handlers::get_capabilities))
+        .route("/v1/help", get(super::help::get_help))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             REQUEST_TIMEOUT,
@@ -44,6 +46,15 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/v1/messages", post(handlers::post_messages))
         .route("/v1/outbox/{client_id}", get(handlers::get_outbox))
+        .route(
+            "/v1/agent/pending/{client_id}/approve",
+            post(handlers::approve_agent_pending),
+        )
+        .route(
+            "/v1/agent/pending/{client_id}/reject",
+            post(handlers::reject_agent_pending),
+        )
+        .route("/v1/agent/pending", get(handlers::list_agent_pending))
         .route(
             "/v1/attachments",
             axum::routing::post(handlers::post_attachment),

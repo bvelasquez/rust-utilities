@@ -3,7 +3,7 @@
 //! Braille packs 2×4 samples per cell — far more detail than ▀ halfblocks —
 //! while still working in any color-capable terminal (no Kitty/Sixel needed).
 
-use image::{DynamicImage, GenericImageView, imageops::FilterType, RgbImage};
+use image::{imageops::FilterType, DynamicImage, GenericImageView, RgbImage};
 
 use crate::viewmodel::{ImageCellView, ImageThumbView};
 
@@ -39,9 +39,7 @@ pub fn encode_preview_fit(img: &DynamicImage, max_cols: u16, max_rows: u16) -> I
     pw = pw.saturating_add(1) & !1;
     ph = ph.saturating_add(3) & !3;
 
-    let rgb: RgbImage = img
-        .resize_exact(pw, ph, FilterType::Lanczos3)
-        .to_rgb8();
+    let rgb: RgbImage = img.resize_exact(pw, ph, FilterType::Lanczos3).to_rgb8();
 
     let cols = (pw / 2) as u16;
     let rows = (ph / 4) as u16;
@@ -55,9 +53,7 @@ pub fn encode_halfblocks(img: &DynamicImage, cols: u16, rows: u16) -> ImageThumb
     let px_w = u32::from(cols);
     let px_h = u32::from(rows).saturating_mul(2).max(2);
 
-    let rgb: RgbImage = img
-        .resize_exact(px_w, px_h, FilterType::Triangle)
-        .to_rgb8();
+    let rgb: RgbImage = img.resize_exact(px_w, px_h, FilterType::Triangle).to_rgb8();
 
     let mut out_rows = Vec::with_capacity(rows as usize);
     for row in 0..rows as u32 {
@@ -116,11 +112,7 @@ fn pack_braille(samples: [[u8; 3]; 8]) -> ImageCell {
         sum[2] += u32::from(px[2]);
         lums[i] = luminance(*px);
     }
-    let avg = [
-        (sum[0] / 8) as u8,
-        (sum[1] / 8) as u8,
-        (sum[2] / 8) as u8,
-    ];
+    let avg = [(sum[0] / 8) as u8, (sum[1] / 8) as u8, (sum[2] / 8) as u8];
     let thresh = lums.iter().sum::<u32>() / 8;
 
     let mut bits = 0u32;
@@ -145,11 +137,7 @@ fn pack_braille(samples: [[u8; 3]; 8]) -> ImageCell {
         (u16::from(avg[1]) * 25 / 100) as u8,
         (u16::from(avg[2]) * 25 / 100) as u8,
     ];
-    ImageCell {
-        ch,
-        fg: avg,
-        bg,
-    }
+    ImageCell { ch, fg: avg, bg }
 }
 
 fn pack_halfblock(upper: [u8; 3], lower: [u8; 3]) -> ImageCell {

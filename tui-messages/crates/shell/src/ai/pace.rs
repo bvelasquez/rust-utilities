@@ -96,11 +96,7 @@ pub fn compute_thread_pace(messages: &[Message], now_ms: i64) -> ThreadPace {
         .iter()
         .filter(|m| !m.retracted && !m.display_text().trim().is_empty())
         .collect();
-    ordered.sort_by(|a, b| {
-        a.sent_ms
-            .cmp(&b.sent_ms)
-            .then_with(|| a.guid.cmp(&b.guid))
-    });
+    ordered.sort_by(|a, b| a.sent_ms.cmp(&b.sent_ms).then_with(|| a.guid.cmp(&b.guid)));
 
     let last = ordered.last().copied();
     let last_from_me = ordered.iter().rev().find(|m| m.is_from_me).copied();
@@ -635,7 +631,12 @@ mod tests {
             text("2", true, now - 3 * day, "hey"),
             text("3", false, now - 2 * day, "all good here today"),
             text("4", true, now - day, "same on my end"),
-            text("5", false, now - 10 * 3600 * 1000, "package arrived this afternoon"),
+            text(
+                "5",
+                false,
+                now - 10 * 3600 * 1000,
+                "package arrived this afternoon",
+            ),
         ];
         let p = compute_thread_pace(&msgs, now);
         assert_eq!(p.cadence, CadenceRead::NormalPause);
@@ -670,7 +671,10 @@ mod tests {
         ];
         let p = compute_thread_pace(&msgs, now);
         assert!(
-            matches!(p.cadence, CadenceRead::Distance | CadenceRead::Dropped | CadenceRead::NormalPause),
+            matches!(
+                p.cadence,
+                CadenceRead::Distance | CadenceRead::Dropped | CadenceRead::NormalPause
+            ),
             "cadence={:?}",
             p.cadence
         );
@@ -706,6 +710,9 @@ mod tests {
         ];
         let p = compute_thread_pace(&msgs, now);
         assert_eq!(p.ball, BallIn::TheirCourt);
-        assert!(matches!(p.pace, PaceHint::TheirMove | PaceHint::Ok | PaceHint::LetSettle));
+        assert!(matches!(
+            p.pace,
+            PaceHint::TheirMove | PaceHint::Ok | PaceHint::LetSettle
+        ));
     }
 }

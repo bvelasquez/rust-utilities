@@ -339,6 +339,7 @@ pub async fn pair(base: &str, auth: &AuthStore, name: &str) -> (String, String) 
         .pair(&PairRequest {
             code,
             device_name: name.to_string(),
+            full_trust: true,
         })
         .await
         .expect("pair");

@@ -232,6 +232,7 @@ async fn diagnose_ordering_with_config() {
         font_size: None,
         noise_filter: tm_client::NoiseFilterMode::default(),
         favorite_guids: Vec::new(),
+        noise_guids: Vec::new(),
         ai: None,
     };
 

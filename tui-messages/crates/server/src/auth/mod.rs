@@ -17,6 +17,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tm_proto::capabilities::{AGENT_SCOPES, FULL_TRUST_SCOPES};
 use tm_proto::pair::{normalize_code, CODE_ALPHABET, CODE_LEN, PAIRING_CODE_TTL_SECS};
 use tm_proto::{ApiError, Device, ErrorCode, PairResponse, TOKEN_PREFIX};
 use uuid::Uuid;
@@ -157,6 +158,7 @@ impl AuthStore {
         client_key: &str,
         code: &str,
         device_name: &str,
+        full_trust: bool,
     ) -> Result<PairResponse, ApiError> {
         let device_name = validate_device_name(device_name)?;
         let now = now_ms();
@@ -179,6 +181,7 @@ impl AuthStore {
         let token = format!("{}{}", TOKEN_PREFIX, URL_SAFE_NO_PAD.encode(token_bytes));
         let token_hash = sha256_hex(token.as_bytes());
         let device_id = Uuid::new_v4().to_string();
+        let scopes_json = scopes_json_for_new_device(full_trust);
 
         let conn = lock_conn(&self.inner.conn);
         let tx = conn.unchecked_transaction();
@@ -201,8 +204,8 @@ impl AuthStore {
                 }
                 if transaction
                     .execute(
-                        "INSERT INTO devices (id, name, token_hash, created_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
-                        params![device_id, device_name, token_hash, now],
+                        "INSERT INTO devices (id, name, token_hash, created_ms, last_seen_ms, scopes) VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+                        params![device_id, device_name, token_hash, now, scopes_json],
                     )
                     .is_err()
                 {
@@ -236,9 +239,9 @@ impl AuthStore {
         }
         let computed_hash = sha256_hex(token.as_bytes());
         let conn = lock_conn(&self.inner.conn);
-        let row: Option<(String, String, String, i64, Option<i64>)> = conn
+        let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = conn
             .query_row(
-                "SELECT id, token_hash, name, created_ms, last_seen_ms FROM devices WHERE token_hash = ?1",
+                "SELECT id, token_hash, name, created_ms, last_seen_ms, scopes FROM devices WHERE token_hash = ?1",
                 params![&computed_hash],
                 |row| {
                     Ok((
@@ -247,6 +250,7 @@ impl AuthStore {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
@@ -254,7 +258,7 @@ impl AuthStore {
             .ok()
             .flatten();
 
-        let (id, stored_hash, name, created_ms, last_seen_ms) = row?;
+        let (id, stored_hash, name, created_ms, last_seen_ms, scopes_json) = row?;
         if stored_hash
             .as_bytes()
             .ct_ne(computed_hash.as_bytes())
@@ -294,23 +298,30 @@ impl AuthStore {
             created_ms,
             last_seen_ms: seen,
             current: false,
+            scopes: Some(parse_device_scopes(scopes_json.as_deref())),
         })
+    }
+
+    pub fn scopes_for_token(&self, token: &str) -> Option<Vec<String>> {
+        self.authenticate(token).and_then(|d| d.scopes)
     }
 
     /// All devices, newest first; `current` is true for `current_id`.
     pub fn list_devices(&self, current_id: Option<&str>) -> anyhow::Result<Vec<Device>> {
         let conn = lock_conn(&self.inner.conn);
         let mut stmt = conn.prepare(
-            "SELECT id, name, created_ms, last_seen_ms FROM devices ORDER BY created_ms DESC",
+            "SELECT id, name, created_ms, last_seen_ms, scopes FROM devices ORDER BY created_ms DESC",
         )?;
         let devices = stmt
             .query_map([], |row| {
+                let scopes_json: Option<String> = row.get(4)?;
                 Ok(Device {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     created_ms: row.get(2)?,
                     last_seen_ms: row.get(3)?,
                     current: false,
+                    scopes: Some(parse_device_scopes(scopes_json.as_deref())),
                 })
             })?
             .filter_map(|r| r.ok())
@@ -449,7 +460,8 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
             name TEXT NOT NULL,
             token_hash TEXT NOT NULL UNIQUE,
             created_ms INTEGER NOT NULL,
-            last_seen_ms INTEGER
+            last_seen_ms INTEGER,
+            scopes TEXT
         );
         CREATE TABLE IF NOT EXISTS pairing_codes (
             code_hash TEXT PRIMARY KEY,
@@ -458,7 +470,51 @@ fn init_schema(conn: &Connection) -> anyhow::Result<()> {
             used INTEGER NOT NULL DEFAULT 0
         );",
     )?;
+    migrate_devices_scopes(conn)?;
     Ok(())
+}
+
+fn migrate_devices_scopes(conn: &Connection) -> anyhow::Result<()> {
+    let has_col: bool = conn.prepare("SELECT scopes FROM devices LIMIT 1").is_ok();
+    if !has_col {
+        conn.execute("ALTER TABLE devices ADD COLUMN scopes TEXT", [])?;
+    }
+    Ok(())
+}
+
+fn scopes_json_for_new_device(full_trust: bool) -> String {
+    let list = if full_trust {
+        FULL_TRUST_SCOPES
+    } else {
+        AGENT_SCOPES
+    };
+    serde_json::to_string(&scope_strings(list)).unwrap_or_else(|_| "[]".into())
+}
+
+fn scope_strings(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn parse_device_scopes(raw: Option<&str>) -> Vec<String> {
+    if let Some(json) = raw {
+        if let Ok(v) = serde_json::from_str::<Vec<String>>(json) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    scope_strings(FULL_TRUST_SCOPES)
+}
+
+pub fn device_has_scope(device: &Device, scope: &str) -> bool {
+    device
+        .scopes
+        .as_ref()
+        .is_some_and(|scopes| scopes.iter().any(|s| s == scope))
+}
+
+pub fn device_has_any_scope(device: &Device, scopes: &[&str]) -> bool {
+    scopes.iter().any(|s| device_has_scope(device, s))
 }
 
 fn load_or_create_server_id(conn: &Connection) -> anyhow::Result<String> {
@@ -592,12 +648,14 @@ mod tests {
     fn redeem_success_and_single_use() {
         let store = AuthStore::open_in_memory().unwrap();
         let pc = store.create_pairing_code().unwrap();
-        let resp = store.redeem("client-a", &pc.code, "Phone").expect("redeem");
+        let resp = store
+            .redeem("client-a", &pc.code, "Phone", true)
+            .expect("redeem");
         assert!(resp.token.starts_with(TOKEN_PREFIX));
         assert!(!resp.device_id.is_empty());
         assert_eq!(resp.server_id, store.server_id());
 
-        let again = store.redeem("client-a", &pc.code, "Other");
+        let again = store.redeem("client-a", &pc.code, "Other", true);
         assert_eq!(again.unwrap_err().code(), ErrorCode::PairingCodeInvalid);
     }
 
@@ -607,7 +665,7 @@ mod tests {
         let canonical = "ABCD-EFGH";
         let past = now_ms() - 1;
         store.test_insert_expired_code(canonical, past).unwrap();
-        let err = store.redeem("c", canonical, "x").unwrap_err();
+        let err = store.redeem("c", canonical, "x", true).unwrap_err();
         assert_eq!(err.code(), ErrorCode::PairingCodeInvalid);
     }
 
@@ -615,7 +673,7 @@ mod tests {
     fn redeem_wrong_code() {
         let store = AuthStore::open_in_memory().unwrap();
         let _pc = store.create_pairing_code().unwrap();
-        let err = store.redeem("c", "0000-0000", "x").unwrap_err();
+        let err = store.redeem("c", "0000-0000", "x", true).unwrap_err();
         assert_eq!(err.code(), ErrorCode::PairingCodeInvalid);
     }
 
@@ -629,7 +687,7 @@ mod tests {
             loose[..4].to_lowercase(),
             loose[4..].to_lowercase()
         );
-        assert!(store.redeem("c", &typed, "dev").is_ok());
+        assert!(store.redeem("c", &typed, "dev", true).is_ok());
     }
 
     #[test]
@@ -638,32 +696,50 @@ mod tests {
         let pc = store.create_pairing_code().unwrap();
         // If the generated code happens to match after normalization of a variant, skip.
         if normalize_code("k7qx 92mf").as_deref() == Some(pc.code.as_str()) {
-            assert!(store.redeem("c", "k7qx 92mf", "n").is_ok());
+            assert!(store.redeem("c", "k7qx 92mf", "n", true).is_ok());
         } else {
             // Still verify normalize_code behavior via proto tests; here wrong code fails.
             assert_eq!(
-                store.redeem("c", "k7qx 92mf", "n").unwrap_err().code(),
+                store
+                    .redeem("c", "k7qx 92mf", "n", true)
+                    .unwrap_err()
+                    .code(),
                 ErrorCode::PairingCodeInvalid
             );
         }
     }
 
     #[test]
+    fn agent_pairing_gets_limited_scopes() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let pc = store.create_pairing_code().unwrap();
+        let resp = store.redeem("c", &pc.code, "agent", false).unwrap();
+        let scopes = store.scopes_for_token(&resp.token).unwrap();
+        assert_eq!(scopes, vec!["read", "search", "send_pending"]);
+    }
+
+    #[test]
     fn rate_limit_per_client_and_global() {
         let store = AuthStore::open_in_memory().unwrap();
         for _ in 0..5 {
-            let err = store.redeem("client-x", "BAD1-CODE", "d").unwrap_err();
+            let err = store
+                .redeem("client-x", "BAD1-CODE", "d", true)
+                .unwrap_err();
             assert_eq!(err.code(), ErrorCode::PairingCodeInvalid);
         }
-        let limited = store.redeem("client-x", "BAD2-CODE", "d").unwrap_err();
+        let limited = store
+            .redeem("client-x", "BAD2-CODE", "d", true)
+            .unwrap_err();
         assert_eq!(limited.code(), ErrorCode::RateLimited);
         assert!(limited.error.retry_after_ms.unwrap_or(0) > 0);
 
         let store2 = AuthStore::open_in_memory().unwrap();
         for i in 0..20 {
-            let _ = store2.redeem(&format!("peer-{i}"), "AAAA-BBBB", "d");
+            let _ = store2.redeem(&format!("peer-{i}"), "AAAA-BBBB", "d", true);
         }
-        let global = store2.redeem("peer-new", "CCCC-DDDD", "d").unwrap_err();
+        let global = store2
+            .redeem("peer-new", "CCCC-DDDD", "d", true)
+            .unwrap_err();
         assert_eq!(global.code(), ErrorCode::RateLimited);
     }
 
@@ -671,7 +747,7 @@ mod tests {
     fn list_devices_and_current_flag() {
         let store = AuthStore::open_in_memory().unwrap();
         let pc = store.create_pairing_code().unwrap();
-        let resp = store.redeem("c", &pc.code, "A").unwrap();
+        let resp = store.redeem("c", &pc.code, "A", true).unwrap();
         let list = store.list_devices(Some(&resp.device_id)).unwrap();
         assert_eq!(list.len(), 1);
         assert!(list[0].current);
@@ -681,7 +757,7 @@ mod tests {
     fn revoke_invalidates_token() {
         let store = AuthStore::open_in_memory().unwrap();
         let pc = store.create_pairing_code().unwrap();
-        let resp = store.redeem("c", &pc.code, "A").unwrap();
+        let resp = store.redeem("c", &pc.code, "A", true).unwrap();
         assert!(store.authenticate(&resp.token).is_some());
         assert!(store.revoke(&resp.device_id).unwrap());
         assert!(store.authenticate(&resp.token).is_none());
@@ -691,7 +767,7 @@ mod tests {
     fn token_hash_not_plaintext() {
         let store = AuthStore::open_in_memory().unwrap();
         let pc = store.create_pairing_code().unwrap();
-        let resp = store.redeem("c", &pc.code, "A").unwrap();
+        let resp = store.redeem("c", &pc.code, "A", true).unwrap();
         let hash = store
             .test_token_hash_for_device(&resp.device_id)
             .unwrap()
@@ -710,7 +786,7 @@ mod tests {
 
         let store_b = AuthStore::open(dir.path()).unwrap();
         assert_eq!(store_b.server_id(), server_id);
-        let resp = store_b.redeem("cli", &pc.code, "from-b").unwrap();
+        let resp = store_b.redeem("cli", &pc.code, "from-b", true).unwrap();
 
         let store_c = AuthStore::open(dir.path()).unwrap();
         assert!(store_c.authenticate(&resp.token).is_some());

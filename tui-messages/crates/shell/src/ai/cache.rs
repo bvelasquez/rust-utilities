@@ -103,7 +103,10 @@ mod tests {
             updated_ms: 42,
         };
         save_analysis(guid, &cached).unwrap();
-        assert_eq!(load_if_fingerprint(guid, "2:newest").unwrap().summary, "Hello world");
+        assert_eq!(
+            load_if_fingerprint(guid, "2:newest").unwrap().summary,
+            "Hello world"
+        );
         assert!(load_if_fingerprint(guid, "3:other").is_none());
 
         let feel = CachedFeel {
@@ -114,9 +117,7 @@ mod tests {
         };
         save_feel(guid, &feel).unwrap();
         assert_eq!(
-            load_feel_if_fingerprint(guid, "2:newest")
-                .unwrap()
-                .summary,
+            load_feel_if_fingerprint(guid, "2:newest").unwrap().summary,
             "Climate: warm"
         );
         assert!(load_feel_if_fingerprint(guid, "x").is_none());

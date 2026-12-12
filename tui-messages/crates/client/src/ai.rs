@@ -161,11 +161,7 @@ impl AiClient {
     ///
     /// No `max_tokens` cap — reasoning models burn budget on thinking and were
     /// truncating the JSON mid-object (`EOF while parsing`).
-    pub async fn analyze_feel(
-        &self,
-        system_prompt: &str,
-        user_prompt: &str,
-    ) -> Result<ThreadFeel> {
+    pub async fn analyze_feel(&self, system_prompt: &str, user_prompt: &str) -> Result<ThreadFeel> {
         let content = self
             .chat_completion_json(
                 &self.model,
@@ -269,22 +265,57 @@ pub fn parse_analysis_json(raw: &str) -> Result<ThreadAnalysis> {
     let value: serde_json::Value = serde_json::from_str(strip_json_fences(raw))
         .map_err(|e| ClientError::Decode(format!("AI JSON: {e}")))?;
 
-    let summary = extract_summary(&value);
-    let suggested_replies = extract_string_list(value.get("suggested_replies"))
+    let (summary, leaked) = split_prose_json_leak(&extract_summary(&value));
+    let mut suggested_replies: Vec<String> = extract_string_list(value.get("suggested_replies"))
         .into_iter()
         .take(3)
         .collect();
-    let facts = extract_facts(value.get("facts"));
-    let user_facts = extract_facts(value.get("user_facts"));
+    let mut facts = extract_facts(value.get("facts"));
+    let mut user_facts = extract_facts(value.get("user_facts"));
+    let mut needs_reply = extract_bool(&value, "needs_reply");
+    let mut pace = normalize_pace(&extract_field_text(&value, "pace"));
+    let mut timing_note = extract_field_text(&value, "timing_note");
+
+    // Models often forget to close the summary string and keep writing sibling
+    // keys inside it. Recover those fields when top-level ones were left empty.
+    if let Some(extra) = leaked.as_ref().and_then(|body| parse_leaked_object(body)) {
+        if suggested_replies.is_empty() {
+            suggested_replies = extract_string_list(extra.get("suggested_replies"))
+                .into_iter()
+                .take(3)
+                .collect();
+        }
+        if facts.is_empty() {
+            facts = extract_facts(extra.get("facts"));
+        }
+        if user_facts.is_empty() {
+            user_facts = extract_facts(extra.get("user_facts"));
+        }
+        if pace.is_empty() {
+            pace = normalize_pace(&extract_field_text(&extra, "pace"));
+        }
+        if timing_note.is_empty() {
+            timing_note = extract_field_text(&extra, "timing_note");
+        }
+        if !needs_reply && extra.get("needs_reply").is_some() {
+            needs_reply = extract_bool(&extra, "needs_reply");
+        }
+    }
+
+    let summary = if looks_like_schema_dump(&summary) {
+        String::new()
+    } else {
+        summary
+    };
 
     Ok(ThreadAnalysis {
         summary,
         suggested_replies,
         facts,
         user_facts,
-        needs_reply: extract_bool(&value, "needs_reply"),
-        pace: normalize_pace(&extract_field_text(&value, "pace")),
-        timing_note: extract_field_text(&value, "timing_note"),
+        needs_reply,
+        pace,
+        timing_note,
     })
 }
 
@@ -297,30 +328,83 @@ struct CompletionOpts {
 pub fn parse_feel_json(raw: &str) -> Result<ThreadFeel> {
     let stripped = strip_json_fences(raw);
     let value: serde_json::Value = serde_json::from_str(stripped).map_err(|e| {
-        let preview: String = stripped.chars().rev().take(80).collect::<String>().chars().rev().collect();
-        ClientError::Decode(format!(
-            "AI feel JSON: {e} (ends with …{preview})"
-        ))
+        let preview: String = stripped
+            .chars()
+            .rev()
+            .take(80)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        ClientError::Decode(format!("AI feel JSON: {e} (ends with …{preview})"))
     })?;
 
+    let (direction, leak_a) = split_prose_json_leak(&extract_field_text(&value, "direction"));
+    let (climate, leak_b) = split_prose_json_leak(&extract_field_text(&value, "climate"));
+    let (their_read, leak_c) = split_prose_json_leak(&extract_field_text(&value, "their_read"));
+    let (reply_posture, leak_d) =
+        split_prose_json_leak(&extract_field_text(&value, "reply_posture"));
+    let leaked = leak_a.or(leak_b).or(leak_c).or(leak_d);
+
+    let mut undercurrents = extract_string_list(value.get("undercurrents"))
+        .into_iter()
+        .take(6)
+        .collect::<Vec<_>>();
+    let mut suggested_replies = extract_string_list(value.get("suggested_replies"))
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>();
+    let mut user_facts = extract_facts(value.get("user_facts"));
+    let mut needs_reply = extract_bool(&value, "needs_reply");
+    let mut pace = normalize_pace(&extract_field_text(&value, "pace"));
+    let mut timing_note = extract_field_text(&value, "timing_note");
+
+    if let Some(extra) = leaked.as_ref().and_then(|body| parse_leaked_object(body)) {
+        if undercurrents.is_empty() {
+            undercurrents = extract_string_list(extra.get("undercurrents"))
+                .into_iter()
+                .take(6)
+                .collect();
+        }
+        if suggested_replies.is_empty() {
+            suggested_replies = extract_string_list(extra.get("suggested_replies"))
+                .into_iter()
+                .take(3)
+                .collect();
+        }
+        if user_facts.is_empty() {
+            user_facts = extract_facts(extra.get("user_facts"));
+        }
+        if pace.is_empty() {
+            pace = normalize_pace(&extract_field_text(&extra, "pace"));
+        }
+        if timing_note.is_empty() {
+            timing_note = extract_field_text(&extra, "timing_note");
+        }
+        if !needs_reply && extra.get("needs_reply").is_some() {
+            needs_reply = extract_bool(&extra, "needs_reply");
+        }
+    }
+
     Ok(ThreadFeel {
-        direction: extract_field_text(&value, "direction"),
-        climate: extract_field_text(&value, "climate"),
-        their_read: extract_field_text(&value, "their_read"),
-        undercurrents: extract_string_list(value.get("undercurrents"))
-            .into_iter()
-            .take(6)
-            .collect(),
-        reply_posture: extract_field_text(&value, "reply_posture"),
-        suggested_replies: extract_string_list(value.get("suggested_replies"))
-            .into_iter()
-            .take(3)
-            .collect(),
-        user_facts: extract_facts(value.get("user_facts")),
-        needs_reply: extract_bool(&value, "needs_reply"),
-        pace: normalize_pace(&extract_field_text(&value, "pace")),
-        timing_note: extract_field_text(&value, "timing_note"),
+        direction: scrub_if_schema_dump(direction),
+        climate: scrub_if_schema_dump(climate),
+        their_read: scrub_if_schema_dump(their_read),
+        undercurrents,
+        reply_posture: scrub_if_schema_dump(reply_posture),
+        suggested_replies,
+        user_facts,
+        needs_reply,
+        pace,
+        timing_note,
     })
+}
+
+/// Strip sibling JSON keys that models sometimes append inside a prose field.
+/// Safe to run on cached briefs that were saved before this guard existed.
+pub fn scrub_json_leak(prose: &str) -> String {
+    let (clean, _) = split_prose_json_leak(prose);
+    scrub_if_schema_dump(clean)
 }
 
 fn extract_bool(value: &serde_json::Value, key: &str) -> bool {
@@ -335,14 +419,14 @@ fn extract_bool(value: &serde_json::Value, key: &str) -> bool {
 }
 
 fn normalize_pace(raw: &str) -> String {
-    let s = raw.trim().to_ascii_lowercase().replace('-', "_").replace(' ', "_");
+    let s = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     match s.as_str() {
         "reply_soon" | "replysoon" => "reply_soon".into(),
         "can_wait" | "canwait" => "can_wait".into(),
         "let_settle" | "letsettle" | "settle" => "let_settle".into(),
         "their_move" | "theirmove" | "waiting" => "their_move".into(),
         "ok" | "okay" | "fine" => "ok".into(),
-        other if other.is_empty() => String::new(),
+        "" => String::new(),
         other => other.to_string(),
     }
 }
@@ -420,6 +504,141 @@ fn strip_json_fences(raw: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("```"))
         .map(|s| s.strip_suffix("```").unwrap_or(s).trim())
         .unwrap_or(trimmed)
+}
+
+/// Markers that mean the model kept writing the JSON object inside a string field.
+/// Each entry is (needle_in_prose, recovery_key_prefix_to_keep).
+const JSON_LEAK_MARKERS: &[(&str, &str)] = &[
+    ("\", \"suggested_replies\"", "\"suggested_replies\""),
+    ("\",\"suggested_replies\"", "\"suggested_replies\""),
+    ("\", \"facts\"", "\"facts\""),
+    ("\",\"facts\"", "\"facts\""),
+    ("\", \"user_facts\"", "\"user_facts\""),
+    ("\",\"user_facts\"", "\"user_facts\""),
+    ("\"], \"user_facts\"", "\"user_facts\""),
+    ("\"],\"user_facts\"", "\"user_facts\""),
+    ("\", \"needs_reply\"", "\"needs_reply\""),
+    ("\",\"needs_reply\"", "\"needs_reply\""),
+    ("\", \"pace\"", "\"pace\""),
+    ("\",\"pace\"", "\"pace\""),
+    ("\", \"timing_note\"", "\"timing_note\""),
+    ("\",\"timing_note\"", "\"timing_note\""),
+    ("\", \"undercurrents\"", "\"undercurrents\""),
+    ("\",\"undercurrents\"", "\"undercurrents\""),
+    ("\", \"direction\"", "\"direction\""),
+    ("\", \"climate\"", "\"climate\""),
+    ("\", \"their_read\"", "\"their_read\""),
+    ("\", \"reply_posture\"", "\"reply_posture\""),
+    ("\", \"summary\"", "\"summary\""),
+];
+
+fn split_prose_json_leak(text: &str) -> (String, Option<String>) {
+    let mut best: Option<(usize, &'static str)> = None;
+    for &(needle, key) in JSON_LEAK_MARKERS {
+        if let Some(i) = text.find(needle) {
+            if best.map(|(bi, _)| i < bi).unwrap_or(true) {
+                best = Some((i, key));
+            }
+        }
+    }
+
+    let Some((i, key)) = best else {
+        return (text.to_string(), None);
+    };
+
+    let prose = text[..i]
+        .trim_end()
+        .trim_end_matches('\\')
+        .trim_end()
+        .to_string();
+    let region = &text[i..];
+    let leak = match region.find(key) {
+        Some(at) => Some(region[at..].to_string()),
+        None => Some(format!("{key}{region}")),
+    };
+    (prose, leak)
+}
+
+fn scrub_if_schema_dump(text: String) -> String {
+    if looks_like_schema_dump(&text) {
+        String::new()
+    } else {
+        text
+    }
+}
+
+fn looks_like_schema_dump(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // Raw object/array dumped into the strip.
+    if (t.starts_with('{') || t.starts_with('['))
+        && (t.contains("\"category\"")
+            || t.contains("\"suggested_replies\"")
+            || t.contains("\"user_facts\"")
+            || t.contains("\"needs_reply\""))
+    {
+        return true;
+    }
+    // Sibling keys / fact rows visible as plain text.
+    let has_category = t.contains("\"category\":") || t.contains("\"category\" :");
+    let has_schema_key = t.contains("\"suggested_replies\"")
+        || t.contains("\"user_facts\"")
+        || t.contains("\"needs_reply\"")
+        || t.contains("\"timing_note\"")
+        || (t.contains("\"text\":") && t.contains("\"category\""));
+    has_category && has_schema_key
+}
+
+fn parse_leaked_object(body: &str) -> Option<serde_json::Value> {
+    let repaired = repair_truncated_json_object(body);
+    serde_json::from_str(&repaired).ok()
+}
+
+/// Wrap a truncated `{ "key": ...` fragment and close open strings / brackets.
+fn repair_truncated_json_object(body: &str) -> String {
+    let mut out = String::from("{");
+    out.push_str(body.trim_start());
+
+    let trimmed = out.trim_end();
+    if trimmed.ends_with(':') {
+        out.push_str("null");
+    }
+
+    let mut in_string = false;
+    let mut escape = false;
+    let mut stack: Vec<char> = Vec::new();
+    for c in out.chars() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' | '[' => stack.push(c),
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+            }
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    if in_string {
+        out.push('"');
+    }
+    while let Some(open) = stack.pop() {
+        out.push(if open == '{' { '}' } else { ']' });
+    }
+    out
 }
 
 pub fn parse_draft_critique_json(raw: &str) -> Result<DraftCritique> {
@@ -566,5 +785,39 @@ mod tests {
         assert!(f.reply_posture.contains("warmth"));
         assert_eq!(f.suggested_replies.len(), 2);
         assert_eq!(f.user_facts.len(), 1);
+    }
+
+    #[test]
+    fn parse_analysis_strips_json_leak_inside_summary() {
+        // Model closed the prose with an escaped quote then kept writing sibling keys
+        // inside the summary string (and truncated mid timing_note).
+        let raw = r#"{
+            "summary": "* Ball is in her court.\", \"suggested_replies\": [], \"facts\": [{\"text\": \"Works a job with an office; in December goes in 8am to noon\", \"category\": \"work\"}, {\"text\": \"Toured UC Davis\", \"category\": \"interest\"}], \"user_facts\": [{\"text\": \"Lives in California\", \"category\": \"location\"}], \"needs_reply\": false, \"pace\": \"their_move\", \"timing_note\":"
+        }"#;
+        let a = parse_analysis_json(raw).unwrap();
+        assert_eq!(a.summary, "* Ball is in her court.");
+        assert!(!a.summary.contains("suggested_replies"));
+        assert!(!a.summary.contains("\"category\""));
+        assert_eq!(a.facts.len(), 2);
+        assert!(a.facts[0].text.contains("office"));
+        assert_eq!(a.user_facts.len(), 1);
+        assert_eq!(a.pace, "their_move");
+        assert!(!a.needs_reply);
+    }
+
+    #[test]
+    fn scrub_json_leak_cleans_cached_contaminated_brief() {
+        let contaminated = concat!(
+            "* She toured UC Davis and loved it.\n",
+            "* Ball's in her court, nothing to answer yet.",
+            "\", \"suggested_replies\": [], \"facts\": [{\"text\": \"Toured UC Davis\", \"category\": \"interest\"}], ",
+            "\"user_facts\": [], \"needs_reply\": false, \"pace\": \"their_move\", \"timing_note\":"
+        );
+        let clean = scrub_json_leak(contaminated);
+        assert!(clean.contains("UC Davis"));
+        assert!(clean.contains("Ball's in her court"));
+        assert!(!clean.contains("suggested_replies"));
+        assert!(!clean.contains("\"category\""));
+        assert!(!clean.contains("timing_note"));
     }
 }

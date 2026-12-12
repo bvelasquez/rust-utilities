@@ -18,6 +18,7 @@ pub fn sample_view_model() -> ViewModel {
                 unread: 2,
                 is_group: false,
                 favorited: true,
+                noise_marked: false,
             },
             ChatRow {
                 guid: "g2".into(),
@@ -28,6 +29,7 @@ pub fn sample_view_model() -> ViewModel {
                 unread: 0,
                 is_group: true,
                 favorited: false,
+                noise_marked: false,
             },
         ],
         selected_chat: Some(0),
@@ -123,5 +125,6 @@ pub fn sample_view_model() -> ViewModel {
         favorite_count: 1,
         ai_strip: None,
         ai_configured: false,
+        operate_banner: None,
     }
 }

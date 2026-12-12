@@ -329,6 +329,7 @@ mod tests {
             font_size: None,
             noise_filter: crate::NoiseFilterMode::default(),
             favorite_guids: Vec::new(),
+            noise_guids: Vec::new(),
             ai: None,
         };
         let r = diagnose(Some(&cfg)).await;

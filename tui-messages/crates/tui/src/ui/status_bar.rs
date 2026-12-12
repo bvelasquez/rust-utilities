@@ -37,6 +37,22 @@ pub fn draw_status_bar(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Th
         };
         spans.push(Span::styled(ai_label, theme.style_status()));
     }
+    if let Some(ref banner) = vm.operate_banner {
+        if banner.ready_count > 0 {
+            spans.push(Span::raw(" · "));
+            spans.push(Span::styled(
+                format!("Ready {}", banner.ready_count),
+                theme.style_accent(),
+            ));
+        }
+        if banner.agent_pending_count > 0 {
+            spans.push(Span::raw(" · "));
+            spans.push(Span::styled(
+                format!("Agent {}", banner.agent_pending_count),
+                theme.style_warn(),
+            ));
+        }
+    }
 
     if let Some(ref toast) = vm.toast {
         spans.push(Span::raw(" · "));

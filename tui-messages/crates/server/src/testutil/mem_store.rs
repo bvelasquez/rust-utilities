@@ -462,6 +462,22 @@ impl Store for MemStore {
         Ok(items)
     }
 
+    fn outbox_agent_pending(&self) -> StoreResult<Vec<OutboxItem>> {
+        let guard = self.lock();
+        let mut items: Vec<OutboxItem> = guard
+            .outbox
+            .values()
+            .filter(|item| item.state == OutboxState::AgentPending)
+            .cloned()
+            .collect();
+        items.sort_by(|left, right| {
+            left.created_ms
+                .cmp(&right.created_ms)
+                .then_with(|| left.client_id.cmp(&right.client_id))
+        });
+        Ok(items)
+    }
+
     fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {
         Ok(self.lock().meta.get(key).cloned())
     }
@@ -482,10 +498,11 @@ fn now_ms() -> i64 {
 
 fn outbox_rank(state: OutboxState) -> u8 {
     match state {
-        OutboxState::Queued => 0,
-        OutboxState::Sending => 1,
-        OutboxState::Sent => 2,
-        OutboxState::Confirmed | OutboxState::Failed => 3,
+        OutboxState::AgentPending => 0,
+        OutboxState::Queued => 1,
+        OutboxState::Sending => 2,
+        OutboxState::Sent => 3,
+        OutboxState::Confirmed | OutboxState::Failed => 4,
     }
 }
 

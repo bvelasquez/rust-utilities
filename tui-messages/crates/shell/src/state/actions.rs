@@ -7,7 +7,10 @@ pub enum Action {
     ZoomOut,
     Refresh,
     OpenChat(String),
-    SendMessage { target: SendTarget, text: String },
+    SendMessage {
+        target: SendTarget,
+        text: String,
+    },
     LoadOlder(String),
     RetrySend(String),
     MarkViewed(String),
@@ -16,6 +19,8 @@ pub enum Action {
     PersistNoiseFilter,
     /// Persist `AppState.favorite_guids` into config.toml.
     PersistFavorites,
+    /// Persist `AppState.noise_guids` into config.toml.
+    PersistNoiseGuids,
     /// Persist AI strip visibility into config.toml `[ai].strip_visible`.
     PersistAiStripVisible,
     /// Download + open the newest attachment in the open thread.
@@ -27,7 +32,9 @@ pub enum Action {
     /// Copy the selected message's full text (no OTP extraction).
     CopySelectedMessageFull,
     /// Move thread message selection (`delta` +1 = older, -1 = newer).
-    NudgeThreadSelection { delta: i32 },
+    NudgeThreadSelection {
+        delta: i32,
+    },
     /// Paste system clipboard into the composer (focuses composer if needed).
     PasteClipboard,
     /// Replace composer text with a suggested reply (and focus composer).
@@ -60,5 +67,19 @@ pub enum Action {
         chat_guid: String,
         message_guid: String,
         attachment_id: String,
+    },
+    /// Mark a Needs You row as handled/snoozed for this session.
+    MarkNeedsYouHandled(String),
+    /// Approve a pending agent send by client_id.
+    ApproveAgentPending(String),
+    /// Reject a pending agent send by client_id.
+    RejectAgentPending(String),
+    /// Send the current Ready Reply draft (or fill composer).
+    SendReadyReply,
+    /// Discard the current Ready Reply.
+    DiscardReadyReply,
+    /// Mine tone samples from recent outbound texts in the local sync cache.
+    BackfillTone {
+        limit: usize,
     },
 }

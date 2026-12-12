@@ -128,10 +128,7 @@ mod tests {
 
     #[test]
     fn parses_prefixed_and_bare_guids() {
-        assert_eq!(
-            parse_target_guid("p:0/ABC-123"),
-            "ABC-123"
-        );
+        assert_eq!(parse_target_guid("p:0/ABC-123"), "ABC-123");
         assert_eq!(parse_target_guid("bp:XYZ"), "XYZ");
         assert_eq!(parse_target_guid("ABC-123"), "ABC-123");
     }

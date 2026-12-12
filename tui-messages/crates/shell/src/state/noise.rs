@@ -9,13 +9,19 @@ use tm_proto::Chat;
 /// Whether a chat should appear given the text filter and noise mode.
 ///
 /// Text filter is Skim-fuzzy over name, participants, guid, and last-message preview.
-pub fn chat_passes_filters(chat: &Chat, text_filter: &str, mode: NoiseFilterMode) -> bool {
+/// `noise_guids` are client-local manual marks; they union with OTP/bank heuristics.
+pub fn chat_passes_filters(
+    chat: &Chat,
+    text_filter: &str,
+    mode: NoiseFilterMode,
+    noise_guids: &[String],
+) -> bool {
     let text = text_filter.trim();
     let text_ok = text.is_empty() || chat_matches_query(chat, text);
     if !text_ok {
         return false;
     }
-    let noise = is_noise_chat(chat);
+    let noise = is_noise_chat(chat, noise_guids);
     match mode {
         NoiseFilterMode::All => true,
         NoiseFilterMode::Hide => !noise,
@@ -35,10 +41,7 @@ fn chat_matches_query(chat: &Chat, query: &str) -> bool {
         .map(|p| p.label())
         .collect::<Vec<_>>()
         .join(" ");
-    let haystack = format!(
-        "{} {} {} {}",
-        chat.name, participants, chat.guid, preview
-    );
+    let haystack = format!("{} {} {} {}", chat.name, participants, chat.guid, preview);
     // Prefer fuzzy; also accept plain substring so short numeric queries still work.
     let q_lower = query.to_lowercase();
     if haystack.to_lowercase().contains(&q_lower) {
@@ -48,8 +51,16 @@ fn chat_matches_query(chat: &Chat, query: &str) -> bool {
     matcher.fuzzy_match(&haystack, query).is_some()
 }
 
+/// Manual mark **or** heuristic OTP/bank short-code noise.
+pub fn is_noise_chat(chat: &Chat, noise_guids: &[String]) -> bool {
+    if noise_guids.iter().any(|g| g == &chat.guid) {
+        return true;
+    }
+    is_heuristic_noise_chat(chat)
+}
+
 /// Direct chats that look like short-code OTP / bank alert threads.
-pub fn is_noise_chat(chat: &Chat) -> bool {
+pub fn is_heuristic_noise_chat(chat: &Chat) -> bool {
     if chat.kind != ChatKind::Direct {
         return false;
     }
@@ -254,9 +265,9 @@ mod tests {
             "334455",
             Some("Your verification code is 482913. It expires in 10 minutes."),
         );
-        assert!(is_noise_chat(&c));
-        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide));
-        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only));
+        assert!(is_noise_chat(&c, &[]));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide, &[]));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only, &[]));
     }
 
     #[test]
@@ -266,60 +277,74 @@ mod tests {
             "Chase",
             Some("Fraud alert: did you spend $42.15 at STORE?"),
         );
-        assert!(is_noise_chat(&c));
+        assert!(is_noise_chat(&c, &[]));
         let numeric = direct(
             "24273",
             "Chase",
             Some("Fraud alert: did you spend $42.15 at STORE?"),
         );
-        assert!(is_noise_chat(&numeric));
+        assert!(is_noise_chat(&numeric, &[]));
     }
 
     #[test]
     fn normal_friend_not_noise() {
-        let c = direct(
-            "+15551234567",
-            "Alex",
-            Some("Want to grab lunch tomorrow?"),
-        );
-        assert!(!is_noise_chat(&c));
-        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Hide));
-        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Only));
-        assert!(chat_passes_filters(&c, "", NoiseFilterMode::All));
+        let c = direct("+15551234567", "Alex", Some("Want to grab lunch tomorrow?"));
+        assert!(!is_noise_chat(&c, &[]));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Hide, &[]));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Only, &[]));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::All, &[]));
     }
 
     #[test]
-    fn group_never_noise() {
+    fn group_never_heuristic_noise() {
         let mut c = direct("334455", "334455", Some("Your code is 123456"));
         c.kind = ChatKind::Group;
-        assert!(!is_noise_chat(&c));
+        assert!(!is_noise_chat(&c, &[]));
+        assert!(is_noise_chat(&c, &[c.guid.clone()]));
+    }
+
+    #[test]
+    fn manual_noise_marks_friend() {
+        let c = direct("+15551234567", "Alex", Some("Want to grab lunch tomorrow?"));
+        let marks = vec![c.guid.clone()];
+        assert!(is_noise_chat(&c, &marks));
+        assert!(!chat_passes_filters(
+            &c,
+            "",
+            NoiseFilterMode::Hide,
+            &marks
+        ));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only, &marks));
     }
 
     #[test]
     fn text_filter_stacks() {
         let otp = direct("334455", "334455", Some("code 1111"));
         let friend = direct("+15551234567", "Bob", Some("hi"));
-        assert!(chat_passes_filters(&friend, "bob", NoiseFilterMode::Hide));
-        assert!(!chat_passes_filters(&otp, "bob", NoiseFilterMode::Hide));
-        assert!(chat_passes_filters(&otp, "334", NoiseFilterMode::Only));
+        assert!(chat_passes_filters(
+            &friend,
+            "bob",
+            NoiseFilterMode::Hide,
+            &[]
+        ));
+        assert!(!chat_passes_filters(&otp, "bob", NoiseFilterMode::Hide, &[]));
+        assert!(chat_passes_filters(&otp, "334", NoiseFilterMode::Only, &[]));
     }
 
     #[test]
     fn text_filter_matches_preview() {
-        let friend = direct(
-            "+15551234567",
-            "Alex",
-            Some("Want to grab lunch tomorrow?"),
-        );
+        let friend = direct("+15551234567", "Alex", Some("Want to grab lunch tomorrow?"));
         assert!(chat_passes_filters(
             &friend,
             "lunch",
-            NoiseFilterMode::All
+            NoiseFilterMode::All,
+            &[]
         ));
         assert!(!chat_passes_filters(
             &friend,
             "zzzz-nope",
-            NoiseFilterMode::All
+            NoiseFilterMode::All,
+            &[]
         ));
     }
 
@@ -327,12 +352,12 @@ mod tests {
     #[test]
     fn five_digit_short_code_94543() {
         let c = direct("94543", "94543", None);
-        assert!(is_noise_chat(&c));
-        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide));
-        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only));
+        assert!(is_noise_chat(&c, &[]));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide, &[]));
+        assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only, &[]));
         // Also with + prefix.
         let c2 = direct("+194543", "94543", None);
-        assert!(is_noise_chat(&c2));
+        assert!(is_noise_chat(&c2, &[]));
     }
 
     #[test]
@@ -348,7 +373,7 @@ mod tests {
         assert!(!is_code_only_body("Your code is 94543"));
         assert!(!is_code_only_body("Hey, here's the code: 123456"));
         assert!(!is_code_only_body("hi"));
-        assert!(!is_code_only_body(""));          // too short
+        assert!(!is_code_only_body("")); // too short
         assert!(!is_code_only_body("00000000000")); // 11 digits, too long
     }
 }

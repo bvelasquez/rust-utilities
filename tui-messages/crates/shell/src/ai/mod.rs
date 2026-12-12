@@ -1,5 +1,6 @@
 //! Thread AI: prompts, analysis orchestration helpers, and facts persistence.
 
+mod audit;
 mod cache;
 mod dedupe;
 mod dossier;
@@ -9,7 +10,9 @@ mod pace;
 mod prompt;
 #[cfg(test)]
 mod test_env;
+mod tone;
 
+pub use audit::{append_audit, recent_audit, AuditEntry};
 pub use cache::{
     load_feel_if_fingerprint, load_if_fingerprint, save_analysis, save_feel, CachedAnalysis,
     CachedFeel,
@@ -25,8 +28,16 @@ pub use prompt::{
     build_draft_user_prompt, build_feel_user_prompt, build_user_prompt, DRAFT_SYSTEM_PROMPT,
     FEEL_SYSTEM_PROMPT, SYSTEM_PROMPT,
 };
+pub use tone::{
+    backfill_from_outgoing, clear_overrides, delete_samples, dimension_str, effective_dimensions,
+    load_tone, override_str, record_outgoing, record_typed_send, reset_mined, save_tone,
+    set_mining_paused, set_override, tone_prompt_block, BackfillResult, ToneDimensions,
+    ToneOverrides, ToneProfile, ToneSample, ToneSampleSource, TONE_KEYS,
+};
 
-use tm_client::{AiClient, AiConfig, AiFact, DraftCritique, ThreadAnalysis, ThreadFeel};
+use tm_client::{
+    scrub_json_leak, AiClient, AiConfig, AiFact, DraftCritique, ThreadAnalysis, ThreadFeel,
+};
 use tm_proto::Message;
 
 /// Which reading the AI strip is showing.
@@ -133,7 +144,8 @@ impl AiSession {
     }
 
     pub fn apply_cached(&mut self, cached: &CachedAnalysis) {
-        self.summary = normalize_model_text(&cached.summary);
+        // Scrub in case an older cache saved a model JSON leak inside summary.
+        self.summary = scrub_json_leak(&normalize_model_text(&cached.summary));
         self.suggested_replies = cached
             .suggested_replies
             .iter()
@@ -147,7 +159,7 @@ impl AiSession {
     }
 
     pub fn apply_cached_feel(&mut self, cached: &CachedFeel) {
-        self.feel_summary = normalize_model_text(&cached.summary);
+        self.feel_summary = scrub_json_leak(&normalize_model_text(&cached.summary));
         self.feel_replies = cached
             .suggested_replies
             .iter()
@@ -187,8 +199,8 @@ pub fn normalize_model_text(s: &str) -> String {
 }
 
 pub fn normalize_analysis(mut analysis: ThreadAnalysis) -> ThreadAnalysis {
-    analysis.summary = normalize_model_text(&analysis.summary);
-    analysis.timing_note = normalize_model_text(&analysis.timing_note);
+    analysis.summary = scrub_json_leak(&normalize_model_text(&analysis.summary));
+    analysis.timing_note = scrub_json_leak(&normalize_model_text(&analysis.timing_note));
     analysis.pace = analysis.pace.trim().to_ascii_lowercase();
     analysis.suggested_replies = analysis
         .suggested_replies
@@ -215,8 +227,8 @@ pub fn normalize_analysis(mut analysis: ThreadAnalysis) -> ThreadAnalysis {
 
 /// Prefix brief summary with AI timing guidance when present.
 pub fn format_brief_with_timing(analysis: &ThreadAnalysis) -> String {
-    let summary = normalize_model_text(&analysis.summary);
-    let note = normalize_model_text(&analysis.timing_note);
+    let summary = scrub_json_leak(&normalize_model_text(&analysis.summary));
+    let note = scrub_json_leak(&normalize_model_text(&analysis.timing_note));
     let pace = analysis.pace.trim();
     let mut head = String::new();
     if !pace.is_empty() || analysis.needs_reply || !note.trim().is_empty() {
@@ -265,8 +277,7 @@ pub fn separate_me_and_them_facts(
 
 fn looks_like_about_me(text: &str) -> bool {
     let t = text.trim().to_ascii_lowercase();
-    let head = t
-        .starts_with("i ")
+    let head = t.starts_with("i ")
         || t.starts_with("i'")
         || t.starts_with("i’m")
         || t.starts_with("i’m ")
@@ -371,11 +382,11 @@ fn looks_like_about_them_only(text: &str) -> bool {
 }
 
 pub fn normalize_feel(mut feel: ThreadFeel) -> ThreadFeel {
-    feel.direction = normalize_model_text(&feel.direction);
-    feel.climate = normalize_model_text(&feel.climate);
-    feel.their_read = normalize_model_text(&feel.their_read);
-    feel.reply_posture = normalize_model_text(&feel.reply_posture);
-    feel.timing_note = normalize_model_text(&feel.timing_note);
+    feel.direction = scrub_json_leak(&normalize_model_text(&feel.direction));
+    feel.climate = scrub_json_leak(&normalize_model_text(&feel.climate));
+    feel.their_read = scrub_json_leak(&normalize_model_text(&feel.their_read));
+    feel.reply_posture = scrub_json_leak(&normalize_model_text(&feel.reply_posture));
+    feel.timing_note = scrub_json_leak(&normalize_model_text(&feel.timing_note));
     feel.pace = feel.pace.trim().to_ascii_lowercase();
     feel.undercurrents = feel
         .undercurrents
@@ -430,11 +441,7 @@ fn now_ms() -> i64 {
 pub fn take_window(messages: &[Message], n: u32) -> Vec<Message> {
     let n = n.max(1) as usize;
     let mut sorted = messages.to_vec();
-    sorted.sort_by(|a, b| {
-        a.sent_ms
-            .cmp(&b.sent_ms)
-            .then_with(|| a.guid.cmp(&b.guid))
-    });
+    sorted.sort_by(|a, b| a.sent_ms.cmp(&b.sent_ms).then_with(|| a.guid.cmp(&b.guid)));
     if sorted.len() <= n {
         sorted
     } else {
@@ -451,6 +458,7 @@ pub async fn analyze(
     let window = take_window(messages, ai.message_window);
     let mut user = build_user_prompt(chat_title, &window, now_ms());
     user.push_str(&dossier_prompt_block());
+    user.push_str(&tone_prompt_block());
     client
         .analyze_thread(SYSTEM_PROMPT, &user)
         .await
@@ -466,6 +474,7 @@ pub async fn analyze_feel(
     let window = take_window(messages, ai.message_window);
     let mut user = build_feel_user_prompt(chat_title, &window, now_ms());
     user.push_str(&dossier_prompt_block());
+    user.push_str(&tone_prompt_block());
     client
         .analyze_feel(FEEL_SYSTEM_PROMPT, &user)
         .await
@@ -493,10 +502,10 @@ pub fn format_feel(feel: &ThreadFeel) -> String {
         }
         parts.push(timing.trim_end().to_string());
     }
-    let direction = normalize_model_text(&feel.direction);
-    let climate = normalize_model_text(&feel.climate);
-    let their_read = normalize_model_text(&feel.their_read);
-    let posture = normalize_model_text(&feel.reply_posture);
+    let direction = scrub_json_leak(&normalize_model_text(&feel.direction));
+    let climate = scrub_json_leak(&normalize_model_text(&feel.climate));
+    let their_read = scrub_json_leak(&normalize_model_text(&feel.their_read));
+    let posture = scrub_json_leak(&normalize_model_text(&feel.reply_posture));
     if !direction.trim().is_empty() {
         parts.push(format!("Direction\n{}", direction.trim()));
     }
@@ -539,6 +548,7 @@ pub async fn critique_draft(
     let window = take_window(messages, ai.message_window.clamp(6, 20));
     let mut user = build_draft_user_prompt(chat_title, &window, draft, now_ms());
     user.push_str(&dossier_prompt_block());
+    user.push_str(&tone_prompt_block());
     let model = ai.effective_draft_model();
     client
         .critique_draft(&model, DRAFT_SYSTEM_PROMPT, &user)
@@ -600,6 +610,25 @@ mod tests {
         assert!(s.contains('\n'));
         assert!(!s.contains("\\n"));
         assert_eq!(s.lines().count(), 3);
+    }
+
+    #[test]
+    fn apply_cached_scrubs_json_leak_from_summary() {
+        let mut s = AiSession::default();
+        s.apply_cached(&CachedAnalysis {
+            fingerprint: "fp".into(),
+            summary: concat!(
+                "* Good beat one\n* Good beat two\", \"suggested_replies\": [], ",
+                "\"facts\": [{\"text\": \"leak\", \"category\": \"work\"}], ",
+                "\"needs_reply\": false, \"pace\": \"their_move\", \"timing_note\":"
+            )
+            .into(),
+            suggested_replies: vec![],
+            updated_ms: 1,
+        });
+        assert!(s.summary.contains("Good beat one"));
+        assert!(!s.summary.contains("suggested_replies"));
+        assert!(!s.summary.contains("\"category\""));
     }
 
     #[test]

@@ -131,6 +131,10 @@ pub(crate) fn unauthorized() -> ApiErrorResponse {
     ))
 }
 
+pub(crate) fn forbidden(msg: &str) -> ApiErrorResponse {
+    ApiErrorResponse(ApiError::new(tm_proto::ErrorCode::Forbidden, msg))
+}
+
 pub(crate) fn not_implemented() -> ApiErrorResponse {
     ApiErrorResponse(ApiError::new(
         tm_proto::ErrorCode::NotImplemented,

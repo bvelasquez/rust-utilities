@@ -36,6 +36,26 @@ pub struct ViewModel {
     pub ai_strip: Option<AiStripView>,
     /// True when AI is configured enough to show `a AI` in the status bar.
     pub ai_configured: bool,
+    /// Operate strip: Ready Replies badge + agent pending approve hint (one row).
+    pub operate_banner: Option<OperateBannerView>,
+}
+
+/// One-line Operate mode summary above the status bar.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OperateBannerView {
+    pub ready_count: usize,
+    pub ready_index: usize,
+    pub ready_chat_title: String,
+    pub agent_pending_count: usize,
+    /// First pending send preview (inline Approve/Reject targets this).
+    pub agent_preview: Option<AgentPendingBannerView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPendingBannerView {
+    pub client_id: String,
+    pub chat_label: String,
+    pub preview: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -76,6 +96,8 @@ pub struct ChatRow {
     pub unread: u32,
     pub is_group: bool,
     pub favorited: bool,
+    /// Manually marked as noise (distinct from heuristic OTP noise).
+    pub noise_marked: bool,
 }
 
 /// Sticky AI commentary strip above the composer.
@@ -252,6 +274,49 @@ pub enum Overlay {
     Facts(FactsView),
     Dossier(DossierView),
     DraftReview(DraftReviewView),
+    NeedsYou(NeedsYouView),
+    AgentPending(AgentPendingView),
+    Tone(ToneView),
+}
+
+/// Human approval queue for agent-submitted sends.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AgentPendingView {
+    pub items: Vec<AgentPendingRowView>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPendingRowView {
+    pub client_id: String,
+    pub chat_label: String,
+    pub preview: String,
+}
+
+/// Cross-inbox Needs You radar.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NeedsYouView {
+    pub filter: String,
+    pub items: Vec<NeedsYouRow>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsYouRow {
+    pub kind_label: String,
+    pub chat_guid: String,
+    pub title: String,
+    pub beat: String,
+    pub age_label: String,
+}
+
+/// Tone profile summary for the editor overlay.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ToneView {
+    pub mining_paused: bool,
+    pub sample_count: u32,
+    pub summary_lines: Vec<String>,
+    pub selected: usize,
 }
 
 /// Fuzzy picker (Ctrl-K).

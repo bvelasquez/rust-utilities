@@ -53,9 +53,7 @@ pub fn paste_text() -> Result<String, String> {
             return Ok(t);
         }
     }
-    Err(
-        "clipboard empty or unavailable — use terminal paste (Ctrl-Shift-V / Cmd-V)".into(),
-    )
+    Err("clipboard empty or unavailable — use terminal paste (Ctrl-Shift-V / Cmd-V)".into())
 }
 
 fn copy_arboard(text: &str) -> Result<(), String> {
@@ -273,9 +271,8 @@ mod tests {
 
     #[test]
     fn extracts_verification_code() {
-        let (t, is_code) = yank_message_text(
-            "Your verification code is 482913. It expires in 10 minutes.",
-        );
+        let (t, is_code) =
+            yank_message_text("Your verification code is 482913. It expires in 10 minutes.");
         assert!(is_code);
         assert_eq!(t, "482913");
     }
