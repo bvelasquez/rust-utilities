@@ -67,8 +67,11 @@ pub fn show_thread(
         });
 
     if vm.ai_strip.is_some() {
+        // Exact height keeps the dock from oscillating every frame when content
+        // swaps (loading ↔ brief). Drag still works via the resize grip.
         let ai_resp = egui::TopBottomPanel::bottom("ai_dock")
             .resizable(true)
+            .exact_height(layout.ai_height)
             .default_height(layout.ai_height)
             .min_height(110.0)
             .max_height(420.0)
@@ -78,35 +81,46 @@ pub fn show_thread(
                     actions.extend(show_ai_strip(ui, strip, theme));
                 }
             });
-        layout.ai_height = ai_resp.response.rect.height().clamp(110.0, 420.0);
+        let h = ai_resp.response.rect.height().clamp(110.0, 420.0);
+        // Only persist meaningful drag deltas — avoid 0.1px feedback loops.
+        if (h - layout.ai_height).abs() > 1.5 {
+            layout.ai_height = h;
+        }
     }
 
     let stick = state.thread_sel_from_bottom == 0;
+    // Per-chat scroll state — sharing one id made the previous chat's offset
+    // fight stick-to-bottom on open (visible bounce/jitter).
     let scroll_out = ScrollArea::vertical()
-        .id_salt("thread")
+        .id_salt(("thread", thread.chat_guid.as_str()))
         .stick_to_bottom(stick)
+        .animated(false)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(4.0);
-            if thread.loading_older {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new("Loading earlier messages…")
-                            .small()
-                            .color(theme.muted),
-                    );
-                });
-            } else if thread.has_older
-                && ui
-                    .add(
-                        egui::Button::new(RichText::new("Load earlier").color(theme.muted))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0_f32, theme.hairline)),
-                    )
-                    .clicked()
-            {
-                actions.push(Action::LoadOlder(thread.chat_guid.clone()));
+            // Hide top chrome while stick-to-bottom — prefetch still runs, but a
+            // spinner above the viewport used to flash on every chat open.
+            if !stick {
+                if thread.loading_older {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Loading earlier messages…")
+                                .small()
+                                .color(theme.muted),
+                        );
+                    });
+                } else if thread.has_older
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Load earlier").color(theme.muted))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, theme.hairline)),
+                        )
+                        .clicked()
+                {
+                    actions.push(Action::LoadOlder(thread.chat_guid.clone()));
+                }
             }
 
             let bubble_count = thread
@@ -139,6 +153,8 @@ pub fn show_thread(
                         seen_bubbles += 1;
                         let selected = thread.selected_item_index == Some(idx);
                         ui.add_space(4.0);
+                        // Never scroll_to_me while stick-to-bottom is on — both
+                        // fight and bounce the viewport on first paint.
                         if draw_bubble(
                             ui,
                             bubble,
@@ -146,7 +162,7 @@ pub fn show_thread(
                             theme,
                             textures,
                             state,
-                            scroll_selected && selected,
+                            scroll_selected && selected && !stick,
                         ) {
                             state.thread_sel_from_bottom = from_bottom;
                             state.focus = Focus::Thread;
@@ -158,9 +174,13 @@ pub fn show_thread(
             ui.add_space(8.0);
         });
 
+    // Infinite-scroll only when the user has scrolled toward the top.
+    // While stick-to-bottom is on, offset.y is often 0 for short threads —
+    // treating that as "near top" caused LoadOlder loops (shake/flash).
     if thread.has_older
         && !state.loading_older
-        && scroll_out.state.offset.y < 36.0
+        && !stick
+        && scroll_out.state.offset.y < 48.0
         && scroll_out.content_size.y > scroll_out.inner_rect.height() + 48.0
     {
         actions.push(Action::LoadOlder(thread.chat_guid.clone()));
@@ -524,39 +544,63 @@ fn show_attachment(
         ui.label(RichText::new(label).italics().color(theme.muted));
         return false;
     }
+    // Always consume the same slot so decode/select never reflows the thread.
+    let slot = if selected {
+        egui::vec2(280.0, 220.0)
+    } else {
+        egui::vec2(240.0, 180.0)
+    };
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(slot, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        theme.surface,
+        Stroke::new(1.0_f32, theme.hairline),
+        egui::StrokeKind::Inside,
+    );
     if let Some(tex) = textures.get(id) {
-        let max = if selected {
-            egui::vec2(480.0, 480.0)
-        } else {
-            egui::vec2(240.0, 200.0)
-        };
-        ui.add_space(4.0);
-        ui.add(
-            egui::Image::from_texture(tex)
-                .maintain_aspect_ratio(true)
-                .fit_to_original_size(1.0_f32)
-                .max_size(max)
-                .corner_radius(CornerRadius::same(10)),
-        );
+        let size = tex.size_vec2();
+        let scale = (rect.width() / size.x).min(rect.height() / size.y).min(1.0);
+        let draw = size * scale;
+        let image_rect = egui::Rect::from_center_size(rect.center(), draw);
+        egui::Image::from_texture(tex)
+            .maintain_aspect_ratio(true)
+            .fit_to_exact_size(draw)
+            .corner_radius(CornerRadius::same(10))
+            .paint_at(ui, image_rect);
         return false;
     }
     match state.images.get(id) {
         Some(ThumbStatus::Failed(err)) => {
-            ui.label(
-                RichText::new(format!("Image failed: {err}"))
-                    .small()
-                    .color(theme.err),
+            ui.put(
+                rect,
+                egui::Label::new(
+                    RichText::new(format!("Image failed: {err}"))
+                        .small()
+                        .color(theme.err),
+                ),
             );
         }
         Some(ThumbStatus::Pending) | None if bubble.image_loading || selected => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Loading image…").small().color(theme.muted));
-            });
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading…").small().color(theme.muted));
+                    });
+                },
+            );
         }
         _ => {
             let label = bubble.attachment_label.as_deref().unwrap_or("Image");
-            ui.label(RichText::new(label).italics().color(theme.muted));
+            ui.put(
+                rect,
+                egui::Label::new(RichText::new(label).italics().color(theme.muted)),
+            );
         }
     }
     false
@@ -656,6 +700,7 @@ fn show_ai_strip(ui: &mut Ui, strip: &tm_shell::AiStripView, theme: &Theme) -> V
                 ScrollArea::vertical()
                     .id_salt("ai-summary")
                     .stick_to_bottom(true)
+                    .animated(false)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());

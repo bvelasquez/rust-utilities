@@ -84,6 +84,8 @@ pub struct GuiApp {
     scroll_thread: bool,
     quit: bool,
     agent_pending_boot: bool,
+    /// Chat to prefetch after the first stable paint (avoids open-time bounce).
+    pending_prefetch_guid: Option<String>,
 }
 
 impl Drop for GuiApp {
@@ -145,6 +147,7 @@ pub fn run() -> anyhow::Result<()> {
         scroll_thread: false,
         quit: false,
         agent_pending_boot: false,
+        pending_prefetch_guid: None,
     };
 
     // `enter` lets `tokio::spawn` inside the outbox see this thread's runtime.
@@ -218,6 +221,12 @@ impl eframe::App for GuiApp {
         let ui_actions = self.draw(ctx, &vm, &snap.chats);
         if self.execute(ui_actions) {
             ctx.request_repaint();
+        }
+        // Prefetch after paint so LoadOlder doesn't resize the first frame.
+        if let Some(guid) = self.pending_prefetch_guid.take() {
+            if self.state.open_chat_guid.as_deref() == Some(guid.as_str()) {
+                self.maybe_prefetch_history(&guid);
+            }
         }
         // Key and button handlers set `ai_request_pending` after the first tick.
         self.tick_ai();
@@ -412,7 +421,10 @@ impl GuiApp {
                     scroll_list,
                 ));
             });
-        self.layout.side_width = side.response.rect.width().clamp(220.0, 480.0);
+        let w = side.response.rect.width().clamp(220.0, 480.0);
+        if (w - self.layout.side_width).abs() > 1.5 {
+            self.layout.side_width = w;
+        }
 
         egui::CentralPanel::default()
             .frame(panel_frame(theme.bg).inner_margin(egui::Margin::symmetric(16, 12)))
@@ -1293,10 +1305,12 @@ impl GuiApp {
             self.state.ai.generation = self.state.ai.generation.saturating_add(1);
             self.state.ai.chat_guid = Some(guid.clone());
             self.state.ai.clear_display();
-            self.textures.clear();
+            // Keep textures. Do not set scroll_thread here — stick-to-bottom
+            // already pins the newest messages; scroll_to_me fought it (bounce).
         }
         self.mark_chat_viewed_guid(&guid);
-        self.maybe_prefetch_history(&guid);
+        // Defer history prefetch one tick so the first paint is stable.
+        self.pending_prefetch_guid = Some(guid.clone());
         let _ = std::fs::write(
             tm_client::data_dir().join("last_open_chat"),
             guid.as_bytes(),
