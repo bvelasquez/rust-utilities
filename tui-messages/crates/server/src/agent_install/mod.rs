@@ -40,10 +40,16 @@ pub fn cli_shim_path() -> PathBuf {
         .join(".local/bin/tmd")
 }
 
-/// Write `Contents/Info.plist` (and `PkgInfo`) for the app wrapper.
+/// Write `Contents/Info.plist`, `PkgInfo`, and `Resources/AppIcon.icns`.
 pub fn ensure_app_bundle_metadata(app: &Path) -> io::Result<()> {
     let contents = app.join("Contents");
     fs::create_dir_all(contents.join("MacOS"))?;
+    let resources = contents.join("Resources");
+    fs::create_dir_all(&resources)?;
+    fs::write(
+        resources.join("AppIcon.icns"),
+        include_bytes!("../../assets/AppIcon.icns"),
+    )?;
     let info = contents.join("Info.plist");
     // Use a normal string so `\t` becomes real tabs (raw strings leave `\t` literal).
     let plist = "\
@@ -55,6 +61,8 @@ pub fn ensure_app_bundle_metadata(app: &Path) -> io::Result<()> {
 \t<string>en</string>\n\
 \t<key>CFBundleExecutable</key>\n\
 \t<string>tmd</string>\n\
+\t<key>CFBundleIconFile</key>\n\
+\t<string>AppIcon</string>\n\
 \t<key>CFBundleIdentifier</key>\n\
 \t<string>com.tui-messages.tmd</string>\n\
 \t<key>CFBundleInfoDictionaryVersion</key>\n\

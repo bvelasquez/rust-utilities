@@ -1,5 +1,9 @@
 # tui-messages
 
+<p align="center">
+  <img src="docs/images/tm-icon.png" alt="tui-messages icon" width="128" height="128" />
+</p>
+
 **Your iMessage inbox — on every machine you own.**
 
 ![tui-messages TUI](docs/images/tui-messages-hero.jpg)

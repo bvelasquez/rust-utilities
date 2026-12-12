@@ -146,12 +146,16 @@ pub fn run() -> anyhow::Result<()> {
     // `enter` lets `tokio::spawn` inside the outbox see this thread's runtime.
     // `block_on` above must finish first; nesting it under `enter` panics.
     let _guard = rt.enter();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_title("Messages")
+        .with_app_id("tm-gui");
+    if let Some(icon) = crate::icon::load_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_title("Messages")
-            .with_app_id("tm-gui"),
+        viewport,
         persist_window: true,
         ..Default::default()
     };

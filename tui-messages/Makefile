@@ -62,7 +62,14 @@ install-client:
 	install -d $(PREFIX)
 	install -m 0755 $(TM_BIN) $(PREFIX)/tm
 	install -m 0755 $(TM_GUI_BIN) $(PREFIX)/tm-gui
-	@echo "installed $(PREFIX)/tm and $(PREFIX)/tm-gui"
+	@# Desktop entry + hicolor icon so tm-gui shows in app launchers / taskbars.
+	install -d $(HOME)/.local/share/applications
+	install -d $(HOME)/.local/share/icons/hicolor/256x256/apps
+	install -m 0644 assets/icon/tm-gui.desktop $(HOME)/.local/share/applications/tm-gui.desktop
+	install -m 0644 assets/icon/tm-icon-256.png $(HOME)/.local/share/icons/hicolor/256x256/apps/tm-gui.png
+	-gtk-update-icon-cache -f -t $(HOME)/.local/share/icons/hicolor 2>/dev/null || true
+	-update-desktop-database $(HOME)/.local/share/applications 2>/dev/null || true
+	@echo "installed $(PREFIX)/tm and $(PREFIX)/tm-gui (+ desktop icon)"
 
 uninstall:
 	rm -f $(PREFIX)/tmd $(PREFIX)/tm $(PREFIX)/tm-gui

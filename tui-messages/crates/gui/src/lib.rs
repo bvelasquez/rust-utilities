@@ -5,6 +5,7 @@
 
 mod app;
 mod clipboard;
+mod icon;
 mod persist;
 mod theme;
 mod time;
