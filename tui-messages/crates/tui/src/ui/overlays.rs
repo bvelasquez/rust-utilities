@@ -46,6 +46,7 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         Overlay::NeedsYou(n) => draw_needs_you(frame, popup, theme, n),
         Overlay::AgentPending(a) => draw_agent_pending(frame, popup, theme, a),
         Overlay::Tone(t) => draw_tone(frame, popup, theme, t),
+        Overlay::Spam(s) => draw_spam(frame, popup, theme, s),
     }
 }
 
@@ -575,6 +576,49 @@ fn draw_tone(frame: &mut Frame, area: Rect, theme: &Theme, view: &crate::viewmod
     lines.push(Line::from(Span::raw("")));
     lines.push(Line::from(Span::styled(
         " Esc close",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_spam(frame: &mut Frame, area: Rect, theme: &Theme, view: &crate::viewmodel::SpamView) {
+    let block = modal_block("Spam & blocked", theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines: Vec<Line> = Vec::new();
+    if view.rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No spam or blocked contacts.",
+            theme.style_text().bg(theme.surface),
+        )));
+        lines.push(Line::from(Span::styled(
+            " In a direct thread: Shift+S spam, Shift+B blocked.",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else {
+        for (i, row) in view.rows.iter().enumerate() {
+            let selected = i == view.selected;
+            let style = if selected {
+                theme.style_selected_row()
+            } else {
+                theme.style_text().bg(theme.surface)
+            };
+            let title = truncate_ellipsis(&row.title, 22);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {title:<22} "), style),
+                Span::styled(format!("{:<8} ", row.status_label), style),
+                Span::styled(truncate_ellipsis(&row.handle, 24).to_string(), style),
+            ]));
+        }
+    }
+    lines.push(Line::from(Span::raw("")));
+    lines.push(Line::from(Span::styled(
+        " Enter open · s spam · b blocked · x clear · Esc close",
         theme.style_muted().bg(theme.surface),
     )));
     frame.render_widget(

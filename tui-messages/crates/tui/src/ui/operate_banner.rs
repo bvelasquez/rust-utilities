@@ -19,16 +19,16 @@ pub fn draw_operate_banner(frame: &mut Frame, vm: &ViewModel, area: Rect, theme:
         return;
     }
 
-    fill_rect(frame, area, ratatui::style::Style::default().bg(theme.surface));
+    fill_rect(
+        frame,
+        area,
+        ratatui::style::Style::default().bg(theme.surface),
+    );
 
     let mut spans = Vec::new();
     if banner.ready_count > 0 {
         spans.push(Span::styled(
-            format!(
-                "Ready {}/{}",
-                banner.ready_index + 1,
-                banner.ready_count
-            ),
+            format!("Ready {}/{}", banner.ready_index + 1, banner.ready_count),
             theme.style_accent().add_modifier(Modifier::BOLD),
         ));
         if !banner.ready_chat_title.is_empty() {
@@ -38,10 +38,7 @@ pub fn draw_operate_banner(frame: &mut Frame, vm: &ViewModel, area: Rect, theme:
                 theme.style_text(),
             ));
         }
-        spans.push(Span::styled(
-            "  [ ] Ctrl-Y send",
-            theme.style_muted(),
-        ));
+        spans.push(Span::styled("  [ ] Ctrl-Y send", theme.style_muted()));
     }
     if banner.agent_pending_count > 0 {
         if !spans.is_empty() {

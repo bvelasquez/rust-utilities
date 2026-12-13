@@ -1,10 +1,12 @@
 use tm_client::{PendingMessage, SyncStatus};
-use tm_proto::{Chat, Message};
+use tm_proto::{Chat, ContactMark, Message};
 
 /// Read-only cache/outbox view for one frame.
 #[derive(Debug, Clone)]
 pub struct DataSnapshot {
     pub chats: Vec<Chat>,
+    /// Server-synced spam/blocked contacts (replica of `GET /v1/marks`).
+    pub marks: Vec<ContactMark>,
     pub open_messages: Vec<Message>,
     pub pending: Vec<PendingMessage>,
     pub status: SyncStatus,
@@ -16,6 +18,7 @@ impl Default for DataSnapshot {
     fn default() -> Self {
         Self {
             chats: Vec::new(),
+            marks: Vec::new(),
             open_messages: Vec::new(),
             pending: Vec::new(),
             status: SyncStatus::Connecting,
@@ -34,6 +37,7 @@ impl DataSnapshot {
         min_messages_for_older: usize,
     ) -> Result<Self, tm_client::ClientError> {
         let chats = cache.chats()?;
+        let marks = cache.marks()?;
         let mut open_messages = Vec::new();
         let mut pending = Vec::new();
         let mut has_older = false;
@@ -61,6 +65,7 @@ impl DataSnapshot {
 
         Ok(Self {
             chats,
+            marks,
             open_messages,
             pending,
             status,

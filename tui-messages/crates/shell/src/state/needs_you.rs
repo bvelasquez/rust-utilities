@@ -100,11 +100,14 @@ where
                         kind: NeedsYouKind::WaitingOnYou,
                         chat_guid: chat.guid.clone(),
                         title: chat.name.clone(),
-                        beat: truncate(if preview.is_empty() {
-                            p.alert.as_str()
-                        } else {
-                            preview
-                        }, 80),
+                        beat: truncate(
+                            if preview.is_empty() {
+                                p.alert.as_str()
+                            } else {
+                                preview
+                            },
+                            80,
+                        ),
                         age_label: p.since_them_label.clone(),
                         age_ms: p.current_gap_ms,
                     });
@@ -119,11 +122,14 @@ where
                         kind: NeedsYouKind::YouPromised,
                         chat_guid: chat.guid.clone(),
                         title: chat.name.clone(),
-                        beat: truncate(if preview.is_empty() {
-                            p.alert.as_str()
-                        } else {
-                            preview
-                        }, 80),
+                        beat: truncate(
+                            if preview.is_empty() {
+                                p.alert.as_str()
+                            } else {
+                                preview
+                            },
+                            80,
+                        ),
                         age_label: p.since_me_label.clone(),
                         age_ms: p
                             .last_from_me_ms
@@ -132,9 +138,8 @@ where
                     });
                     continue;
                 }
-                _
-                    if matches!(p.cadence, CadenceRead::Dropped | CadenceRead::Distance)
-                        && p.ball == BallIn::Court =>
+                _ if matches!(p.cadence, CadenceRead::Dropped | CadenceRead::Distance)
+                    && p.ball == BallIn::Court =>
                 {
                     cold.push(NeedsYouItem {
                         kind: NeedsYouKind::GoingCold,

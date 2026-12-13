@@ -37,6 +37,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: NoiseCmd,
     },
+    /// Server-synced spam and blocked contacts.
+    Marks {
+        #[command(subcommand)]
+        cmd: MarksCmd,
+    },
     /// Local messaging voice profile (show / overrides / mining).
     Tone {
         #[command(subcommand)]
@@ -70,6 +75,19 @@ pub enum ToneCmd {
         /// Max new samples to add (default 40, capped at 40).
         #[arg(long, default_value_t = 40)]
         limit: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MarksCmd {
+    /// List spam and blocked contacts.
+    List,
+    /// Set a direct chat's contact to spam, blocked, or clear.
+    Set {
+        /// Chat GUID, name fragment, phone, or email.
+        chat: String,
+        /// `spam`, `blocked`, or `clear`.
+        status: String,
     },
 }
 
@@ -115,6 +133,10 @@ pub struct ConnectArgs {
 pub struct ChatsArgs {
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
+
+    /// Include contacts marked spam or blocked.
+    #[arg(long)]
+    pub spam: bool,
 }
 
 #[derive(Args)]
@@ -134,6 +156,10 @@ pub struct SearchArgs {
     /// Maximum hits to return (1–100).
     #[arg(long, default_value_t = 50)]
     pub limit: u32,
+
+    /// Include hits from contacts marked spam or blocked.
+    #[arg(long)]
+    pub spam: bool,
 }
 
 #[derive(Args)]

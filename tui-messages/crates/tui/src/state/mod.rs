@@ -4,7 +4,7 @@ mod keys;
 
 pub use keys::{apply_paste, handle_key, sync_list_selection, KeyContext, OverlayChoice};
 pub use tm_shell::state::{
-    build_view_model, build_view_model_with_ai, noise, overlay, selected_image_for_graphics,
+    build_view_model, build_view_model_with_ai, marks, noise, overlay, selected_image_for_graphics,
     sort_chats_favorites_first, Action, AppState, DataSnapshot, OverlayState,
 };
 

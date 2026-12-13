@@ -10,8 +10,8 @@
 //! test runtime: [`subscribe_notifies_on_append`] uses `watch::Receiver`.
 
 use tm_proto::{
-    Chat, ChatKind, DeliveryState, EventData, Message, MessageKind, OutboxItem, OutboxState,
-    Participant,
+    Chat, ChatKind, DeliveryState, EventData, MarkStatus, Message, MessageKind, OutboxItem,
+    OutboxState, Participant,
 };
 
 use crate::store::{OutboxCreate, Store, StoreResult};
@@ -35,6 +35,7 @@ pub fn run_all(make: &dyn Fn() -> Box<dyn Store>) {
     outbox_updates_emit_events(make);
     retention_and_oldest_seq(make, None);
     rebuild_resets_epoch_and_seq(make);
+    contact_marks_survive_rebuild(make);
     subscribe_notifies_on_append(make);
     meta_roundtrip(make);
     sync_bounds_matches_parts(make);
@@ -730,6 +731,63 @@ pub fn retention_and_oldest_seq(
 }
 
 /// Rebuild drops the replicated cache, keeps outbox and meta, and restarts seq.
+/// Contact marks upsert, clear, and stay after `rebuild` wipes chats and events.
+pub fn contact_marks_survive_rebuild(make: &dyn Fn() -> Box<dyn Store>) {
+    let store = make();
+    must(
+        store.append(vec![EventData::ContactMark {
+            handle: "+15551234567".into(),
+            status: MarkStatus::Spam,
+            updated_ms: 10,
+        }]),
+        "spam",
+    );
+    let marks = must(store.list_marks(), "list");
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].handle, "+15551234567");
+    assert_eq!(marks[0].status, MarkStatus::Spam);
+    let events = must(store.events_after(0, 10), "events");
+    assert!(matches!(
+        events[0].data,
+        EventData::ContactMark {
+            status: MarkStatus::Spam,
+            ..
+        }
+    ));
+
+    must(
+        store.append(vec![EventData::ContactMark {
+            handle: "+15551234567".into(),
+            status: MarkStatus::Blocked,
+            updated_ms: 20,
+        }]),
+        "blocked",
+    );
+    let marks = must(store.list_marks(), "replaced");
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].status, MarkStatus::Blocked);
+    assert_eq!(marks[0].updated_ms, 20);
+
+    must(store.rebuild(), "rebuild");
+    let marks = must(store.list_marks(), "after rebuild");
+    assert_eq!(marks.len(), 1, "marks survive rebuild");
+    assert_eq!(marks[0].status, MarkStatus::Blocked);
+    assert_eq!(must(store.head_seq(), "head"), 0, "log restarted");
+
+    must(
+        store.append(vec![EventData::ContactMark {
+            handle: "+15551234567".into(),
+            status: MarkStatus::Clear,
+            updated_ms: 30,
+        }]),
+        "clear",
+    );
+    assert!(
+        must(store.list_marks(), "cleared").is_empty(),
+        "clear deletes the row"
+    );
+}
+
 pub fn rebuild_resets_epoch_and_seq(make: &dyn Fn() -> Box<dyn Store>) {
     let store = make();
     let epoch = store.epoch();

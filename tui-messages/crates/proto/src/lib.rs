@@ -15,17 +15,20 @@
 pub mod api;
 pub mod error;
 pub mod events;
+pub mod handle;
 pub mod link;
 pub mod model;
 pub mod pair;
 
 pub use api::{
-    Capabilities, CapabilityLimits, ChatsPage, CliHint, FeatureFlags, Info, MessagesPage,
-    SearchHit, SearchPage, SendRequest, SyncQuery, SyncResponse, DEFAULT_SYNC_LIMIT,
-    MAX_ATTACHMENT_BYTES, MAX_SEARCH_LIMIT, MAX_SYNC_LIMIT, MAX_TEXT_BYTES, MAX_WAIT_SECS,
+    Capabilities, CapabilityLimits, ChatsPage, CliHint, FeatureFlags, Info, MarksPage,
+    MessagesPage, PutMarkRequest, SearchHit, SearchPage, SendRequest, SyncQuery, SyncResponse,
+    DEFAULT_SYNC_LIMIT, MAX_ATTACHMENT_BYTES, MAX_SEARCH_LIMIT, MAX_SYNC_LIMIT, MAX_TEXT_BYTES,
+    MAX_WAIT_SECS,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
-pub use events::{Event, EventData, OutboxItem, OutboxState};
+pub use events::{ContactMark, Event, EventData, MarkStatus, OutboxItem, OutboxState};
+pub use handle::{normalize_handle, normalize_phone};
 pub use link::{LinkError, TmLink};
 pub use model::{
     AttachmentMeta, Chat, ChatKind, DeliveryState, Message, MessageKind, MessagePreview,
@@ -69,6 +72,8 @@ pub mod capabilities {
     pub const MARK_READ: &str = "mark_read";
     /// Queue a send for human approval (`require_approval`, then approve/reject).
     pub const AGENT_PENDING_SEND: &str = "agent.pending_send";
+    /// Contact spam/blocked marks (`GET`/`PUT /v1/marks`).
+    pub const MARKS: &str = "marks";
 
     /// Token scopes on an authenticated `GET /v1/capabilities` document.
     ///
@@ -83,6 +88,8 @@ pub mod capabilities {
         pub const DEVICE_ADMIN: &str = "device_admin";
         /// Queue a send that waits for human approval (`agent.pending_send`).
         pub const SEND_PENDING: &str = "send_pending";
+        /// Write contact spam/blocked marks (`PUT /v1/marks`).
+        pub const MARKS: &str = "marks";
     }
 
     /// Scopes for interactive human clients (tm / tm-gui).
@@ -93,6 +100,7 @@ pub mod capabilities {
         scope::SEND_ATTACHMENT,
         scope::DEVICE_ADMIN,
         scope::SEND_PENDING,
+        scope::MARKS,
     ];
 
     /// Default scopes for agent-style pairing (queue-only send).

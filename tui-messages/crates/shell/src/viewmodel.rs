@@ -38,6 +38,8 @@ pub struct ViewModel {
     pub ai_configured: bool,
     /// Operate strip: Ready Replies badge + agent pending approve hint (one row).
     pub operate_banner: Option<OperateBannerView>,
+    /// How many contacts are marked spam or blocked.
+    pub spam_count: usize,
 }
 
 /// One-line Operate mode summary above the status bar.
@@ -277,6 +279,22 @@ pub enum Overlay {
     NeedsYou(NeedsYouView),
     AgentPending(AgentPendingView),
     Tone(ToneView),
+    Spam(SpamView),
+}
+
+/// Spam and blocked contacts.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SpamView {
+    pub rows: Vec<SpamRow>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpamRow {
+    pub handle: String,
+    pub title: String,
+    pub status_label: String,
+    pub chat_guid: Option<String>,
 }
 
 /// Human approval queue for agent-submitted sends.

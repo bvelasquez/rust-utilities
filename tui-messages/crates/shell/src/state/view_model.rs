@@ -9,7 +9,7 @@ use crate::viewmodel::{
     AgentPendingBannerView, AgentPendingRowView, AgentPendingView, AiStripView, Bubble,
     BubbleStatus, ChatRow, ComposerView, ConnectionStatus, DossierView, DraftReviewView, FactRow,
     FactsView, NeedsYouRow, NeedsYouView, NewMessageView, OperateBannerView, Overlay, ReactionChip,
-    ThreadItem, ThreadView, ToneView, ViewModel,
+    SpamRow, SpamView, ThreadItem, ThreadView, ToneView, ViewModel,
 };
 
 pub fn build_view_model(
@@ -41,7 +41,7 @@ pub fn build_view_model_with_ai(
                 &state.chat_filter,
                 state.noise_filter,
                 &state.noise_guids,
-            )
+            ) && !super::marks::is_marked(c, &data.marks)
         })
         .map(|c| {
             let unread = state.effective_unread(&c.guid, c.last_activity_ms, c.unread_count);
@@ -141,6 +141,7 @@ pub fn build_view_model_with_ai(
         ai_strip,
         ai_configured,
         operate_banner,
+        spam_count: super::marks::spam_contacts(&data.chats, &data.marks).len(),
     }
 }
 
@@ -160,12 +161,10 @@ fn build_operate_banner(state: &AppState, chats: &[tm_proto::Chat]) -> Option<Op
         .get(ready_index)
         .map(|r| r.chat_title.clone())
         .unwrap_or_default();
-    let agent_preview = state.agent_pending.first().map(|e| {
-        AgentPendingBannerView {
-            client_id: e.client_id.clone(),
-            chat_label: agent_chat_label(e, chats),
-            preview: truncate_preview(&e.text, 72),
-        }
+    let agent_preview = state.agent_pending.first().map(|e| AgentPendingBannerView {
+        client_id: e.client_id.clone(),
+        chat_label: agent_chat_label(e, chats),
+        preview: truncate_preview(&e.text, 72),
     });
     Some(OperateBannerView {
         ready_count,
@@ -176,16 +175,16 @@ fn build_operate_banner(state: &AppState, chats: &[tm_proto::Chat]) -> Option<Op
     })
 }
 
-fn agent_chat_label(entry: &super::agent_pending::AgentPendingEntry, chats: &[tm_proto::Chat]) -> String {
+fn agent_chat_label(
+    entry: &super::agent_pending::AgentPendingEntry,
+    chats: &[tm_proto::Chat],
+) -> String {
     if let Some(ref g) = entry.chat_guid {
         if let Some(c) = chats.iter().find(|c| &c.guid == g) {
             return c.name.clone();
         }
     }
-    entry
-        .to
-        .clone()
-        .unwrap_or_else(|| "Conversation".into())
+    entry.to.clone().unwrap_or_else(|| "Conversation".into())
 }
 
 fn truncate_preview(text: &str, max: usize) -> String {
@@ -193,7 +192,10 @@ fn truncate_preview(text: &str, max: usize) -> String {
     if line.chars().count() <= max {
         return line.to_string();
     }
-    format!("{}…", line.chars().take(max.saturating_sub(1)).collect::<String>())
+    format!(
+        "{}…",
+        line.chars().take(max.saturating_sub(1)).collect::<String>()
+    )
 }
 
 /// Favorites first (by activity), then the rest by activity DESC.
@@ -604,7 +606,8 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
     let _ = now_ms;
     match &state.overlay {
         Some(OverlayState::QuickSwitcher { query, selected }) => {
-            let mut view = quick_switcher_results(&data.chats, query, 20);
+            let inbox = super::marks::inbox_chats(&data.chats, &data.marks);
+            let mut view = quick_switcher_results(&inbox, query, 20);
             view.selected = (*selected).min(view.results.len().saturating_sub(1));
             Some(Overlay::QuickSwitcher(view))
         }
@@ -712,12 +715,16 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
             }))
         }
         Some(OverlayState::NeedsYou { filter, selected }) => {
-            let items = super::needs_you::build_needs_you(
-                &data.chats,
-                &state.noise_guids,
-                now_ms,
-                |_| Vec::new(),
-            );
+            let inbox: Vec<_> = data
+                .chats
+                .iter()
+                .filter(|chat| !super::marks::is_marked(chat, &data.marks))
+                .cloned()
+                .collect();
+            let items =
+                super::needs_you::build_needs_you(&inbox, &state.noise_guids, now_ms, |_| {
+                    Vec::new()
+                });
             let q = filter.trim().to_ascii_lowercase();
             let rows: Vec<NeedsYouRow> = items
                 .into_iter()
@@ -764,6 +771,26 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
             };
             Some(Overlay::AgentPending(AgentPendingView {
                 items,
+                selected: sel,
+            }))
+        }
+        Some(OverlayState::Spam { selected }) => {
+            let rows: Vec<SpamRow> = super::marks::spam_contacts(&data.chats, &data.marks)
+                .into_iter()
+                .map(|row| SpamRow {
+                    handle: row.handle,
+                    title: row.title,
+                    status_label: row.status.as_str().to_string(),
+                    chat_guid: row.chat_guid,
+                })
+                .collect();
+            let sel = if rows.is_empty() {
+                0
+            } else {
+                (*selected).min(rows.len().saturating_sub(1))
+            };
+            Some(Overlay::Spam(SpamView {
+                rows,
                 selected: sel,
             }))
         }

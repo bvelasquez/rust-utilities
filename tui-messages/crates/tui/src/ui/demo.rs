@@ -126,5 +126,6 @@ pub fn sample_view_model() -> ViewModel {
         ai_strip: None,
         ai_configured: false,
         operate_banner: None,
+        spam_count: 0,
     }
 }

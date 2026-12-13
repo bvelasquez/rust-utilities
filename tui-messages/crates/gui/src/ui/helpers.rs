@@ -163,7 +163,11 @@ pub fn tool_button_colored(
     theme: &Theme,
     active: bool,
 ) -> egui::Response {
-    let fill = if active { theme.selected } else { theme.surface };
+    let fill = if active {
+        theme.selected
+    } else {
+        theme.surface
+    };
     let stroke = if active {
         Stroke::new(1.0_f32, theme.accent)
     } else {
@@ -178,4 +182,3 @@ pub fn tool_button_colored(
             .min_size(egui::vec2(0.0, 26.0)),
     )
 }
-

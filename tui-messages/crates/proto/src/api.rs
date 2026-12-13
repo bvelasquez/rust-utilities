@@ -75,6 +75,12 @@ pub struct FeatureFlags {
     pub reactions_send: bool,
     #[serde(rename = "agent.pending_send")]
     pub agent_pending_send: bool,
+    /// Contact spam/blocked marks (`GET`/`PUT /v1/marks`).
+    ///
+    /// Defaults to false so a capabilities document from an older server still
+    /// decodes.
+    #[serde(default)]
+    pub marks: bool,
 }
 
 impl FeatureFlags {
@@ -90,6 +96,7 @@ impl FeatureFlags {
             mark_read: false,
             reactions_send: false,
             agent_pending_send: true,
+            marks: true,
         }
     }
 }
@@ -349,6 +356,19 @@ impl SendRequest {
     }
 }
 
+/// `GET /v1/marks`. Rows are `spam` or `blocked` only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarksPage {
+    pub marks: Vec<crate::ContactMark>,
+}
+
+/// `PUT /v1/marks`. `status` is `spam`, `blocked`, or `clear`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutMarkRequest {
+    pub handle: String,
+    pub status: crate::MarkStatus,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +473,7 @@ mod tests {
         assert_eq!(v["features"]["mark_read"], false);
         assert_eq!(v["features"]["reactions.send"], false);
         assert_eq!(v["features"]["agent.pending_send"], true);
+        assert_eq!(v["features"]["marks"], true);
     }
 
     #[test]
@@ -474,7 +495,8 @@ mod tests {
                 "send",
                 "send_attachment",
                 "device_admin",
-                "send_pending"
+                "send_pending",
+                "marks"
             ]
         );
         assert_eq!(v["limits"]["text_bytes"], 16384);

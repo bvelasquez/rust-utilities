@@ -354,6 +354,7 @@ async fn handle_reset(
     resp: &tm_proto::SyncResponse,
     updates_tx: &mpsc::UnboundedSender<SyncUpdate>,
 ) -> Result<()> {
+    let marks = client.marks_snapshot().await?;
     let mut all_chats = Vec::new();
     let mut before: Option<i64> = None;
     let mut before_guid: Option<String> = None;
@@ -384,6 +385,7 @@ async fn handle_reset(
             .map_err(|_| ClientError::Cache("lock".into()))?;
         c.reset(&resp.epoch, resp.next_cursor)?;
         c.store_chats(&all_chats)?;
+        c.replace_marks(&marks)?;
     }
 
     let _ = updates_tx.send(SyncUpdate::ChatsChanged);
@@ -416,6 +418,9 @@ fn apply_delta(
             }
             EventData::OutboxUpdate { outbox } => {
                 outbox_ids.insert(outbox.client_id.clone());
+            }
+            EventData::ContactMark { .. } => {
+                chats_changed = true;
             }
             EventData::Unknown => {}
         }

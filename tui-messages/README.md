@@ -121,6 +121,7 @@ Keys never print via `tm config`. Env: `TM_AI_API_KEY`, `TM_AI_BASE_URL`, `TM_AI
 - **Favorites** — `*` / ★ · pinned to top (`favorite_guids`)
 - **Noise filter** — All / People / Noise-only (`n` in GUI)
 - **Manual noise** — Shift+N · **Noise** · `tm noise add|remove <chat>`
+- **Spam & blocked** — server-synced hide list. GUI: Shift+S or **Spam**, then Spam/Block on a direct thread. TUI: `S` opens the list; in a direct thread Shift+S / Shift+B marks. `tm marks list` and `tm marks set <chat> spam|blocked|clear`. This does not block the sender in Messages.
 
 ---
 
@@ -141,6 +142,7 @@ tm capabilities --json
 | `tm facts` | Local Them facts (no model call) |
 | `tm tone` | Show / set / pause · `tm tone backfill` |
 | `tm noise` | Manual noise marks |
+| `tm marks` | Server-synced spam / blocked contacts |
 | `tm send --pending` | Queue `agent_pending` — human Approves in the client |
 | `tm audit` | Local approve / reject / pending log |
 | `tm send` | Immediate send — needs a **full-trust** device |

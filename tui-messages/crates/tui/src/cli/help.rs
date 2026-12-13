@@ -72,6 +72,7 @@ pub(crate) fn offline_document() -> Value {
                 {"name": "send", "summary": "Send text; use --pending for human approval", "example": "tm send --chat <ref> --pending \"draft\""},
                 {"name": "facts", "summary": "Local Them facts for a chat", "example": "tm facts --open --json"},
                 {"name": "noise", "summary": "Manual noise marks", "example": "tm noise list --json"},
+                {"name": "marks", "summary": "Server-synced spam and blocked contacts", "example": "tm marks list --json"},
                 {"name": "tone", "summary": "User tone profile", "example": "tm tone show --json"},
                 {"name": "audit", "summary": "Recent agent send / approve audit lines", "example": "tm audit --json"}
             ]
@@ -81,6 +82,8 @@ pub(crate) fn offline_document() -> Value {
                 {"method": "GET", "path": "/v1/capabilities", "auth": false, "summary": "Feature flags, limits, scopes when authenticated"},
                 {"method": "GET", "path": "/v1/help", "auth": false, "summary": "This cookbook"},
                 {"method": "GET", "path": "/v1/search", "auth": true, "summary": "Search message text"},
+                {"method": "GET", "path": "/v1/marks", "auth": true, "summary": "List spam and blocked contacts"},
+                {"method": "PUT", "path": "/v1/marks", "auth": true, "summary": "Set or clear a contact mark (full trust)"},
                 {"method": "POST", "path": "/v1/messages", "auth": true, "summary": "Queue a send; require_approval:true for agent_pending"},
                 {"method": "GET", "path": "/v1/agent/pending", "auth": true, "summary": "List agent_pending outbox items"},
                 {"method": "POST", "path": "/v1/agent/pending/{client_id}/approve", "auth": true, "summary": "Approve a pending agent send"},
@@ -130,7 +133,11 @@ fn format_summary(doc: &Value) -> String {
     if let Some(prefer) = doc.get("prefer").and_then(Value::as_str) {
         lines.push(format!("prefer: {prefer}"));
     }
-    if let Some(note) = doc.get("cli").and_then(|c| c.get("note")).and_then(Value::as_str) {
+    if let Some(note) = doc
+        .get("cli")
+        .and_then(|c| c.get("note"))
+        .and_then(Value::as_str)
+    {
         lines.push(note.to_string());
     }
     lines.push(String::new());

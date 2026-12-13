@@ -4,6 +4,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Chat, Message};
 
+/// Spam or blocked status for a direct-chat contact.
+///
+/// `clear` removes the mark. Stored rows and `GET /v1/marks` only use `spam`
+/// and `blocked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkStatus {
+    Spam,
+    Blocked,
+    Clear,
+}
+
+impl MarkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spam => "spam",
+            Self::Blocked => "blocked",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+/// One server-stored contact mark. `status` is `spam` or `blocked` on the list,
+/// and may be `clear` on a `contact.mark` event or a `PUT` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMark {
+    pub handle: String,
+    pub status: MarkStatus,
+    pub updated_ms: i64,
+}
+
 /// State machine of a message submitted through `POST /v1/messages`.
 ///
 /// `agent_pending` -> (approve) `queued` -> `sending` -> `sent` -> `confirmed`,
@@ -72,6 +103,16 @@ pub enum EventData {
     /// Outbox item changed state.
     #[serde(rename = "outbox.update")]
     OutboxUpdate { outbox: OutboxItem },
+    /// Create, replace, or clear a contact spam/blocked mark.
+    ///
+    /// Last write wins. `status: clear` deletes the mark. Clients that do not
+    /// know this type decode it as [`EventData::Unknown`].
+    #[serde(rename = "contact.mark")]
+    ContactMark {
+        handle: String,
+        status: MarkStatus,
+        updated_ms: i64,
+    },
     /// Any event type this client does not understand.
     #[serde(other)]
     Unknown,
@@ -139,6 +180,23 @@ mod tests {
         assert!(OutboxState::Confirmed.is_terminal());
         assert!(OutboxState::Failed.is_terminal());
         assert!(!OutboxState::Sent.is_terminal());
+    }
+
+    #[test]
+    fn contact_mark_roundtrip() {
+        let e = Event {
+            seq: 3,
+            ts_ms: 4,
+            data: EventData::ContactMark {
+                handle: "+15551234567".into(),
+                status: MarkStatus::Spam,
+                updated_ms: 9,
+            },
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains("\"type\":\"contact.mark\""));
+        assert!(s.contains("\"status\":\"spam\""));
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
     }
 
     #[test]

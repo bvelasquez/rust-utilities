@@ -37,10 +37,10 @@
 //!   terminal item or move backwards returns the unchanged item and appends
 //!   nothing.
 //! * **Epoch.** A random string chosen when the cache is created; `rebuild()`
-//!   drops everything (chats, messages, events, outbox is kept) and picks a new
-//!   epoch with seq restarting at 0.
+//!   drops chats, messages, and events. Outbox rows and contact marks are kept.
+//!   A new epoch is chosen and seq restarts at 0.
 
-use tm_proto::{Chat, Event, EventData, Message, OutboxItem, OutboxState};
+use tm_proto::{Chat, ContactMark, Event, EventData, Message, OutboxItem, OutboxState};
 use tokio::sync::watch;
 
 pub type StoreResult<T> = anyhow::Result<T>;
@@ -149,6 +149,10 @@ pub trait Store: Send + Sync + 'static {
     /// Guid of the existing 1:1 chat whose only participant is `handle`
     /// (compared case-insensitively for emails, exact for phone numbers).
     fn find_direct_chat(&self, handle: &str) -> StoreResult<Option<String>>;
+    /// Spam and blocked contact marks, newest `updated_ms` first.
+    ///
+    /// These rows survive [`Store::rebuild`].
+    fn list_marks(&self) -> StoreResult<Vec<ContactMark>>;
 
     // ---- writes (ingest + outbox) ------------------------------------------
     /// Apply changes and log them atomically. Returns the new head.

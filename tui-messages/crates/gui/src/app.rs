@@ -218,7 +218,7 @@ impl eframe::App for GuiApp {
 
         self.draw_drop_overlay(ctx, &vm);
 
-        let ui_actions = self.draw(ctx, &vm, &snap.chats);
+        let ui_actions = self.draw(ctx, &vm, &snap.chats, &snap.marks);
         if self.execute(ui_actions) {
             ctx.request_repaint();
         }
@@ -372,7 +372,13 @@ impl GuiApp {
         )
     }
 
-    fn draw(&mut self, ctx: &egui::Context, vm: &ViewModel, chats: &[Chat]) -> Vec<Action> {
+    fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        vm: &ViewModel,
+        chats: &[Chat],
+        marks: &[tm_proto::ContactMark],
+    ) -> Vec<Action> {
         let theme = Theme::dark();
         let scroll_list = std::mem::take(&mut self.scroll_list);
         let scroll_thread = std::mem::take(&mut self.scroll_thread);
@@ -445,6 +451,7 @@ impl GuiApp {
             ctx,
             &mut self.state,
             chats,
+            marks,
             &theme,
             &self.textures,
         ));
@@ -526,6 +533,10 @@ impl GuiApp {
             }
 
             // Global Shift+ overlays work even while the composer / filter has focus.
+            if input.modifiers.shift && input.key_pressed(egui::Key::S) {
+                self.state.overlay = Some(OverlayState::Spam { selected: 0 });
+                return;
+            }
             if input.modifiers.shift && input.key_pressed(egui::Key::T) {
                 self.state.overlay = Some(OverlayState::Tone);
                 return;
@@ -1105,6 +1116,19 @@ impl GuiApp {
                     });
                     self.state.overlay = None;
                 }
+                Action::SetOpenChatMark(status) => {
+                    let chats = self.build_snapshot().chats;
+                    match tm_shell::state::marks::open_chat_handle(
+                        &chats,
+                        self.state.open_chat_guid.as_deref(),
+                    ) {
+                        Some(handle) => self.spawn_put_mark(handle, status),
+                        None => {
+                            self.toast("Only a direct chat with a phone or email can be marked")
+                        }
+                    }
+                }
+                Action::SetMark { handle, status } => self.spawn_put_mark(handle, status),
                 Action::SendReadyReply => {
                     if let Some(rr) = self
                         .state
@@ -1145,14 +1169,13 @@ impl GuiApp {
                     };
                     match scanned {
                         Ok(msgs) => {
-                            let iter = msgs.iter().map(|m| {
-                                (m.chat_guid.as_str(), m.text.as_str(), m.sent_ms)
-                            });
+                            let iter = msgs
+                                .iter()
+                                .map(|m| (m.chat_guid.as_str(), m.text.as_str(), m.sent_ms));
                             match tm_shell::ai::backfill_from_outgoing(iter, limit) {
-                                Ok(r) => self.toast(format!(
-                                    "Tone backfill: {} new sample(s)",
-                                    r.added
-                                )),
+                                Ok(r) => {
+                                    self.toast(format!("Tone backfill: {} new sample(s)", r.added))
+                                }
                                 Err(e) => self.toast(format!("Tone backfill failed: {e}")),
                             }
                         }
@@ -2191,6 +2214,25 @@ impl GuiApp {
             let _ = tx.send(Inbox::AgentPending(result));
         });
     }
+
+    fn spawn_put_mark(&self, handle: String, status: tm_proto::MarkStatus) {
+        let client = self.bridge.client.clone();
+        let cache = std::sync::Arc::clone(&self.bridge.cache);
+        let tx = self.inbox_tx.clone();
+        let toast = tm_shell::state::marks::mark_toast(status);
+        self.rt.spawn(async move {
+            let msg = match client.put_mark(&handle, status).await {
+                Ok(mark) => {
+                    if let Ok(mut cache) = cache.lock() {
+                        let _ = cache.apply_mark(&mark);
+                    }
+                    toast.to_string()
+                }
+                Err(err) => format!("Mark failed: {err}"),
+            };
+            let _ = tx.send(Inbox::Toast(msg));
+        });
+    }
 }
 
 fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
@@ -2354,7 +2396,7 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
                 &state.chat_filter,
                 state.noise_filter,
                 &state.noise_guids,
-            )
+            ) && !tm_shell::state::marks::is_marked(chat, &data.marks)
         })
         .map(|chat| ChatRow {
             guid: chat.guid.clone(),

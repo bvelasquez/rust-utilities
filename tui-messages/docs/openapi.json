@@ -766,6 +766,52 @@
         }
       }
     },
+    "/v1/marks": {
+      "get": {
+        "tags": ["Marks"],
+        "operationId": "listMarks",
+        "summary": "List spam and blocked contacts",
+        "description": "Full list of contact marks. Handles are normalized. Survives cache rebuild. Clients refetch this after a sync reset because old events are not replayed. Does not block the sender in Messages.",
+        "responses": {
+          "200": {
+            "description": "Mark list",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MarksPage" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "put": {
+        "tags": ["Marks"],
+        "operationId": "putMark",
+        "summary": "Set or clear a contact mark",
+        "description": "Requires the `marks` scope (full trust). `status` is `spam`, `blocked`, or `clear`. A handle that is not an email or phone is `400`. Appends a `contact.mark` event.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PutMarkRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The mark that was written",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ContactMark" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
     "/v1/search": {
       "get": {
         "tags": [
@@ -1586,7 +1632,7 @@
         }
       },
       "Event": {
-        "description": "One log entry: `seq`, `ts_ms`, `type`, and a type-specific payload, flattened. Clients MUST ignore unknown `type` values (do not fail the sync page) and MUST ignore unknown fields. Applying an event twice is safe. Known types: `chat.upsert` (create or replace a chat, last write wins), `message.upsert` (create or replace a message), `message.delete` (remove from the local view), `outbox.update` (an outbox item changed state).",
+        "description": "One log entry: `seq`, `ts_ms`, `type`, and a type-specific payload, flattened. Clients MUST ignore unknown `type` values (do not fail the sync page) and MUST ignore unknown fields. Applying an event twice is safe. Known types: `chat.upsert` (create or replace a chat, last write wins), `message.upsert` (create or replace a message), `message.delete` (remove from the local view), `outbox.update` (an outbox item changed state), `contact.mark` (set or clear a spam/blocked contact; last write wins).",
         "oneOf": [
           {
             "$ref": "#/components/schemas/ChatUpsertEvent"
@@ -1599,6 +1645,9 @@
           },
           {
             "$ref": "#/components/schemas/OutboxUpdateEvent"
+          },
+          {
+            "$ref": "#/components/schemas/ContactMarkEvent"
           }
         ],
         "discriminator": {
@@ -1607,8 +1656,48 @@
             "chat.upsert": "#/components/schemas/ChatUpsertEvent",
             "message.upsert": "#/components/schemas/MessageUpsertEvent",
             "message.delete": "#/components/schemas/MessageDeleteEvent",
-            "outbox.update": "#/components/schemas/OutboxUpdateEvent"
+            "outbox.update": "#/components/schemas/OutboxUpdateEvent",
+            "contact.mark": "#/components/schemas/ContactMarkEvent"
           }
+        }
+      },
+      "ContactMark": {
+        "type": "object",
+        "required": ["handle", "status", "updated_ms"],
+        "properties": {
+          "handle": { "type": "string" },
+          "status": { "enum": ["spam", "blocked", "clear"] },
+          "updated_ms": { "type": "integer", "format": "int64" }
+        }
+      },
+      "MarksPage": {
+        "type": "object",
+        "required": ["marks"],
+        "properties": {
+          "marks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ContactMark" }
+          }
+        }
+      },
+      "PutMarkRequest": {
+        "type": "object",
+        "required": ["handle", "status"],
+        "properties": {
+          "handle": { "type": "string" },
+          "status": { "enum": ["spam", "blocked", "clear"] }
+        }
+      },
+      "ContactMarkEvent": {
+        "type": "object",
+        "required": ["seq", "ts_ms", "type", "handle", "status", "updated_ms"],
+        "properties": {
+          "seq": { "type": "integer", "format": "int64" },
+          "ts_ms": { "type": "integer", "format": "int64" },
+          "type": { "const": "contact.mark" },
+          "handle": { "type": "string" },
+          "status": { "enum": ["spam", "blocked", "clear"] },
+          "updated_ms": { "type": "integer", "format": "int64" }
         }
       },
       "ChatUpsertEvent": {
@@ -2032,6 +2121,10 @@
           },
           "agent.pending_send": {
             "type": "boolean"
+          },
+          "marks": {
+            "type": "boolean",
+            "description": "GET/PUT /v1/marks. Absent on older servers means false."
           }
         }
       },

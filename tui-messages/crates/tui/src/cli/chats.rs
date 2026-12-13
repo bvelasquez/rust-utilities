@@ -28,7 +28,15 @@ pub async fn run(args: &ChatsArgs, json: bool) -> anyhow::Result<()> {
 
 pub(crate) async fn load(args: &ChatsArgs) -> Result<Vec<Chat>, super::common::CliError> {
     let (client, _) = connect()?;
-    fetch_chats(&client, args.limit).await
+    let mut chats = fetch_chats(&client, args.limit).await?;
+    if !args.spam {
+        let marks = client
+            .marks_snapshot()
+            .await
+            .map_err(super::common::from_client)?;
+        chats.retain(|chat| !tm_shell::state::marks::is_marked(chat, &marks));
+    }
+    Ok(chats)
 }
 
 fn render(chats: &[Chat], json: bool) -> Result<(), super::common::CliError> {

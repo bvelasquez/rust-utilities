@@ -242,3 +242,87 @@ async fn bad_query_json_and_before_are_400() {
     assert!(!message.contains("anyhow"));
     assert!(message.contains("before"));
 }
+
+#[tokio::test]
+async fn marks_roundtrip_and_agent_forbidden() {
+    let mut test = setup();
+    let agent = pair_device(&mut test, "agent", None).await;
+    let code = test.auth.create_pairing_code().expect("code");
+    let body = serde_json::json!({
+        "code": code.code,
+        "device_name": "human",
+        "full_trust": true,
+    });
+    let resp = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/pair")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let human = json_value(resp).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let denied = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/marks")
+            .header(auth_header(&agent).0, auth_header(&agent).1)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"handle":"+1 (555) 123-4567","status":"spam"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let put = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .method("PUT")
+            .uri("/v1/marks")
+            .header(auth_header(&human).0, auth_header(&human).1)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"handle":"+1 (555) 123-4567","status":"spam"}"#,
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::OK);
+    let written = json_value(put).await;
+    assert_eq!(written["handle"], "+15551234567");
+    assert_eq!(written["status"], "spam");
+
+    let listed = api_common::call(
+        &mut test.app,
+        Request::builder()
+            .uri("/v1/marks")
+            .header(auth_header(&human).0, auth_header(&human).1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let page = json_value(listed).await;
+    assert_eq!(page["marks"][0]["handle"], "+15551234567");
+    assert_eq!(page["marks"][0]["status"], "spam");
+
+    let events = test.store.events_after(0, 10).unwrap();
+    assert!(events.iter().any(|event| matches!(
+        &event.data,
+        tm_proto::EventData::ContactMark {
+            handle,
+            status: tm_proto::MarkStatus::Spam,
+            ..
+        } if handle == "+15551234567"
+    )));
+}

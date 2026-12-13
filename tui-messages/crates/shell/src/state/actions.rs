@@ -82,4 +82,11 @@ pub enum Action {
     BackfillTone {
         limit: usize,
     },
+    /// Set or clear a contact mark. `handle` is already normalized.
+    SetMark {
+        handle: String,
+        status: tm_proto::MarkStatus,
+    },
+    /// Mark the open direct chat.
+    SetOpenChatMark(tm_proto::MarkStatus),
 }

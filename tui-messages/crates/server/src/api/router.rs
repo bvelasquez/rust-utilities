@@ -62,6 +62,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/attachments/{id}", get(handlers::get_attachment))
         .route("/v1/search", get(handlers::get_search))
         .route(
+            "/v1/marks",
+            get(handlers::get_marks).put(handlers::put_mark),
+        )
+        .route(
             "/v1/chats/{guid}/read",
             post(handlers::mark_read_not_implemented),
         )

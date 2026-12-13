@@ -651,6 +651,29 @@ async fn execute_actions(
                     }
                 }
             }
+            Action::SetOpenChatMark(status) => {
+                let handle = {
+                    let chats = bridge
+                        .cache
+                        .lock()
+                        .ok()
+                        .and_then(|cache| cache.chats().ok())
+                        .unwrap_or_default();
+                    crate::state::marks::open_chat_handle(&chats, state.open_chat_guid.as_deref())
+                };
+                match handle {
+                    Some(handle) => apply_contact_mark(state, bridge, &handle, status).await,
+                    None => {
+                        state.toast = Some((
+                            "Only a direct chat with a phone or email can be marked".into(),
+                            now_ms() + TOAST_MS,
+                        ));
+                    }
+                }
+            }
+            Action::SetMark { handle, status } => {
+                apply_contact_mark(state, bridge, &handle, status).await;
+            }
             Action::SendReadyReply => {
                 if let Some(rr) = state.ready_replies.get(state.ready_reply_cursor).cloned() {
                     state.open_chat_guid = Some(rr.chat_guid.clone());
@@ -902,16 +925,32 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
     let chat_count = filtered_guids.len();
 
     let overlay_choices = match &state.overlay {
-        Some(OverlayState::QuickSwitcher { query, .. }) => overlay_choices_from_picker(
-            overlay::quick_switcher_results(&data.chats, query, 20).results,
-        ),
+        Some(OverlayState::QuickSwitcher { query, .. }) => {
+            let inbox = crate::state::marks::inbox_chats(&data.chats, &data.marks);
+            overlay_choices_from_picker(overlay::quick_switcher_results(&inbox, query, 20).results)
+        }
+        Some(OverlayState::Spam { .. }) => {
+            crate::state::marks::spam_contacts(&data.chats, &data.marks)
+                .into_iter()
+                .map(|row| OverlayChoice {
+                    chat_guid: row.chat_guid,
+                    handle: Some(row.handle),
+                })
+                .collect()
+        }
         Some(OverlayState::NewMessage { to_input, .. }) => {
             overlay_choices_from_picker(overlay::new_message_suggestions(&data.chats, to_input))
         }
         Some(OverlayState::NeedsYou { filter, .. }) => {
             let now = chrono::Utc::now().timestamp_millis();
+            let inbox: Vec<_> = data
+                .chats
+                .iter()
+                .filter(|chat| !crate::state::marks::is_marked(chat, &data.marks))
+                .cloned()
+                .collect();
             let items = tm_shell::state::needs_you::build_needs_you(
-                &data.chats,
+                &inbox,
                 &state.noise_guids,
                 now,
                 |_| Vec::new(),
@@ -980,7 +1019,7 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
                 &state.chat_filter,
                 state.noise_filter,
                 &state.noise_guids,
-            )
+            ) && !crate::state::marks::is_marked(c, &data.marks)
         })
         .map(|c| crate::viewmodel::ChatRow {
             guid: c.guid.clone(),
@@ -1026,6 +1065,28 @@ fn ai_ui_flags(config: &tm_client::Config) -> (Option<String>, bool) {
         Some("Set [ai] api_key / api_key_cmd or TM_AI_API_KEY in ~/.config/tm/config.toml".into())
     };
     (hint, true)
+}
+
+async fn apply_contact_mark(
+    state: &mut AppState,
+    bridge: &Bridge,
+    handle: &str,
+    status: tm_proto::MarkStatus,
+) {
+    match bridge.client.put_mark(handle, status).await {
+        Ok(mark) => {
+            if let Ok(mut cache) = bridge.cache.lock() {
+                let _ = cache.apply_mark(&mark);
+            }
+            state.toast = Some((
+                crate::state::marks::mark_toast(status).into(),
+                now_ms() + TOAST_MS,
+            ));
+        }
+        Err(err) => {
+            state.toast = Some((format!("Mark failed: {err}"), now_ms() + TOAST_MS));
+        }
+    }
 }
 
 async fn refresh_agent_pending(state: &mut AppState, bridge: &Bridge) {

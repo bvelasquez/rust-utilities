@@ -5,7 +5,9 @@ use std::sync::Mutex;
 
 use anyhow::{anyhow, Context};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use tm_proto::{Chat, ChatKind, Event, EventData, Message, OutboxItem, OutboxState};
+use tm_proto::{
+    Chat, ChatKind, ContactMark, Event, EventData, MarkStatus, Message, OutboxItem, OutboxState,
+};
 use tokio::sync::watch;
 
 use crate::events::{event_to_json, now_ms, wire_event};
@@ -89,6 +91,11 @@ impl SqliteStore {
                 json TEXT NOT NULL,
                 state TEXT NOT NULL,
                 created_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS contact_marks (
+                handle TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
             );
             ;",
         )?;
@@ -199,6 +206,13 @@ impl SqliteStore {
             EventData::MessageDelete { guid, .. } => {
                 conn.execute("DELETE FROM messages WHERE guid = ?1", params![guid])?;
             }
+            EventData::ContactMark {
+                handle,
+                status,
+                updated_ms,
+            } => {
+                apply_contact_mark(conn, handle, *status, *updated_ms)?;
+            }
             EventData::OutboxUpdate { outbox } => {
                 let json = serde_json::to_string(outbox)?;
                 let state = serde_json::to_string(&outbox.state)?
@@ -218,7 +232,36 @@ impl SqliteStore {
         }
         Ok(())
     }
+}
 
+fn apply_contact_mark(
+    conn: &Connection,
+    handle: &str,
+    status: MarkStatus,
+    updated_ms: i64,
+) -> StoreResult<()> {
+    match status {
+        MarkStatus::Clear => {
+            conn.execute(
+                "DELETE FROM contact_marks WHERE handle = ?1",
+                params![handle],
+            )?;
+        }
+        MarkStatus::Spam | MarkStatus::Blocked => {
+            conn.execute(
+                "INSERT INTO contact_marks (handle, status, updated_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(handle) DO UPDATE SET
+                   status=excluded.status,
+                   updated_ms=excluded.updated_ms",
+                params![handle, status.as_str(), updated_ms],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl SqliteStore {
     fn outbox_state_str(state: OutboxState) -> &'static str {
         match state {
             OutboxState::AgentPending => "agent_pending",
@@ -492,6 +535,37 @@ impl Store for SqliteStore {
             )
             .optional()
             .context("find_direct_chat")
+        })
+    }
+
+    fn list_marks(&self) -> StoreResult<Vec<ContactMark>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT handle, status, updated_ms FROM contact_marks
+                 ORDER BY updated_ms DESC, handle ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            let mut marks = Vec::new();
+            for row in rows {
+                let (handle, status, updated_ms) = row?;
+                let status = match status.as_str() {
+                    "spam" => MarkStatus::Spam,
+                    "blocked" => MarkStatus::Blocked,
+                    _ => continue,
+                };
+                marks.push(ContactMark {
+                    handle,
+                    status,
+                    updated_ms,
+                });
+            }
+            Ok(marks)
         })
     }
 

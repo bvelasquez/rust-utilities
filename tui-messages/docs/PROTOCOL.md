@@ -97,6 +97,7 @@ Every event is `{"seq": <int>, "ts_ms": <int>, "type": "<type>", …payload}`.
 | `message.upsert` | `message` | create or replace |
 | `message.delete` | `guid`, `chat_guid` | remove from local view |
 | `outbox.update` | `outbox` | an outbox item changed state |
+| `contact.mark` | `handle`, `status` (`spam` \| `blocked` \| `clear`), `updated_ms` | last write wins; `clear` deletes the mark |
 
 ### OutboxItem
 ```json
@@ -204,6 +205,21 @@ omitted `q` returns `hits: []`. `limit` is 1..=100 (default 50). Response
 `{"query","hits":[{"chat_guid","message_guid","sent_ms","chat_title","snippet","score"}]}`.
 Until `ready` is true this endpoint returns `503 unavailable`.
 
+### `GET /v1/marks`
+Authenticated (`read`). The full spam/blocked contact list. Handles are
+normalized (email lowercased, phone `+` and digits). Response
+`{"marks":[{"handle","status","updated_ms"}]}`. `status` is `spam` or
+`blocked`. These rows survive a cache rebuild. A sync `reset` does not replay
+old events, so clients MUST refetch this list after `reset: true`.
+
+### `PUT /v1/marks`
+Authenticated, scope `marks` (full trust; agents get `403`). Body
+`{"handle":"+1555…","status":"spam"|"blocked"|"clear"}`. The server normalizes
+`handle` and rejects one that is not an email or phone (`400`). Success is the
+stored mark (`status` may be `clear`) with server `updated_ms`. The same change
+is appended as a `contact.mark` event. This does not report the sender to Apple
+or add them to macOS Blocked Contacts.
+
 ### `POST /v1/attachments`
 Authenticated. Body is the raw file (max 25 MiB). Optional header
 `X-Filename` (default `upload.bin`). Success is `200`
@@ -225,13 +241,15 @@ and `cli`.
 
 `features` (public and authenticated; false means not implemented):
 `send.text`, `send.attachment`, `sync.longpoll`, `search`, `attachments`,
-`pairing`, and `agent.pending_send` are true. `mark_read` and `reactions.send`
-are false.
+`pairing`, `agent.pending_send`, and `marks` are true. `mark_read` and
+`reactions.send` are false.
 
 `scopes` come from the device token. A missing or empty list (devices paired
 before per-token scopes) is full trust: `read`, `search`, `send`,
-`send_attachment`, `device_admin`, `send_pending`. Agent pairing can be
-limited to `read`, `search`, and `send_pending`. `send_pending` covers
+`send_attachment`, `device_admin`, `send_pending`, and `marks`. Agent pairing can be
+limited to `read`, `search`, and `send_pending`. `marks` is full trust only
+(devices paired before that scope existed still receive it when their stored
+list is the previous full-trust set). `send_pending` covers
 `require_approval` sends and the `/v1/agent/pending/*` approve/reject routes.
 
 `limits`: `text_bytes` 16384, `attachment_bytes` 26214400 (25 MiB),
@@ -265,7 +283,7 @@ stays `agent_pending` until a human Approves in tm / tm-gui or the client calls
 state: epoch?, cursor, cache
 loop:
   r = GET /v1/sync?cursor=cursor&epoch=epoch&wait=25
-  if r.reset:  drop cache; fetch all chats; epoch=r.epoch; cursor=r.next_cursor
+  if r.reset:  drop cache; fetch all chats; fetch GET /v1/marks; epoch=r.epoch; cursor=r.next_cursor
   else:        apply each event in order; cursor=r.next_cursor; epoch=r.epoch
   on network error: back off 1s,2s,4s… (max 30s) and retry with the SAME cursor
 send(text):

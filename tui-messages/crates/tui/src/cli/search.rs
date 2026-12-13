@@ -25,10 +25,24 @@ pub(crate) async fn load(args: &SearchArgs) -> Result<SearchPage, CliError> {
     }
     let limit = checked_limit(args.limit)?;
     let (client, _) = connect()?;
-    client
+    let mut page = client
         .search(query, limit)
         .await
-        .map_err(super::common::from_client)
+        .map_err(super::common::from_client)?;
+    if !args.spam {
+        let marks = client
+            .marks_snapshot()
+            .await
+            .map_err(super::common::from_client)?;
+        let chats = super::common::fetch_all_chats(&client).await?;
+        page.hits.retain(|hit| {
+            chats
+                .iter()
+                .find(|chat| chat.guid == hit.chat_guid)
+                .is_none_or(|chat| !tm_shell::state::marks::is_marked(chat, &marks))
+        });
+    }
+    Ok(page)
 }
 
 /// `--limit` is 1..=100. The server clamps the same range.

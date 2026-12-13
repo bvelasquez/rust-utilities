@@ -11,8 +11,8 @@ use axum::{Json, Router};
 use tm_proto::events::{Event, EventData, OutboxItem, OutboxState};
 use tm_proto::model::{ChatKind, MessageKind, Participant};
 use tm_proto::{
-    ApiError, ChatsPage, ErrorCode, Info, MessagesPage, SendRequest, SyncQuery, SyncResponse,
-    PROTOCOL_VERSION,
+    ApiError, ChatsPage, ErrorCode, Info, MarksPage, MessagesPage, SendRequest, SyncQuery,
+    SyncResponse, PROTOCOL_VERSION,
 };
 use tm_proto::{Chat, Message};
 
@@ -90,6 +90,7 @@ impl MockState {
             .route("/v1/chats", get(chats))
             .route("/v1/chats/{guid}/messages", get(messages))
             .route("/v1/sync", get(sync))
+            .route("/v1/marks", get(marks))
             .route("/v1/messages", post(send_message))
             .route("/v1/outbox/{client_id}", get(outbox_get))
             .with_state(self)
@@ -322,6 +323,10 @@ fn parse_before_token(s: &str) -> Option<(i64, String)> {
 }
 
 #[allow(clippy::result_large_err)]
+async fn marks() -> Json<MarksPage> {
+    Json(MarksPage { marks: Vec::new() })
+}
+
 async fn sync(
     State(st): State<MockState>,
     Query(q): Query<SyncQuery>,

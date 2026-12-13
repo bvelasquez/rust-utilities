@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use egui::{RichText, ScrollArea, TextEdit, Ui};
 
-use tm_proto::Chat;
+use tm_proto::{Chat, ContactMark, MarkStatus};
 use tm_shell::media::ThumbStatus;
 use tm_shell::state::overlay::quick_switcher_results;
 use tm_shell::{Action, AppState, OverlayState};
@@ -28,6 +28,8 @@ Shift+T / Tone     writing-voice profile (mined from typed sends)
 Shift+U / Needs You who is waiting, cold threads, noise parked
 Shift+A            agent sends waiting for Approve
 Shift+N / Noise    mark or unmark this chat as noise
+Shift+S / Spam     spam and blocked contacts
+S / B in tm        mark the open direct chat spam or blocked
 Shift+P            photos shared in this chat (toggle All inside)
 n / People btn     cycle noise filter (all / people / noise-only)
 [ ]                cycle Ready Replies · Ctrl/Cmd+Y use · Ctrl/Cmd+X discard
@@ -46,6 +48,7 @@ pub fn show_overlays(
     ctx: &egui::Context,
     state: &mut AppState,
     chats: &[Chat],
+    marks: &[ContactMark],
     theme: &Theme,
     textures: &HashMap<String, egui::TextureHandle>,
 ) -> Vec<Action> {
@@ -69,7 +72,8 @@ pub fn show_overlays(
             draw_dossier(ui, state, theme, &mut actions);
         }),
         OverlayState::QuickSwitcher { .. } => modal_card(ctx, "Jump to chat", theme, |ui| {
-            draw_switcher(ui, state, chats, theme, &mut actions);
+            let inbox = tm_shell::state::marks::inbox_chats(chats, marks);
+            draw_switcher(ui, state, &inbox, theme, &mut actions);
         }),
         OverlayState::NewMessage { .. } => modal_card(ctx, "New message", theme, |ui| {
             ui.label(
@@ -108,7 +112,11 @@ pub fn show_overlays(
             })
         }
         OverlayState::NeedsYou { .. } => modal_card(ctx, "Needs You", theme, |ui| {
-            draw_needs_you(ui, state, chats, theme, &mut actions);
+            let inbox = tm_shell::state::marks::inbox_chats(chats, marks);
+            draw_needs_you(ui, state, &inbox, theme, &mut actions);
+        }),
+        OverlayState::Spam { .. } => modal_card(ctx, "Spam & blocked", theme, |ui| {
+            draw_spam(ui, state, chats, marks, theme, &mut actions);
         }),
         OverlayState::AgentPending { .. } => modal_card(ctx, "Agent pending", theme, |ui| {
             draw_agent_pending(ui, state, chats, theme, &mut actions);
@@ -1026,6 +1034,78 @@ fn draw_agent_pending(
         }
     });
     keybind_footer(ui, "Approve/Reject · right-click menu · Esc closes", theme);
+}
+
+fn draw_spam(
+    ui: &mut Ui,
+    state: &mut AppState,
+    chats: &[Chat],
+    marks: &[ContactMark],
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let rows = tm_shell::state::marks::spam_contacts(chats, marks);
+    let selected = match state.overlay.as_ref() {
+        Some(OverlayState::Spam { selected }) => *selected,
+        _ => 0,
+    };
+    if rows.is_empty() {
+        ui.label(RichText::new("No spam or blocked contacts.").color(theme.text));
+        ui.label(
+            RichText::new("Mark a direct chat with Spam or Block in the thread.")
+                .small()
+                .color(theme.muted),
+        );
+        keybind_footer(ui, "Esc closes", theme);
+        return;
+    }
+    ui.label(
+        RichText::new("Hidden from the inbox. Switch status, clear, or open the thread.")
+            .small()
+            .color(theme.muted),
+    );
+    ui.add_space(6.0);
+    egui::ScrollArea::vertical()
+        .id_salt("spam-marks")
+        .max_height(360.0)
+        .show(ui, |ui| {
+            for (i, row) in rows.iter().enumerate() {
+                let label = format!(
+                    "{}  {}  {}",
+                    if i == selected { ">" } else { " " },
+                    row.title,
+                    row.handle
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).color(theme.text));
+                    ui.label(RichText::new(row.status.as_str()).small().color(theme.warn));
+                    if ui.button("Open").clicked() {
+                        if let Some(guid) = row.chat_guid.clone() {
+                            actions.push(Action::OpenChat(guid));
+                            state.overlay = None;
+                        }
+                    }
+                    let other = if row.status == MarkStatus::Spam {
+                        ("Blocked", MarkStatus::Blocked)
+                    } else {
+                        ("Spam", MarkStatus::Spam)
+                    };
+                    if ui.button(other.0).clicked() {
+                        actions.push(Action::SetMark {
+                            handle: row.handle.clone(),
+                            status: other.1,
+                        });
+                    }
+                    if ui.button("Clear").clicked() {
+                        actions.push(Action::SetMark {
+                            handle: row.handle.clone(),
+                            status: MarkStatus::Clear,
+                        });
+                    }
+                });
+            }
+        });
+    keybind_footer(ui, "Esc closes", theme);
 }
 
 fn draw_needs_you(

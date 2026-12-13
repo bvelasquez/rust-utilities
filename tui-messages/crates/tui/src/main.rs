@@ -29,6 +29,7 @@ async fn main() {
             Some(Command::Config) => tm_tui::cli::config_cmd::run(cli.json).await,
             Some(Command::Facts(ref args)) => tm_tui::cli::facts::run(args, cli.json).await,
             Some(Command::Noise { ref cmd }) => tm_tui::cli::noise::run(cmd, cli.json).await,
+            Some(Command::Marks { ref cmd }) => tm_tui::cli::marks::run(cmd, cli.json).await,
             Some(Command::Tone { ref cmd }) => tm_tui::cli::tone::run(cmd.as_ref(), cli.json).await,
             Some(Command::Audit(ref args)) => tm_tui::cli::audit::run(args, cli.json).await,
         }

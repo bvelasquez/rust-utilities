@@ -50,6 +50,10 @@ pub enum OverlayState {
     },
     /// Tone profile editor (GUI primary).
     Tone,
+    /// Spam and blocked contacts.
+    Spam {
+        selected: usize,
+    },
 }
 
 #[derive(Debug, Clone, Default)]

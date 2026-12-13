@@ -496,14 +496,41 @@ fn scope_strings(list: &[&str]) -> Vec<String> {
 }
 
 fn parse_device_scopes(raw: Option<&str>) -> Vec<String> {
-    if let Some(json) = raw {
+    let mut scopes = if let Some(json) = raw {
         if let Ok(v) = serde_json::from_str::<Vec<String>>(json) {
             if !v.is_empty() {
-                return v;
+                v
+            } else {
+                scope_strings(FULL_TRUST_SCOPES)
             }
+        } else {
+            scope_strings(FULL_TRUST_SCOPES)
         }
+    } else {
+        scope_strings(FULL_TRUST_SCOPES)
+    };
+    grant_legacy_full_trust_marks(&mut scopes);
+    scopes
+}
+
+/// Devices paired before the `marks` scope existed stored the previous full-trust
+/// list. Treat that set as including `marks`. Agent scopes do not.
+fn grant_legacy_full_trust_marks(scopes: &mut Vec<String>) {
+    use tm_proto::capabilities::scope;
+    const LEGACY: &[&str] = &[
+        scope::READ,
+        scope::SEARCH,
+        scope::SEND,
+        scope::SEND_ATTACHMENT,
+        scope::DEVICE_ADMIN,
+        scope::SEND_PENDING,
+    ];
+    if scopes.iter().any(|s| s == scope::MARKS) {
+        return;
     }
-    scope_strings(FULL_TRUST_SCOPES)
+    if LEGACY.iter().all(|need| scopes.iter().any(|s| s == *need)) {
+        scopes.push(scope::MARKS.to_string());
+    }
 }
 
 pub fn device_has_scope(device: &Device, scope: &str) -> bool {
@@ -707,6 +734,15 @@ mod tests {
                 ErrorCode::PairingCodeInvalid
             );
         }
+    }
+
+    #[test]
+    fn legacy_full_trust_scopes_include_marks() {
+        let raw = r#"["read","search","send","send_attachment","device_admin","send_pending"]"#;
+        let scopes = parse_device_scopes(Some(raw));
+        assert!(scopes.iter().any(|s| s == "marks"));
+        let agent = parse_device_scopes(Some(r#"["read","search","send_pending"]"#));
+        assert!(!agent.iter().any(|s| s == "marks"));
     }
 
     #[test]

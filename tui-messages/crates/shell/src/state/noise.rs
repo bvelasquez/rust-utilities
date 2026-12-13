@@ -308,12 +308,7 @@ mod tests {
         let c = direct("+15551234567", "Alex", Some("Want to grab lunch tomorrow?"));
         let marks = vec![c.guid.clone()];
         assert!(is_noise_chat(&c, &marks));
-        assert!(!chat_passes_filters(
-            &c,
-            "",
-            NoiseFilterMode::Hide,
-            &marks
-        ));
+        assert!(!chat_passes_filters(&c, "", NoiseFilterMode::Hide, &marks));
         assert!(chat_passes_filters(&c, "", NoiseFilterMode::Only, &marks));
     }
 
@@ -327,7 +322,12 @@ mod tests {
             NoiseFilterMode::Hide,
             &[]
         ));
-        assert!(!chat_passes_filters(&otp, "bob", NoiseFilterMode::Hide, &[]));
+        assert!(!chat_passes_filters(
+            &otp,
+            "bob",
+            NoiseFilterMode::Hide,
+            &[]
+        ));
         assert!(chat_passes_filters(&otp, "334", NoiseFilterMode::Only, &[]));
     }
 

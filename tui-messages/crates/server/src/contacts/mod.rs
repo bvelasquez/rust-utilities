@@ -9,26 +9,12 @@ use rusqlite::{Connection, OpenFlags};
 
 /// Normalize a phone number: keep leading '+' and digits. US 10-digit → +1…
 pub fn normalize_phone(raw: &str) -> Option<String> {
-    let plus = raw.trim_start().starts_with('+');
-    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-    if digits.len() < 7 {
-        return None;
-    }
-    Some(match (plus, digits.len(), digits.starts_with('1')) {
-        (true, _, _) => format!("+{digits}"),
-        (false, 10, _) => format!("+1{digits}"),
-        (false, 11, true) => format!("+{digits}"),
-        _ => format!("+{digits}"),
-    })
+    tm_proto::normalize_phone(raw)
 }
 
 /// Normalize any chat.db `handle.id` (phone or email) to the lookup key.
 pub fn normalize_handle(id: &str) -> Option<String> {
-    if id.contains('@') {
-        Some(id.trim().to_lowercase())
-    } else {
-        normalize_phone(id)
-    }
+    tm_proto::normalize_handle(id)
 }
 
 fn addressbook_dbs() -> Vec<PathBuf> {

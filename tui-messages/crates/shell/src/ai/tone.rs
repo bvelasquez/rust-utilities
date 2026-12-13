@@ -871,11 +871,7 @@ mod tests {
             ("c2", "on my way now", 13),
             ("c3", "123456", 14), // OTP-ish skip
         ];
-        let r = backfill_from_outgoing(
-            msgs.iter().map(|(c, t, s)| (*c, *t, *s)),
-            40,
-        )
-        .unwrap();
+        let r = backfill_from_outgoing(msgs.iter().map(|(c, t, s)| (*c, *t, *s)), 40).unwrap();
         assert_eq!(r.added, 4);
         assert_eq!(r.profile.examples.len(), 4);
         assert_eq!(

@@ -156,6 +156,11 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
                 });
             }
         }
+        (_, KeyCode::Char('S')) => {
+            if !typing_in_filter(state) {
+                state.overlay = Some(OverlayState::Spam { selected: 0 });
+            }
+        }
         (m, KeyCode::Char('A')) if m.contains(KeyModifiers::SHIFT) && !typing_in_filter(state) => {
             if !state.agent_pending.is_empty() {
                 state.overlay = Some(OverlayState::AgentPending { selected: 0 });
@@ -403,6 +408,12 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         KeyCode::Char('F') => {
             actions.extend(open_facts_overlay(state));
         }
+        KeyCode::Char('S') if shift => {
+            actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Spam));
+        }
+        KeyCode::Char('B') if shift => {
+            actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Blocked));
+        }
         KeyCode::Char('1') | KeyCode::Char('2') | KeyCode::Char('3') => {
             if let Some(idx) = reply_chip_index(key.code) {
                 actions.extend(fill_suggested_reply(state, idx));
@@ -639,6 +650,42 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
         }
         return actions;
     }
+    if matches!(state.overlay, Some(OverlayState::Spam { .. })) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => bump_overlay_selection(state, -1),
+            KeyCode::Down | KeyCode::Char('j') => bump_overlay_selection(state, 1),
+            KeyCode::Char('s') => {
+                if let Some(handle) = selected_overlay_handle(state, ctx) {
+                    actions.push(Action::SetMark {
+                        handle,
+                        status: tm_proto::MarkStatus::Spam,
+                    });
+                }
+            }
+            KeyCode::Char('b') => {
+                if let Some(handle) = selected_overlay_handle(state, ctx) {
+                    actions.push(Action::SetMark {
+                        handle,
+                        status: tm_proto::MarkStatus::Blocked,
+                    });
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(handle) = selected_overlay_handle(state, ctx) {
+                    actions.push(Action::SetMark {
+                        handle,
+                        status: tm_proto::MarkStatus::Clear,
+                    });
+                }
+            }
+            KeyCode::Enter => {
+                actions.extend(overlay_confirm(state, ctx));
+            }
+            _ => {}
+        }
+        return actions;
+    }
     if matches!(state.overlay, Some(OverlayState::AgentPending { .. })) {
         match key.code {
             KeyCode::Esc => state.overlay = None,
@@ -719,6 +766,16 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
     actions
 }
 
+fn selected_overlay_handle(state: &AppState, ctx: &KeyContext) -> Option<String> {
+    let selected = match state.overlay.as_ref() {
+        Some(OverlayState::Spam { selected }) => *selected,
+        _ => return None,
+    };
+    ctx.overlay_choices
+        .get(selected)
+        .and_then(|choice| choice.handle.clone())
+}
+
 fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
     let mut actions = Vec::new();
     let Some(overlay) = state.overlay.as_ref() else {
@@ -728,7 +785,8 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
         OverlayState::QuickSwitcher { selected, .. }
         | OverlayState::NewMessage { selected, .. }
         | OverlayState::NeedsYou { selected, .. }
-        | OverlayState::AgentPending { selected, .. } => *selected,
+        | OverlayState::AgentPending { selected, .. }
+        | OverlayState::Spam { selected, .. } => *selected,
         OverlayState::Help
         | OverlayState::Facts { .. }
         | OverlayState::Dossier { .. }
@@ -793,7 +851,8 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
         | OverlayState::Facts { selected, .. }
         | OverlayState::Dossier { selected, .. }
         | OverlayState::NeedsYou { selected, .. }
-        | OverlayState::AgentPending { selected, .. } => {
+        | OverlayState::AgentPending { selected, .. }
+        | OverlayState::Spam { selected, .. } => {
             if delta < 0 {
                 *selected = selected.saturating_sub(1);
             } else {

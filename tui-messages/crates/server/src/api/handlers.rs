@@ -17,8 +17,9 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use tm_proto::{
-    capabilities, Capabilities, ChatsPage, DevicesResponse, Info, MessagesPage, OutboxItem,
-    OutboxState, PairRequest, SearchPage, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
+    capabilities, Capabilities, ChatsPage, ContactMark, DevicesResponse, EventData, Info,
+    MarksPage, MessagesPage, OutboxItem, OutboxState, PairRequest, PutMarkRequest, SearchPage,
+    SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
 };
 use tokio_util::io::ReaderStream;
 
@@ -708,6 +709,49 @@ pub async fn get_search(
     })
     .await?;
     Ok(Json(SearchPage { query, hits }))
+}
+
+/// `GET /v1/marks` — every spam/blocked contact. Scope: any authenticated device.
+pub async fn get_marks(State(state): State<ApiState>) -> Result<Json<MarksPage>, ApiErrorResponse> {
+    let store = Arc::clone(&state.store);
+    let marks = store_call(store, |s| s.list_marks()).await?;
+    Ok(Json(MarksPage { marks }))
+}
+
+/// `PUT /v1/marks` — set or clear a contact mark. Scope: `marks` (full trust).
+pub async fn put_mark(
+    Extension(device): Extension<tm_proto::Device>,
+    State(state): State<ApiState>,
+    body: Result<Json<PutMarkRequest>, JsonRejection>,
+) -> Result<Json<ContactMark>, ApiErrorResponse> {
+    let Json(req) = body.map_err(|_| bad_request("invalid json body"))?;
+    if !device_has_scope(&device, scope::MARKS) {
+        return Err(forbidden("token lacks marks scope"));
+    }
+    if req.handle.contains('\0') {
+        return Err(bad_request("NUL bytes are not allowed"));
+    }
+    let Some(handle) = crate::contacts::normalize_handle(req.handle.trim()) else {
+        return Err(bad_request("handle must be an email or phone number"));
+    };
+    let updated_ms = Utc::now().timestamp_millis();
+    let status = req.status;
+    let store = Arc::clone(&state.store);
+    let handle_for_log = handle.clone();
+    store_call(store, move |s| {
+        s.append(vec![EventData::ContactMark {
+            handle: handle_for_log,
+            status,
+            updated_ms,
+        }])
+        .map(|_| ())
+    })
+    .await?;
+    Ok(Json(ContactMark {
+        handle,
+        status,
+        updated_ms,
+    }))
 }
 
 /// Response for `POST /v1/attachments` (staging upload).

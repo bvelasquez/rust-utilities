@@ -3,8 +3,9 @@
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::{Client as HttpClient, StatusCode};
 use tm_proto::{
-    ApiError, ChatsPage, DevicesResponse, Info, MessagesPage, PairRequest, PairResponse,
-    SearchPage, SendRequest, SyncQuery, SyncResponse, PROTOCOL_VERSION,
+    ApiError, ChatsPage, ContactMark, DevicesResponse, Info, MarkStatus, MarksPage, MessagesPage,
+    PairRequest, PairResponse, PutMarkRequest, SearchPage, SendRequest, SyncQuery, SyncResponse,
+    PROTOCOL_VERSION,
 };
 use tm_proto::{ErrorCode, OutboxItem};
 use url::Url;
@@ -173,6 +174,47 @@ impl Client {
             .authed(self.http.get(url))
             .timeout(std::time::Duration::from_secs(60));
         let resp = req.send().await.map_err(map_reqwest)?;
+        self.decode(resp).await
+    }
+
+    /// `GET /v1/marks`. A 404/501 from an older server is an empty list.
+    pub async fn marks_snapshot(&self) -> Result<Vec<ContactMark>> {
+        match self.marks().await {
+            Ok(page) => Ok(page.marks),
+            Err(ClientError::Api(api))
+                if matches!(api.code(), ErrorCode::NotFound | ErrorCode::NotImplemented) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(ClientError::Network(msg)) if msg.contains("404") || msg.contains("501") => {
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn marks(&self) -> Result<MarksPage> {
+        let url = self.v1("marks")?;
+        let resp = self
+            .authed(self.http.get(url))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        self.decode(resp).await
+    }
+
+    /// `PUT /v1/marks`.
+    pub async fn put_mark(&self, handle: &str, status: MarkStatus) -> Result<ContactMark> {
+        let url = self.v1("marks")?;
+        let body = PutMarkRequest {
+            handle: handle.to_string(),
+            status,
+        };
+        let resp = self
+            .authed(self.http.put(url).json(&body))
+            .send()
+            .await
+            .map_err(map_reqwest)?;
         self.decode(resp).await
     }
 

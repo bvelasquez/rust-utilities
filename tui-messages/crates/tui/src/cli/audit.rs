@@ -40,17 +40,9 @@ fn format_text(value: &serde_json::Value) -> String {
             let kind = row.get("kind")?.as_str()?;
             let ts = row.get("ts_ms")?.as_i64()?;
             let preview = row.get("preview").and_then(|p| p.as_str()).unwrap_or("");
-            let decision = row
-                .get("decision")
-                .and_then(|d| d.as_str())
-                .unwrap_or("");
-            let cid = row
-                .get("client_id")
-                .and_then(|d| d.as_str())
-                .unwrap_or("");
-            Some(format!(
-                "{ts}\t{kind}\t{decision}\t{cid}\t{preview}"
-            ))
+            let decision = row.get("decision").and_then(|d| d.as_str()).unwrap_or("");
+            let cid = row.get("client_id").and_then(|d| d.as_str()).unwrap_or("");
+            Some(format!("{ts}\t{kind}\t{decision}\t{cid}\t{preview}"))
         })
         .collect::<Vec<_>>()
         .join("\n")

@@ -302,6 +302,9 @@ async fn sync_long_poll_sees_append_during_subscribe() {
         fn find_direct_chat(&self, handle: &str) -> StoreResult<Option<String>> {
             self.inner.find_direct_chat(handle)
         }
+        fn list_marks(&self) -> StoreResult<Vec<tm_proto::ContactMark>> {
+            self.inner.list_marks()
+        }
         fn append(&self, changes: Vec<EventData>) -> StoreResult<i64> {
             self.inner.append(changes)
         }

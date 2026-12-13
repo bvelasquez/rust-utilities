@@ -142,6 +142,16 @@ fn commands() -> Value {
             "mutation": false
         },
         {
+            "name": "marks",
+            "summary": "List or set server-synced spam and blocked contacts",
+            "flags": ["list | set <chat> <spam|blocked|clear>", "--json"],
+            "output": {
+                "json": {"marks": ["ContactMark"]},
+                "text": "status and handle, or a confirmation"
+            },
+            "mutation": true
+        },
+        {
             "name": "noise",
             "summary": "List, add, or remove manual noise marks",
             "flags": ["list | add <chat> | remove <chat>", "--json"],

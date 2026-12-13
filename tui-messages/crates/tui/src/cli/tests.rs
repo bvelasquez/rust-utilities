@@ -656,10 +656,7 @@ fn get_outbox(world: &mut World, id: &str) -> HttpResp {
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return json_resp(
-            200,
-            outbox_json(&posted, "agent_pending", None, None),
-        );
+        return json_resp(200, outbox_json(&posted, "agent_pending", None, None));
     }
     match world.mode {
         Mode::Confirm => json_resp(
@@ -788,7 +785,12 @@ async fn http_chats_history_and_send_flows() {
     write_config(dir.path(), &base);
     let _guard = guard_config(dir.path());
 
-    let chats = super::chats::load(&ChatsArgs { limit: 4 }).await.unwrap();
+    let chats = super::chats::load(&ChatsArgs {
+        limit: 4,
+        spam: false,
+    })
+    .await
+    .unwrap();
     assert_eq!(chats.len(), 4);
     assert_eq!(chats[0].name, "Alex");
     assert_eq!(chats[3].name, "Sam");
@@ -934,7 +936,10 @@ async fn http_chats_history_and_send_flows() {
     .await
     .unwrap();
     assert_eq!(pending.item.state, OutboxState::AgentPending);
-    assert!(pending.note.as_ref().is_some_and(|n| n.contains("approval")));
+    assert!(pending
+        .note
+        .as_ref()
+        .is_some_and(|n| n.contains("approval")));
 
     let empty = send::perform(
         &SendArgs {
@@ -961,8 +966,11 @@ async fn http_chats_history_and_send_flows() {
         .iter()
         .filter_map(|c| c["name"].as_str())
         .collect();
-    for name in ["search", "facts", "noise", "tone", "help"] {
-        assert!(cmd_names.iter().any(|n| *n == name), "missing command {name}");
+    for name in ["search", "facts", "noise", "tone", "help", "marks"] {
+        assert!(
+            cmd_names.iter().any(|n| *n == name),
+            "missing command {name}"
+        );
     }
     assert!(doc["http"].as_array().unwrap().len() >= 3);
     assert!(doc["exit_codes"].as_array().is_some());

@@ -48,6 +48,7 @@ pub fn show_thread(
         ui,
         thread.title.as_str(),
         thread.subtitle.as_str(),
+        thread.is_group,
         state,
         theme,
         &mut actions,
@@ -193,6 +194,7 @@ fn header(
     ui: &mut Ui,
     title: &str,
     subtitle: &str,
+    is_group: bool,
     state: &mut AppState,
     theme: &Theme,
     actions: &mut Vec<Action>,
@@ -246,6 +248,20 @@ fn header(
                 .open_chat_guid
                 .as_ref()
                 .is_some_and(|g| state.is_noise_marked(g));
+            if !is_group {
+                if tool_button_colored(ui, "Spam", theme.warn, theme, false)
+                    .on_hover_text("Hide this contact as spam")
+                    .clicked()
+                {
+                    actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Spam));
+                }
+                if tool_button_colored(ui, "Block", theme.warn, theme, false)
+                    .on_hover_text("Hide this contact as blocked")
+                    .clicked()
+                {
+                    actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Blocked));
+                }
+            }
             if tool_button_colored(ui, "Noise", theme.warn, theme, noise_on)
                 .on_hover_text(if noise_on {
                     "Unmark this chat as noise (Shift+N)"
@@ -586,7 +602,9 @@ fn show_attachment(
             ui.allocate_new_ui(
                 egui::UiBuilder::new()
                     .max_rect(rect)
-                    .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)),
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::LeftToRight,
+                    )),
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();

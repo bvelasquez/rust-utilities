@@ -2,7 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use tm_proto::events::{Event, EventData, OutboxState};
-use tm_proto::{Chat, Message};
+use tm_proto::{Chat, ContactMark, MarkStatus, Message};
 
 use crate::error::{ClientError, Result};
 
@@ -27,6 +27,38 @@ pub struct Cache {
     /// When set, the next `apply_events` fails without writing. Test-only.
     #[cfg(test)]
     fail_applies: bool,
+}
+
+fn parse_mark_status(status: &str) -> Option<MarkStatus> {
+    match status {
+        "spam" => Some(MarkStatus::Spam),
+        "blocked" => Some(MarkStatus::Blocked),
+        "clear" => Some(MarkStatus::Clear),
+        _ => None,
+    }
+}
+
+fn apply_mark_sql(
+    conn: &Connection,
+    handle: &str,
+    status: MarkStatus,
+    updated_ms: i64,
+) -> Result<()> {
+    match status {
+        MarkStatus::Clear => {
+            conn.execute("DELETE FROM contact_marks WHERE handle=?1", params![handle])
+                .map_err(|e| ClientError::Cache(e.to_string()))?;
+        }
+        MarkStatus::Spam | MarkStatus::Blocked => {
+            conn.execute(
+                "INSERT INTO contact_marks(handle,status,updated_ms) VALUES(?1,?2,?3)
+                 ON CONFLICT(handle) DO UPDATE SET status=excluded.status, updated_ms=excluded.updated_ms",
+                params![handle, status.as_str(), updated_ms],
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 impl Cache {
@@ -93,6 +125,11 @@ impl Cache {
             CREATE TABLE IF NOT EXISTS meta (
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS contact_marks (
+                handle TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                updated_ms INTEGER NOT NULL
             );
             ",
             )
@@ -172,8 +209,69 @@ impl Cache {
             EventData::OutboxUpdate { outbox } => {
                 Self::apply_outbox_update(tx, outbox)?;
             }
+            EventData::ContactMark {
+                handle,
+                status,
+                updated_ms,
+            } => {
+                apply_mark_sql(tx, handle, *status, *updated_ms)?;
+            }
             EventData::Unknown => {}
         }
+        Ok(())
+    }
+
+    pub fn marks(&self) -> Result<Vec<ContactMark>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT handle, status, updated_ms FROM contact_marks
+                 ORDER BY updated_ms DESC, handle ASC",
+            )
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        let mut marks = Vec::new();
+        for row in rows {
+            let (handle, status, updated_ms) =
+                row.map_err(|e| ClientError::Cache(e.to_string()))?;
+            let Some(status) = parse_mark_status(&status) else {
+                continue;
+            };
+            marks.push(ContactMark {
+                handle,
+                status,
+                updated_ms,
+            });
+        }
+        Ok(marks)
+    }
+
+    pub fn apply_mark(&mut self, mark: &ContactMark) -> Result<()> {
+        apply_mark_sql(&self.conn, &mark.handle, mark.status, mark.updated_ms)
+    }
+
+    pub fn replace_marks(&mut self, marks: &[ContactMark]) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute("DELETE FROM contact_marks", [])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        for mark in marks {
+            if mark.status == MarkStatus::Clear {
+                continue;
+            }
+            apply_mark_sql(&tx, &mark.handle, mark.status, mark.updated_ms)?;
+        }
+        tx.commit().map_err(|e| ClientError::Cache(e.to_string()))?;
         Ok(())
     }
 
@@ -231,6 +329,8 @@ impl Cache {
         tx.execute("DELETE FROM chats", [])
             .map_err(|e| ClientError::Cache(e.to_string()))?;
         tx.execute("DELETE FROM messages", [])
+            .map_err(|e| ClientError::Cache(e.to_string()))?;
+        tx.execute("DELETE FROM contact_marks", [])
             .map_err(|e| ClientError::Cache(e.to_string()))?;
         tx.execute(
             "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -453,8 +553,8 @@ impl Cache {
                 .map_err(|e| ClientError::Cache(e.to_string()))?;
             while let Some(row) = rows.next().map_err(|e| ClientError::Cache(e.to_string()))? {
                 let json: String = row.get(0).map_err(|e| ClientError::Cache(e.to_string()))?;
-                let msg: Message = serde_json::from_str(&json)
-                    .map_err(|e| ClientError::Cache(e.to_string()))?;
+                let msg: Message =
+                    serde_json::from_str(&json).map_err(|e| ClientError::Cache(e.to_string()))?;
                 if !msg.is_from_me || msg.kind != tm_proto::MessageKind::Text {
                     continue;
                 }
@@ -864,5 +964,40 @@ mod tests {
         let p = &cache.pending().unwrap()[0];
         assert_eq!(p.state, "failed");
         assert_eq!(p.error.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn contact_mark_apply_and_reset() {
+        let mut cache = Cache::open_in_memory().unwrap();
+        let ev = Event {
+            seq: 1,
+            ts_ms: 1,
+            data: EventData::ContactMark {
+                handle: "+15551234567".into(),
+                status: MarkStatus::Spam,
+                updated_ms: 10,
+            },
+        };
+        cache.apply_events("ep", &[ev], 1).unwrap();
+        assert_eq!(cache.marks().unwrap()[0].status, MarkStatus::Spam);
+        cache
+            .apply_mark(&ContactMark {
+                handle: "+15551234567".into(),
+                status: MarkStatus::Blocked,
+                updated_ms: 11,
+            })
+            .unwrap();
+        assert_eq!(cache.marks().unwrap()[0].status, MarkStatus::Blocked);
+        cache.reset("ep2", 9).unwrap();
+        assert!(cache.marks().unwrap().is_empty());
+        cache
+            .replace_marks(&[ContactMark {
+                handle: "a@b.co".into(),
+                status: MarkStatus::Spam,
+                updated_ms: 3,
+            }])
+            .unwrap();
+        assert_eq!(cache.marks().unwrap().len(), 1);
+        assert_eq!(cache.cursor(), 9);
     }
 }

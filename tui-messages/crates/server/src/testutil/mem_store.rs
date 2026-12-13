@@ -41,15 +41,17 @@
 //!   or `confirmed` vs `failed`) is a no-op. `None` guid/error leaves the
 //!   existing field in place. `outbox_pending` breaks `created_ms` ties by
 //!   `client_id` ASC.
-//! * **`rebuild`.** Drops chats, messages, and events. Keeps outbox and meta
-//!   (meta is server-local, same class as the outbox the trait keeps). New
-//!   epoch; head restarts at 0 so the next event is seq 1.
+//! * **`rebuild`.** Drops chats, messages, and events. Keeps outbox, contact
+//!   marks, and meta (meta is server-local, same class as the outbox the trait
+//!   keeps). New epoch; head restarts at 0 so the next event is seq 1.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::Utc;
-use tm_proto::{Chat, ChatKind, Event, EventData, Message, OutboxItem, OutboxState};
+use tm_proto::{
+    Chat, ChatKind, ContactMark, Event, EventData, MarkStatus, Message, OutboxItem, OutboxState,
+};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -77,6 +79,7 @@ struct Inner {
     messages: HashMap<String, Message>,
     events: Vec<Event>,
     outbox: HashMap<String, OutboxItem>,
+    marks: HashMap<String, ContactMark>,
     meta: HashMap<String, String>,
 }
 
@@ -130,6 +133,7 @@ impl Inner {
             messages: HashMap::new(),
             events: Vec::new(),
             outbox: HashMap::new(),
+            marks: HashMap::new(),
             meta: HashMap::new(),
         }
     }
@@ -148,6 +152,28 @@ impl Inner {
             EventData::MessageDelete { guid, .. } => self.messages.remove(guid).is_some(),
             EventData::OutboxUpdate { outbox } => {
                 let _previous = self.outbox.insert(outbox.client_id.clone(), outbox.clone());
+                true
+            }
+            EventData::ContactMark {
+                handle,
+                status,
+                updated_ms,
+            } => {
+                match status {
+                    MarkStatus::Clear => {
+                        self.marks.remove(handle);
+                    }
+                    MarkStatus::Spam | MarkStatus::Blocked => {
+                        self.marks.insert(
+                            handle.clone(),
+                            ContactMark {
+                                handle: handle.clone(),
+                                status: *status,
+                                updated_ms: *updated_ms,
+                            },
+                        );
+                    }
+                }
                 true
             }
             EventData::Unknown => true,
@@ -329,6 +355,17 @@ impl Store for MemStore {
                 .then_with(|| left.guid.cmp(&right.guid))
         });
         Ok(matches.first().map(|chat| chat.guid.clone()))
+    }
+
+    fn list_marks(&self) -> StoreResult<Vec<ContactMark>> {
+        let mut marks: Vec<ContactMark> = self.lock().marks.values().cloned().collect();
+        marks.sort_by(|left, right| {
+            right
+                .updated_ms
+                .cmp(&left.updated_ms)
+                .then_with(|| left.handle.cmp(&right.handle))
+        });
+        Ok(marks)
     }
 
     fn append(&self, changes: Vec<EventData>) -> StoreResult<i64> {

@@ -205,6 +205,18 @@ fn endpoints() -> Vec<HelpEndpoint> {
         },
         HelpEndpoint {
             method: "GET".into(),
+            path: "/v1/marks".into(),
+            summary: "List spam and blocked contact handles. Prefer `tm marks list`.".into(),
+            example: "curl -sS \"$TM_SERVER/v1/marks\" -H \"Authorization: Bearer $TM_TOKEN\"".into(),
+        },
+        HelpEndpoint {
+            method: "PUT".into(),
+            path: "/v1/marks".into(),
+            summary: "Set a contact to spam or blocked, or clear it. Full-trust scope `marks` only. Does not block the sender in Messages.".into(),
+            example: "curl -sS -X PUT \"$TM_SERVER/v1/marks\" -H \"Authorization: Bearer $TM_TOKEN\" -H \"Content-Type: application/json\" -d '{\"handle\":\"+15551234567\",\"status\":\"spam\"}'".into(),
+        },
+        HelpEndpoint {
+            method: "GET".into(),
             path: "/v1/sync".into(),
             summary: "Cursor event feed. wait long-polls up to 60 seconds.".into(),
             example: "curl -sS \"$TM_SERVER/v1/sync?cursor=0&wait=25\" -H \"Authorization: Bearer $TM_TOKEN\"".into(),

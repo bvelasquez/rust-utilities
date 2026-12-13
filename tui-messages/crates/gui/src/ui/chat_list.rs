@@ -61,6 +61,17 @@ pub fn show_chat_list(
             {
                 state.overlay = Some(tm_shell::OverlayState::AgentPending { selected: 0 });
             }
+            let spam_label = if vm.spam_count == 0 {
+                "Spam".to_string()
+            } else {
+                format!("Spam {}", vm.spam_count)
+            };
+            if tool_button_colored(ui, &spam_label, theme.warn, theme, vm.spam_count > 0)
+                .on_hover_text("Spam and blocked contacts (Shift+S)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::Spam { selected: 0 });
+            }
             let (label, active, tip) = noise_filter_button(state.noise_filter);
             if tool_button_colored(ui, label, theme.accent, theme, active)
                 .on_hover_text(tip)
@@ -68,9 +79,7 @@ pub fn show_chat_list(
             {
                 state.noise_filter = state.noise_filter.cycle();
                 actions.push(Action::PersistNoiseFilter);
-                actions.push(Action::ShowToast(
-                    state.noise_filter.toast_label().into(),
-                ));
+                actions.push(Action::ShowToast(state.noise_filter.toast_label().into()));
             }
         });
     });
@@ -169,9 +178,7 @@ pub fn show_chat_list(
                                         let when = format_relative(row.last_activity_ms, vm.now_ms);
                                         if !when.is_empty() {
                                             ui.label(
-                                                RichText::new(when)
-                                                    .size(11.0)
-                                                    .color(theme.muted),
+                                                RichText::new(when).size(11.0).color(theme.muted),
                                             );
                                         }
                                     },

@@ -204,8 +204,7 @@ fn write_png_temp(rgba: &ImageBuffer<Rgba<u8>, Vec<u8>>) -> Result<PathBuf, Stri
 fn write_bytes_temp(bytes: &[u8], ext: &str) -> Result<PathBuf, String> {
     let path = temp_paste_path(ext);
     let mut f = std::fs::File::create(&path).map_err(|e| format!("temp file: {e}"))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("temp write: {e}"))?;
+    f.write_all(bytes).map_err(|e| format!("temp write: {e}"))?;
     Ok(path)
 }
 
