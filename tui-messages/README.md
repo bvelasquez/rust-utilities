@@ -26,7 +26,7 @@ Mac keeps Messages signed in. Everything else — Linux laptop, second Mac, remo
 ## Why it hits
 
 - **Actually remote** — read history, reactions, and attachments; send text and files as if you were at the Mac.
-- **Needs You** — one overlay for who’s waiting, what you promised, what’s going cold, and noise parked. Jump and reply without hunting the list.
+- **Needs You** — open-loop radar with kind chips, age window, and snooze/ignore (saved in config). Chat-list glyphs (`!` waiting, `…` promised, `~` cold) match the same filters.
 - **Tone that sounds like you** — mines *your* typed sends into a local voice profile (backfill from cache; editable in GUI). AI chips and drafts follow it.
 - **Agents with a seatbelt** — `tm … --json` or HTTP; discover via `/v1/help`. Default agent pairing can only queue sends for **Approve** in `tm` / `tm-gui` — nothing silent to Messages.app.
 - **Noise & favorites** — pin what matters; hide OTP/bank heuristics *and* chats you mark as noise yourself.
@@ -42,6 +42,9 @@ Message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transp
 
 ```bash
 make install-mac      # release → ~/.local/bin + tmd setup --yes + restart LaunchAgent
+# From beast (also soki-ci project `tui-messages`):
+#   soki-ci deploy run -p tui-messages -t install-mac --yes --wait
+#   soki-ci deploy run -p tui-messages -t install-client --yes --wait
 # first time / permissions only:
 make install && tmd setup
 ```
@@ -80,16 +83,14 @@ Config lands in `~/.config/tm/config.toml` (`0600`). Linux rebuilds: `make insta
 
 ### Operate chrome (`tm-gui`)
 
-Toolbar buttons — not just keys:
+Toolbar buttons — not just keys. Priority actions stay on the bar; secondary ones live under **More ▾**.
 
 | Button | Opens |
 |---|---|
 | **Needs You** | Waiting / promised / cold / noise-parked |
-| **Tone** | Voice profile · pause · backfill from cache |
-| **Noise** | Mark this chat as noise (Hide filter) |
-| **Me** / **Them** | Your dossier · their facts |
-| **Photos** | Images in this chat (optional All chats) |
+| **Photos** / **Feel** / **AI** / ★ | Thread actions (always on the bar) |
 | **Pending N** | Agent sends waiting for Approve |
+| **More ▾** → Tone / Me / Them / Context / Noise / Spam / Block / Help | Spill-over (keyboard shortcuts still work) |
 
 **Ready Replies:** `[` / `]` cycle · Cmd/Ctrl+Y into composer · Cmd/Ctrl+X discard.  
 **Agent pending:** Shift+A or the operate strip · Approve / Reject.
@@ -104,12 +105,18 @@ base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 draft_model = "groq/openai/gpt-oss-20b"
 strip_visible = true
+# auto_refresh = true
+# Quiet after last message before auto Brief/Feel (ms); manual a/e ignore this.
+# auto_refresh_settle_ms = 4000
+# Min gap between successful auto refreshes (ms); manual a/e bypass.
+# auto_refresh_min_interval_ms = 20000
 ```
 
 | | |
 |---|---|
 | Brief strip | `a` |
 | Feel / direction | `e` |
+| Chat context notes | Shift+C · **Context** (private per-chat notes for Brief/Feel) |
 | Draft critique | Ctrl-G |
 | Reply chips | `1` / `2` / `3` |
 | Tone profile | Shift+T · **Tone** · `tm tone` / `tm tone backfill` |
@@ -165,7 +172,7 @@ Focus: list → thread → composer (`Tab`). Quit: `q` / `Ctrl-D`. Full map: pre
 | Filter / jump | `/` · `Ctrl-K` |
 | Favorite / noise mark | `*` · Shift+N |
 | Needs You / Tone / pending | Shift+U · Shift+T · Shift+A |
-| AI / Feel / critique | `a` · `e` · Ctrl-G |
+| AI / Feel / Context / critique | `a` · `e` · Shift+C · Ctrl-G |
 | Photos (GUI) | Shift+P |
 | Copy / paste | `y` · Ctrl-V |
 

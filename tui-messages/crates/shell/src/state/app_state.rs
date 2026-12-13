@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use tm_client::{ImageAttachmentHit, NoiseFilterMode, SyncStatus};
+use tm_client::{ImageAttachmentHit, NeedsYouConfig, NoiseFilterMode, SyncStatus};
 use tm_proto::SearchHit;
 
 use crate::ai::AiSession;
@@ -33,6 +33,16 @@ pub enum OverlayState {
         /// Filter query (matches text + category).
         filter: String,
     },
+    /// Per-chat private context notes for AI Brief / Feel (GUI primary).
+    ContextNotes {
+        selected: usize,
+        /// Draft note body.
+        draft: String,
+        /// Optional "when / about" anchor for the draft.
+        when: String,
+        /// Filter query.
+        filter: String,
+    },
     /// Pre-send draft critique (Ctrl-G); content lives on `AppState.ai.draft_review`.
     DraftReview,
     /// Server-backed message search (Ctrl-F); hits live on `AppState.message_search`.
@@ -43,6 +53,8 @@ pub enum OverlayState {
     NeedsYou {
         filter: String,
         selected: usize,
+        /// When true, ignored chats appear so they can be cleared.
+        show_ignored: bool,
     },
     /// Agent sends waiting for human Approve (Shift+A).
     AgentPending {
@@ -138,8 +150,8 @@ pub struct AppState {
     pub album: AlbumState,
     /// After opening a search hit, keep loading older until this guid is selected.
     pub pending_select_message_guid: Option<String>,
-    /// Needs You: snoozed / handled chat GUIDs (session-local).
-    pub needs_you_handled: Vec<String>,
+    /// Needs You triage prefs + dismissals (mirrors config; persisted on change).
+    pub needs_you: NeedsYouConfig,
     /// Ready-reply drafts waiting for one-key send (chat_guid → draft).
     pub ready_replies: Vec<ReadyReply>,
     /// Index into `ready_replies` when cycling (`[` / `]`).
@@ -189,7 +201,7 @@ impl Default for AppState {
             message_search: MessageSearchState::default(),
             album: AlbumState::default(),
             pending_select_message_guid: None,
-            needs_you_handled: Vec::new(),
+            needs_you: NeedsYouConfig::default(),
             ready_replies: Vec::new(),
             ready_reply_cursor: 0,
             agent_pending: Vec::new(),
@@ -252,6 +264,24 @@ impl AppState {
             self.favorite_guids.push(guid.to_string());
             true
         }
+    }
+
+    pub fn snooze_needs_you(&mut self, guid: &str, activity_ms: i64) {
+        self.needs_you
+            .upsert_dismissal(tm_client::NeedsYouDismissal {
+                guid: guid.to_string(),
+                mode: tm_client::NeedsYouDismissMode::Snooze,
+                activity_ms,
+            });
+    }
+
+    pub fn ignore_needs_you(&mut self, guid: &str, activity_ms: i64) {
+        self.needs_you
+            .upsert_dismissal(tm_client::NeedsYouDismissal {
+                guid: guid.to_string(),
+                mode: tm_client::NeedsYouDismissMode::Ignore,
+                activity_ms,
+            });
     }
 
     pub fn is_noise_marked(&self, guid: &str) -> bool {

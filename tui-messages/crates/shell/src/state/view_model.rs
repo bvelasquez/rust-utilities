@@ -7,9 +7,11 @@ use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
     AgentPendingBannerView, AgentPendingRowView, AgentPendingView, AiStripView, Bubble,
-    BubbleStatus, ChatRow, ComposerView, ConnectionStatus, DossierView, DraftReviewView, FactRow,
-    FactsView, NeedsYouRow, NeedsYouView, NewMessageView, OperateBannerView, Overlay, ReactionChip,
-    SpamRow, SpamView, ThreadItem, ThreadView, ToneView, ViewModel,
+    BubbleStatus, ChatRow, ComposerView, ConnectionStatus, ContextNotesView, DossierView,
+    DraftReviewView, FactRow,
+    FactsView, NeedsYouChip, NeedsYouListStatus, NeedsYouRow, NeedsYouView, NewMessageView,
+    OperateBannerView, Overlay, ReactionChip, SpamRow, SpamView, ThreadItem, ThreadView, ToneView,
+    ViewModel,
 };
 
 pub fn build_view_model(
@@ -32,6 +34,21 @@ pub fn build_view_model_with_ai(
     ai_setup_hint: Option<String>,
     ai_configured: bool,
 ) -> ViewModel {
+    let inbox_for_needs: Vec<_> = data
+        .chats
+        .iter()
+        .filter(|chat| !super::marks::is_marked(chat, &data.marks))
+        .cloned()
+        .collect();
+    let needs_index = super::needs_you::index_needs_you(
+        &inbox_for_needs,
+        &state.noise_guids,
+        now_ms,
+        |_| Vec::new(),
+        &state.needs_you,
+        false,
+    );
+
     let mut chats: Vec<ChatRow> = data
         .chats
         .iter()
@@ -45,11 +62,25 @@ pub fn build_view_model_with_ai(
         })
         .map(|c| {
             let unread = state.effective_unread(&c.guid, c.last_activity_ms, c.unread_count);
+            let needs_you = needs_index.by_guid.get(&c.guid).map(|kind| {
+                let age = needs_index
+                    .visible
+                    .iter()
+                    .find(|i| i.chat_guid == c.guid)
+                    .map(|i| i.age_label.clone())
+                    .unwrap_or_default();
+                NeedsYouListStatus {
+                    kind_label: kind.label().to_string(),
+                    glyph: kind.list_glyph().unwrap_or("").to_string(),
+                    age_label: age,
+                }
+            });
             chat_row(
                 c,
                 state.is_favorite(&c.guid),
                 state.is_noise_marked(&c.guid),
                 unread,
+                needs_you,
             )
         })
         .collect();
@@ -235,7 +266,13 @@ fn map_connection(st: &SyncStatus) -> ConnectionStatus {
     }
 }
 
-fn chat_row(c: &Chat, favorited: bool, noise_marked: bool, unread: u32) -> ChatRow {
+fn chat_row(
+    c: &Chat,
+    favorited: bool,
+    noise_marked: bool,
+    unread: u32,
+    needs_you: Option<NeedsYouListStatus>,
+) -> ChatRow {
     let preview_from_me = c.last_message.as_ref().is_some_and(|p| p.is_from_me);
     let preview = c
         .last_message
@@ -252,6 +289,7 @@ fn chat_row(c: &Chat, favorited: bool, noise_marked: bool, unread: u32) -> ChatR
         is_group: matches!(c.kind, tm_proto::model::ChatKind::Group),
         favorited,
         noise_marked,
+        needs_you,
     }
 }
 
@@ -701,6 +739,53 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 total,
             }))
         }
+        Some(OverlayState::ContextNotes {
+            selected,
+            draft,
+            when,
+            filter,
+        }) => {
+            let (chat_title, guid) = state
+                .open_chat_guid
+                .as_ref()
+                .and_then(|g| {
+                    data.chats
+                        .iter()
+                        .find(|c| &c.guid == g)
+                        .map(|c| (c.name.clone(), g.clone()))
+                })
+                .unwrap_or_else(|| ("Conversation".into(), String::new()));
+            let all: Vec<FactRow> = if guid.is_empty() {
+                Vec::new()
+            } else {
+                crate::ai::load_context_notes(&guid)
+                    .into_iter()
+                    .map(|n| FactRow {
+                        text: n.text,
+                        category: n.when,
+                    })
+                    .collect()
+            };
+            let total = all.len();
+            let notes: Vec<FactRow> = all
+                .into_iter()
+                .filter(|f| crate::ai::fact_matches_query(&f.text, f.category.as_deref(), filter))
+                .collect();
+            let sel = if notes.is_empty() {
+                0
+            } else {
+                (*selected).min(notes.len().saturating_sub(1))
+            };
+            Some(Overlay::ContextNotes(ContextNotesView {
+                chat_title,
+                notes,
+                selected: sel,
+                draft: draft.clone(),
+                when: when.clone(),
+                filter: filter.clone(),
+                total,
+            }))
+        }
         Some(OverlayState::DraftReview) => {
             let d = &state.ai.draft_review;
             Some(Overlay::DraftReview(DraftReviewView {
@@ -714,35 +799,73 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 model: d.model.clone(),
             }))
         }
-        Some(OverlayState::NeedsYou { filter, selected }) => {
+        Some(OverlayState::NeedsYou {
+            filter,
+            selected,
+            show_ignored,
+        }) => {
             let inbox: Vec<_> = data
                 .chats
                 .iter()
                 .filter(|chat| !super::marks::is_marked(chat, &data.marks))
                 .cloned()
                 .collect();
-            let items =
-                super::needs_you::build_needs_you(&inbox, &state.noise_guids, now_ms, |_| {
-                    Vec::new()
-                });
+            let index = super::needs_you::index_needs_you(
+                &inbox,
+                &state.noise_guids,
+                now_ms,
+                |_| Vec::new(),
+                &state.needs_you,
+                *show_ignored,
+            );
             let q = filter.trim().to_ascii_lowercase();
-            let rows: Vec<NeedsYouRow> = items
+            let rows: Vec<NeedsYouRow> = index
+                .visible
                 .into_iter()
-                .filter(|i| !state.needs_you_handled.iter().any(|g| g == &i.chat_guid))
                 .filter(|i| {
                     q.is_empty()
                         || i.title.to_ascii_lowercase().contains(&q)
                         || i.beat.to_ascii_lowercase().contains(&q)
                         || i.kind.label().to_ascii_lowercase().contains(&q)
                 })
-                .map(|i| NeedsYouRow {
-                    kind_label: i.kind.label().to_string(),
-                    chat_guid: i.chat_guid,
-                    title: i.title,
-                    beat: i.beat,
-                    age_label: i.age_label,
+                .map(|i| {
+                    let ignored = state
+                        .needs_you
+                        .dismissal(&i.chat_guid)
+                        .is_some_and(|d| matches!(d.mode, tm_client::NeedsYouDismissMode::Ignore));
+                    NeedsYouRow {
+                        kind_label: i.kind.label().to_string(),
+                        chat_guid: i.chat_guid,
+                        title: i.title,
+                        beat: i.beat,
+                        age_label: i.age_label,
+                        ignored,
+                    }
                 })
                 .collect();
+            let chips: Vec<NeedsYouChip> = [
+                tm_client::NeedsYouKindKey::Waiting,
+                tm_client::NeedsYouKindKey::Promised,
+                tm_client::NeedsYouKindKey::Cold,
+                tm_client::NeedsYouKindKey::Noise,
+            ]
+            .into_iter()
+            .map(|key| {
+                let kind = super::needs_you::NeedsYouKind::from_key(key);
+                let key_str = match key {
+                    tm_client::NeedsYouKindKey::Waiting => "waiting",
+                    tm_client::NeedsYouKindKey::Promised => "promised",
+                    tm_client::NeedsYouKindKey::Cold => "cold",
+                    tm_client::NeedsYouKindKey::Noise => "noise",
+                };
+                NeedsYouChip {
+                    key: key_str.into(),
+                    label: key.label().to_string(),
+                    count: index.kind_counts.get(&kind).copied().unwrap_or(0),
+                    enabled: state.needs_you.kind_enabled(key),
+                }
+            })
+            .collect();
             let sel = if rows.is_empty() {
                 0
             } else {
@@ -752,6 +875,10 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 filter: filter.clone(),
                 items: rows,
                 selected: sel,
+                age_label: state.needs_you.age_label(),
+                chips,
+                hint: index.hint,
+                show_ignored: *show_ignored,
             }))
         }
         Some(OverlayState::AgentPending { selected }) => {

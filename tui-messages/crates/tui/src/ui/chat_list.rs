@@ -328,6 +328,12 @@ fn draw_row(
         String::new()
     };
     let noise_w = noise.chars().count() as u16;
+    let needs = chat
+        .needs_you
+        .as_ref()
+        .map(|n| format!("{} ", n.glyph))
+        .unwrap_or_default();
+    let needs_w = needs.chars().count() as u16;
 
     let mut title = chat.title.clone();
     if chat.is_group {
@@ -336,7 +342,7 @@ fn draw_row(
     }
 
     let title_max = text_w
-        .saturating_sub(time_w + 2 + badge_w + star_w + noise_w)
+        .saturating_sub(time_w + 2 + badge_w + star_w + noise_w + needs_w)
         .saturating_sub(1);
     let title_show = truncate_ellipsis(&title, title_max);
 
@@ -372,6 +378,17 @@ fn draw_row(
             theme
                 .style_warn()
                 .bg(if selected { theme.surface } else { theme.bg }),
+        ));
+    }
+    if let Some(ref status) = chat.needs_you {
+        let needs_style = if status.glyph == "!" {
+            theme.style_accent()
+        } else {
+            theme.style_muted()
+        };
+        line1.push(Span::styled(
+            needs,
+            needs_style.bg(if selected { theme.surface } else { theme.bg }),
         ));
     }
     line1.push(Span::styled(title_show, title_style));

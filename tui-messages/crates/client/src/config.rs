@@ -91,9 +91,165 @@ pub struct Config {
     /// Chat GUIDs manually marked as noise (client-local; unioned with OTP heuristics).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub noise_guids: Vec<String>,
+    /// Needs You triage prefs + dismissals (client-local).
+    #[serde(default)]
+    pub needs_you: NeedsYouConfig,
     /// Optional OpenAI-compatible AI assistant settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai: Option<AiConfig>,
+}
+
+/// Client-local Needs You filters and dismissals (`[needs_you]` in config.toml).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsYouConfig {
+    #[serde(default = "default_true")]
+    pub show_waiting: bool,
+    #[serde(default = "default_true")]
+    pub show_promised: bool,
+    #[serde(default)]
+    pub show_cold: bool,
+    #[serde(default)]
+    pub show_noise: bool,
+    /// Max age in days; `0` means no limit. Default 14.
+    #[serde(default = "default_needs_you_max_age_days")]
+    pub max_age_days: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissals: Vec<NeedsYouDismissal>,
+}
+
+impl Default for NeedsYouConfig {
+    fn default() -> Self {
+        Self {
+            show_waiting: true,
+            show_promised: true,
+            show_cold: false,
+            show_noise: false,
+            max_age_days: default_needs_you_max_age_days(),
+            dismissals: Vec::new(),
+        }
+    }
+}
+
+fn default_needs_you_max_age_days() -> u32 {
+    14
+}
+
+/// How a chat was dismissed from Needs You.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedsYouDismissMode {
+    /// Hidden until `last_activity_ms` advances past `activity_ms`.
+    Snooze,
+    /// Hidden until cleared.
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsYouDismissal {
+    pub guid: String,
+    pub mode: NeedsYouDismissMode,
+    /// Chat `last_activity_ms` when dismissed (snooze compares against this).
+    pub activity_ms: i64,
+}
+
+impl NeedsYouConfig {
+    pub fn kind_enabled(&self, kind: NeedsYouKindKey) -> bool {
+        match kind {
+            NeedsYouKindKey::Waiting => self.show_waiting,
+            NeedsYouKindKey::Promised => self.show_promised,
+            NeedsYouKindKey::Cold => self.show_cold,
+            NeedsYouKindKey::Noise => self.show_noise,
+        }
+    }
+
+    pub fn set_kind_enabled(&mut self, kind: NeedsYouKindKey, on: bool) {
+        match kind {
+            NeedsYouKindKey::Waiting => self.show_waiting = on,
+            NeedsYouKindKey::Promised => self.show_promised = on,
+            NeedsYouKindKey::Cold => self.show_cold = on,
+            NeedsYouKindKey::Noise => self.show_noise = on,
+        }
+    }
+
+    pub fn toggle_kind(&mut self, kind: NeedsYouKindKey) {
+        self.set_kind_enabled(kind, !self.kind_enabled(kind));
+    }
+
+    /// Cycle age presets: 3 → 7 → 14 → 30 → 0 (all) → 3 …
+    pub fn cycle_max_age(&mut self, forward: bool) {
+        const PRESETS: [u32; 5] = [3, 7, 14, 30, 0];
+        let idx = PRESETS
+            .iter()
+            .position(|&d| d == self.max_age_days)
+            .unwrap_or(2);
+        let next = if forward {
+            (idx + 1) % PRESETS.len()
+        } else {
+            (idx + PRESETS.len() - 1) % PRESETS.len()
+        };
+        self.max_age_days = PRESETS[next];
+    }
+
+    pub fn age_label(&self) -> String {
+        if self.max_age_days == 0 {
+            "All".into()
+        } else {
+            format!("{}d", self.max_age_days)
+        }
+    }
+
+    pub fn dismissal(&self, guid: &str) -> Option<&NeedsYouDismissal> {
+        self.dismissals.iter().find(|d| d.guid == guid)
+    }
+
+    pub fn upsert_dismissal(&mut self, dismiss: NeedsYouDismissal) {
+        if let Some(existing) = self.dismissals.iter_mut().find(|d| d.guid == dismiss.guid) {
+            *existing = dismiss;
+        } else {
+            self.dismissals.push(dismiss);
+        }
+    }
+
+    pub fn clear_dismissal(&mut self, guid: &str) -> bool {
+        let before = self.dismissals.len();
+        self.dismissals.retain(|d| d.guid != guid);
+        self.dismissals.len() != before
+    }
+
+    /// True when this chat should stay off the radar given current activity.
+    pub fn is_dismissed(&self, guid: &str, last_activity_ms: i64) -> bool {
+        match self.dismissal(guid) {
+            Some(d) if matches!(d.mode, NeedsYouDismissMode::Ignore) => true,
+            Some(d) if matches!(d.mode, NeedsYouDismissMode::Snooze) => {
+                last_activity_ms <= d.activity_ms
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Kind keys for Needs You chips / config toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NeedsYouKindKey {
+    Waiting,
+    Promised,
+    Cold,
+    Noise,
+}
+
+impl NeedsYouKindKey {
+    pub fn all() -> [Self; 4] {
+        [Self::Waiting, Self::Promised, Self::Cold, Self::Noise]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting",
+            Self::Promised => "Promised",
+            Self::Cold => "Cold",
+            Self::Noise => "Noise",
+        }
+    }
 }
 
 /// OpenAI-compatible chat completions settings (`[ai]` in config.toml).
@@ -121,6 +277,13 @@ pub struct AiConfig {
     /// Re-run analysis when new messages arrive for the open chat.
     #[serde(default = "default_true")]
     pub auto_refresh: bool,
+    /// Quiet time after the last inbound message before auto AI/Feel refresh (ms).
+    /// Coalesces bursts; manual `a`/`e` ignore this.
+    #[serde(default = "default_ai_auto_refresh_settle_ms")]
+    pub auto_refresh_settle_ms: u64,
+    /// Minimum gap between successful auto AI/Feel refreshes (ms). Manual bypasses.
+    #[serde(default = "default_ai_auto_refresh_min_interval_ms")]
+    pub auto_refresh_min_interval_ms: u64,
     /// Whether the sticky AI strip starts visible (`a` toggles; persisted).
     #[serde(default = "default_true")]
     pub strip_visible: bool,
@@ -146,6 +309,14 @@ fn default_ai_message_window() -> u32 {
     40
 }
 
+fn default_ai_auto_refresh_settle_ms() -> u64 {
+    4_000
+}
+
+fn default_ai_auto_refresh_min_interval_ms() -> u64 {
+    20_000
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
@@ -157,6 +328,8 @@ impl Default for AiConfig {
             draft_model: default_ai_draft_model(),
             message_window: default_ai_message_window(),
             auto_refresh: true,
+            auto_refresh_settle_ms: default_ai_auto_refresh_settle_ms(),
+            auto_refresh_min_interval_ms: default_ai_auto_refresh_min_interval_ms(),
             strip_visible: true,
         }
     }
@@ -315,6 +488,7 @@ impl Config {
                     noise_filter: NoiseFilterMode::default(),
                     favorite_guids: Vec::new(),
                     noise_guids: Vec::new(),
+                    needs_you: NeedsYouConfig::default(),
                     ai: None,
                 });
             }
@@ -429,6 +603,15 @@ impl Config {
         if !self.noise_guids.is_empty() {
             lines.push(format!("noise_guids = {} chats", self.noise_guids.len()));
         }
+        lines.push(format!(
+            "needs_you.age = {} kinds=W{}P{}C{}N{} dismissals={}",
+            self.needs_you.age_label(),
+            self.needs_you.show_waiting as u8,
+            self.needs_you.show_promised as u8,
+            self.needs_you.show_cold as u8,
+            self.needs_you.show_noise as u8,
+            self.needs_you.dismissals.len()
+        ));
         if self.token.is_some() || self.token_cmd.is_some() {
             if let Some(t) = &self.token {
                 lines.push(format!("token = {}", redact_token(t)));
@@ -443,6 +626,14 @@ impl Config {
             lines.push(format!("ai.draft_model = {}", ai.effective_draft_model()));
             lines.push(format!("ai.message_window = {}", ai.message_window));
             lines.push(format!("ai.auto_refresh = {}", ai.auto_refresh));
+            lines.push(format!(
+                "ai.auto_refresh_settle_ms = {}",
+                ai.auto_refresh_settle_ms
+            ));
+            lines.push(format!(
+                "ai.auto_refresh_min_interval_ms = {}",
+                ai.auto_refresh_min_interval_ms
+            ));
             lines.push(format!("ai.strip_visible = {}", ai.strip_visible));
             if ai.api_key.is_some() {
                 lines.push(format!(
@@ -607,4 +798,22 @@ fn set_file_mode(_path: &Path, _mode: u32) -> Result<()> {
 #[cfg(not(unix))]
 fn set_dir_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_config_serde_defaults_include_refresh_timing() {
+        let ai: AiConfig = toml::from_str(
+            r#"
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        assert!(ai.auto_refresh);
+        assert_eq!(ai.auto_refresh_settle_ms, 4_000);
+        assert_eq!(ai.auto_refresh_min_interval_ms, 20_000);
+    }
 }

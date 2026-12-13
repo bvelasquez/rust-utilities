@@ -2,12 +2,14 @@
 
 mod audit;
 mod cache;
+mod context_notes;
 mod dedupe;
 mod dossier;
 mod facts;
 mod filter;
 mod pace;
 mod prompt;
+mod refresh;
 #[cfg(test)]
 mod test_env;
 mod tone;
@@ -16,6 +18,10 @@ pub use audit::{append_audit, recent_audit, AuditEntry};
 pub use cache::{
     load_feel_if_fingerprint, load_if_fingerprint, save_analysis, save_feel, CachedAnalysis,
     CachedFeel,
+};
+pub use context_notes::{
+    add_context_note, context_notes_prompt_block, delete_context_note_at, load_context_notes,
+    save_context_notes, ContextNote,
 };
 pub use dossier::{
     add_manual_fact, compact_dossier_store, delete_fact_at, dossier_prompt_block, load_dossier,
@@ -27,6 +33,10 @@ pub use pace::{compute_thread_pace, BallIn, CadenceRead, PaceHint, ThreadPace};
 pub use prompt::{
     build_draft_user_prompt, build_feel_user_prompt, build_user_prompt, DRAFT_SYSTEM_PROMPT,
     FEEL_SYSTEM_PROMPT, SYSTEM_PROMPT,
+};
+pub use refresh::{
+    AiRefreshKind, AiRefreshReady, AiRefreshScheduler, DEFAULT_AUTO_MIN_INTERVAL,
+    DEFAULT_AUTO_SETTLE, MANUAL_DEBOUNCE,
 };
 pub use tone::{
     backfill_from_outgoing, clear_overrides, delete_samples, dimension_str, effective_dimensions,
@@ -411,6 +421,11 @@ pub fn normalize_feel(mut feel: ThreadFeel) -> ThreadFeel {
 }
 
 pub fn message_fingerprint(messages: &[Message]) -> String {
+    message_fingerprint_for("", messages)
+}
+
+/// Fingerprint for Brief/Feel cache — messages + private context notes for this chat.
+pub fn message_fingerprint_for(chat_guid: &str, messages: &[Message]) -> String {
     let newest = messages
         .iter()
         .max_by_key(|m| (m.sent_ms, m.guid.as_str()))
@@ -427,7 +442,20 @@ pub fn message_fingerprint(messages: &[Message]) -> String {
                 .wrapping_add(m.reactions.len() as u64)
         })
         .sum();
-    format!("{}:{}:r{react_sig}", messages.len(), newest)
+    let notes_sig = if chat_guid.is_empty() {
+        0u64
+    } else {
+        load_context_notes(chat_guid)
+            .iter()
+            .map(|n| {
+                (n.text.len() as u64)
+                    .wrapping_mul(131)
+                    .wrapping_add(n.updated_ms as u64)
+                    .wrapping_add(n.when.as_ref().map(|w| w.len() as u64).unwrap_or(0))
+            })
+            .fold(0u64, |a, b| a.wrapping_add(b).wrapping_mul(31))
+    };
+    format!("{}:{}:r{react_sig}:c{notes_sig}", messages.len(), newest)
 }
 
 fn now_ms() -> i64 {
@@ -452,11 +480,13 @@ pub fn take_window(messages: &[Message], n: u32) -> Vec<Message> {
 pub async fn analyze(
     ai: &AiConfig,
     messages: &[Message],
+    chat_guid: &str,
     chat_title: &str,
 ) -> Result<ThreadAnalysis, String> {
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     let window = take_window(messages, ai.message_window);
     let mut user = build_user_prompt(chat_title, &window, now_ms());
+    user.push_str(&context_notes_prompt_block(chat_guid));
     user.push_str(&dossier_prompt_block());
     user.push_str(&tone_prompt_block());
     client
@@ -468,11 +498,13 @@ pub async fn analyze(
 pub async fn analyze_feel(
     ai: &AiConfig,
     messages: &[Message],
+    chat_guid: &str,
     chat_title: &str,
 ) -> Result<ThreadFeel, String> {
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     let window = take_window(messages, ai.message_window);
     let mut user = build_feel_user_prompt(chat_title, &window, now_ms());
+    user.push_str(&context_notes_prompt_block(chat_guid));
     user.push_str(&dossier_prompt_block());
     user.push_str(&tone_prompt_block());
     client
@@ -540,6 +572,7 @@ pub fn format_feel(feel: &ThreadFeel) -> String {
 pub async fn critique_draft(
     ai: &AiConfig,
     messages: &[Message],
+    chat_guid: &str,
     chat_title: &str,
     draft: &str,
 ) -> Result<DraftCritique, String> {
@@ -547,6 +580,7 @@ pub async fn critique_draft(
     // Smaller window than full strip analysis — draft critique should stay snappy.
     let window = take_window(messages, ai.message_window.clamp(6, 20));
     let mut user = build_draft_user_prompt(chat_title, &window, draft, now_ms());
+    user.push_str(&context_notes_prompt_block(chat_guid));
     user.push_str(&dossier_prompt_block());
     user.push_str(&tone_prompt_block());
     let model = ai.effective_draft_model();

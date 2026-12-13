@@ -6,7 +6,10 @@ use tm_shell::{Action, AppState, Focus, ViewModel};
 use crate::theme::Theme;
 use crate::time::format_relative;
 
-use super::helpers::{data_row, section_header, tool_button, tool_button_colored, unread_pill};
+use super::helpers::{
+    data_row, more_menu, more_menu_item, section_header, tool_button, tool_button_colored,
+    unread_pill,
+};
 use super::one_line;
 
 pub fn show_chat_list(
@@ -18,68 +21,75 @@ pub fn show_chat_list(
     scroll_selected: bool,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
-    ui.horizontal(|ui| {
+    let list_w = ui.available_width();
+    ui.set_min_width(list_w);
+    ui.set_width(list_w);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(
             RichText::new("Messages")
                 .strong()
                 .size(20.0)
                 .color(theme.text),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if tool_button(ui, "?", theme)
-                .on_hover_text("Keyboard shortcuts")
-                .clicked()
-            {
-                state.overlay = Some(tm_shell::OverlayState::Help);
-            }
-            if tool_button(ui, "Tone", theme)
+        // Priority: filters + open loops stay on the bar.
+        let (label, active, tip) = noise_filter_button(state.noise_filter);
+        if tool_button_colored(ui, label, theme.accent, theme, active)
+            .on_hover_text(tip)
+            .clicked()
+        {
+            state.noise_filter = state.noise_filter.cycle();
+            actions.push(Action::PersistNoiseFilter);
+            actions.push(Action::ShowToast(state.noise_filter.toast_label().into()));
+        }
+        if tool_button(ui, "Needs You", theme)
+            .on_hover_text("Who is waiting on you (Shift+U)")
+            .clicked()
+        {
+            state.overlay = Some(tm_shell::OverlayState::NeedsYou {
+                filter: String::new(),
+                selected: 0,
+                show_ignored: false,
+            });
+        }
+        let spam_label = if vm.spam_count == 0 {
+            "Spam".to_string()
+        } else {
+            format!("Spam {}", vm.spam_count)
+        };
+        if tool_button_colored(ui, &spam_label, theme.warn, theme, vm.spam_count > 0)
+            .on_hover_text("Spam and blocked contacts (Shift+S)")
+            .clicked()
+        {
+            state.overlay = Some(tm_shell::OverlayState::Spam { selected: 0 });
+        }
+        if !state.agent_pending.is_empty()
+            && tool_button_colored(
+                ui,
+                &format!("Pending {}", state.agent_pending.len()),
+                theme.warn,
+                theme,
+                true,
+            )
+            .on_hover_text("Agent sends waiting for Approve (Shift+A)")
+            .clicked()
+        {
+            state.overlay = Some(tm_shell::OverlayState::AgentPending { selected: 0 });
+        }
+        // Spill-over: tone / help.
+        more_menu(ui, "chat-list-more-menu", theme, false, |ui| {
+            if more_menu_item(ui, "Tone")
                 .on_hover_text("Your writing voice — mined from typed sends (Shift+T)")
                 .clicked()
             {
                 state.overlay = Some(tm_shell::OverlayState::Tone);
             }
-            if tool_button(ui, "Needs You", theme)
-                .on_hover_text("Who is waiting on you (Shift+U)")
+            if more_menu_item(ui, "Help")
+                .on_hover_text("Keyboard shortcuts")
                 .clicked()
             {
-                state.overlay = Some(tm_shell::OverlayState::NeedsYou {
-                    filter: String::new(),
-                    selected: 0,
-                });
-            }
-            if !state.agent_pending.is_empty()
-                && tool_button_colored(
-                    ui,
-                    &format!("Pending {}", state.agent_pending.len()),
-                    theme.warn,
-                    theme,
-                    true,
-                )
-                .on_hover_text("Agent sends waiting for Approve (Shift+A)")
-                .clicked()
-            {
-                state.overlay = Some(tm_shell::OverlayState::AgentPending { selected: 0 });
-            }
-            let spam_label = if vm.spam_count == 0 {
-                "Spam".to_string()
-            } else {
-                format!("Spam {}", vm.spam_count)
-            };
-            if tool_button_colored(ui, &spam_label, theme.warn, theme, vm.spam_count > 0)
-                .on_hover_text("Spam and blocked contacts (Shift+S)")
-                .clicked()
-            {
-                state.overlay = Some(tm_shell::OverlayState::Spam { selected: 0 });
-            }
-            let (label, active, tip) = noise_filter_button(state.noise_filter);
-            if tool_button_colored(ui, label, theme.accent, theme, active)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                state.noise_filter = state.noise_filter.cycle();
-                actions.push(Action::PersistNoiseFilter);
-                actions.push(Action::ShowToast(state.noise_filter.toast_label().into()));
+                state.overlay = Some(tm_shell::OverlayState::Help);
             }
         });
     });
@@ -166,12 +176,21 @@ pub fn show_chat_list(
                                 if row.noise_marked {
                                     title = format!("# {title}");
                                 }
-                                ui.label(
+                                if let Some(ref needs) = row.needs_you {
+                                    title = format!("{} {title}", needs.glyph);
+                                }
+                                let title_resp = ui.label(
                                     RichText::new(one_line(&title, 26))
                                         .strong()
                                         .size(14.0)
                                         .color(theme.text),
                                 );
+                                if let Some(ref needs) = row.needs_you {
+                                    title_resp.on_hover_text(format!(
+                                        "{} · {}",
+                                        needs.kind_label, needs.age_label
+                                    ));
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {

@@ -182,3 +182,40 @@ pub fn tool_button_colored(
             .min_size(egui::vec2(0.0, 26.0)),
     )
 }
+
+/// Spill-over menu for secondary toolbar actions. `active` tints the trigger when
+/// something inside the menu is currently on (e.g. noise-marked).
+pub fn more_menu(
+    ui: &mut Ui,
+    id: impl std::hash::Hash,
+    theme: &Theme,
+    active: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let response = tool_button_colored(ui, "More ▾", theme.muted, theme, active)
+        .on_hover_text("More actions");
+    let popup_id = ui.make_persistent_id(id);
+    if response.clicked() {
+        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &response,
+        egui::popup::PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_min_width(168.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            add_contents(ui);
+        },
+    );
+}
+
+/// Plain menu row used inside [`more_menu`].
+pub fn more_menu_item(ui: &mut Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(13.0))
+            .frame(false)
+            .min_size(egui::vec2(156.0, 26.0)),
+    )
+}

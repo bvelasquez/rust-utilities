@@ -30,7 +30,6 @@ use image::DynamicImage;
 const FRAME_MIN_MS: u64 = 16;
 const TOAST_MS: i64 = 4_000;
 const MIN_MESSAGES: usize = 40;
-const AI_DEBOUNCE_MS: u64 = 1_200;
 
 #[derive(Debug, Clone)]
 enum AiResultMsg {
@@ -112,6 +111,7 @@ async fn run_loop(
         noise_filter: config.noise_filter,
         favorite_guids: config.favorite_guids.clone(),
         noise_guids: config.noise_guids.clone(),
+        needs_you: config.needs_you.clone(),
         ai: AiSession::from_config(config.ai.as_ref()),
         ..AppState::default()
     };
@@ -123,7 +123,7 @@ async fn run_loop(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut dirty = true;
     let mut last_draw = Instant::now();
-    let mut ai_debounce: Option<(String, Instant)> = None;
+    let mut ai_refresh = ai::AiRefreshScheduler::default();
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut term = Terminal::new(backend)?;
@@ -149,7 +149,7 @@ async fn run_loop(
             }
             maybe_upd = updates.recv() => {
                 if let Some(upd) = maybe_upd {
-                    on_sync_update(&mut state, &bridge, &config, &mut ai_debounce, upd);
+                    on_sync_update(&mut state, &bridge, &config, &mut ai_refresh, upd);
                     dirty = true;
                 } else {
                     break;
@@ -161,7 +161,9 @@ async fn run_loop(
                         .ok()
                         .map(|s| s.chats)
                         .unwrap_or_default();
-                    apply_ai_result(&mut state, &msg, &chats);
+                    if apply_ai_result(&mut state, &msg, &chats) {
+                        ai_refresh.mark_success(Instant::now());
+                    }
                     dirty = true;
                 }
             }
@@ -182,20 +184,21 @@ async fn run_loop(
         if state.ai_request_pending {
             state.ai_request_pending = false;
             if let Some(guid) = state.open_chat_guid.clone() {
-                ai_debounce = Some((guid, Instant::now()));
+                ai_refresh.request_manual(guid, Instant::now(), ai::MANUAL_DEBOUNCE);
             }
         }
-        if let Some((ref guid, at)) = ai_debounce {
-            if at.elapsed() >= Duration::from_millis(AI_DEBOUNCE_MS) {
-                let g = guid.clone();
-                ai_debounce = None;
-                match state.ai.strip_mode {
-                    ai::AiStripMode::Brief => {
-                        maybe_spawn_ai_analysis(&mut state, &bridge, &config, &ai_tx, &g);
-                    }
-                    ai::AiStripMode::Feel => {
-                        maybe_spawn_ai_feel(&mut state, &bridge, &config, &ai_tx, &g);
-                    }
+        let min_interval = config
+            .ai
+            .as_ref()
+            .map(|a| Duration::from_millis(a.auto_refresh_min_interval_ms))
+            .unwrap_or(ai::DEFAULT_AUTO_MIN_INTERVAL);
+        if let Some(ready) = ai_refresh.poll(Instant::now(), min_interval) {
+            match state.ai.strip_mode {
+                ai::AiStripMode::Brief => {
+                    maybe_spawn_ai_analysis(&mut state, &bridge, &config, &ai_tx, &ready.guid);
+                }
+                ai::AiStripMode::Feel => {
+                    maybe_spawn_ai_feel(&mut state, &bridge, &config, &ai_tx, &ready.guid);
                 }
             }
         }
@@ -603,10 +606,58 @@ async fn execute_actions(
                         Some((format!("noise marks save failed: {e}"), now_ms() + TOAST_MS));
                 }
             }
-            Action::MarkNeedsYouHandled(guid) => {
-                if !state.needs_you_handled.iter().any(|g| g == &guid) {
-                    state.needs_you_handled.push(guid);
-                    state.toast = Some(("Marked handled".into(), now_ms() + TOAST_MS));
+            Action::SnoozeNeedsYou(guid) => {
+                let activity = chat_last_activity(bridge, &guid);
+                state.snooze_needs_you(&guid, activity);
+                config.needs_you = state.needs_you.clone();
+                let _ = config.save();
+                state.toast = Some(("Snoozed until new activity".into(), now_ms() + TOAST_MS));
+            }
+            Action::IgnoreNeedsYou(guid) => {
+                let activity = chat_last_activity(bridge, &guid);
+                state.ignore_needs_you(&guid, activity);
+                config.needs_you = state.needs_you.clone();
+                let _ = config.save();
+                state.toast = Some(("Ignored on Needs You".into(), now_ms() + TOAST_MS));
+            }
+            Action::ClearNeedsYouDismiss(guid) => {
+                if state.needs_you.clear_dismissal(&guid) {
+                    config.needs_you = state.needs_you.clone();
+                    let _ = config.save();
+                    state.toast = Some(("Needs You dismiss cleared".into(), now_ms() + TOAST_MS));
+                }
+            }
+            Action::ToggleNeedsYouKind(key) => {
+                state.needs_you.toggle_kind(key);
+                config.needs_you = state.needs_you.clone();
+                let _ = config.save();
+                state.toast = Some((
+                    format!(
+                        "{}: {}",
+                        key.label(),
+                        if state.needs_you.kind_enabled(key) {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    ),
+                    now_ms() + TOAST_MS,
+                ));
+            }
+            Action::CycleNeedsYouAge { forward } => {
+                state.needs_you.cycle_max_age(forward);
+                config.needs_you = state.needs_you.clone();
+                let _ = config.save();
+                state.toast = Some((
+                    format!("Needs You age: {}", state.needs_you.age_label()),
+                    now_ms() + TOAST_MS,
+                ));
+            }
+            Action::PersistNeedsYou => {
+                config.needs_you = state.needs_you.clone();
+                if let Err(e) = config.save() {
+                    state.toast =
+                        Some((format!("needs_you save failed: {e}"), now_ms() + TOAST_MS));
                 }
             }
             Action::ApproveAgentPending(client_id) => {
@@ -798,6 +849,15 @@ async fn execute_actions(
                     now_ms() + TOAST_MS,
                 ));
             }
+            Action::CopySelectedContextNote => {
+                copy_selected_context_note(state);
+            }
+            Action::AddContextNote | Action::DeleteContextNote => {
+                state.toast = Some((
+                    "Context notes editing is in tm-gui (Context / Shift+C)".into(),
+                    now_ms() + TOAST_MS,
+                ));
+            }
             Action::OpenSearchHit { .. } => {
                 state.toast = Some((
                     "Message search is available in tm-gui (Ctrl+F)".into(),
@@ -855,7 +915,7 @@ fn on_sync_update(
     state: &mut AppState,
     bridge: &Bridge,
     config: &tm_client::Config,
-    ai_debounce: &mut Option<(String, Instant)>,
+    ai_refresh: &mut ai::AiRefreshScheduler,
     upd: SyncUpdate,
 ) {
     match upd {
@@ -869,7 +929,12 @@ fn on_sync_update(
                     .as_ref()
                     .is_some_and(|a| a.enabled && a.auto_refresh);
                 if auto && state.ai.strip_visible {
-                    *ai_debounce = Some((chat_guid, Instant::now()));
+                    let settle = config
+                        .ai
+                        .as_ref()
+                        .map(|a| Duration::from_millis(a.auto_refresh_settle_ms))
+                        .unwrap_or(ai::DEFAULT_AUTO_SETTLE);
+                    ai_refresh.request_auto(chat_guid, Instant::now(), settle);
                 }
             }
         }
@@ -941,7 +1006,11 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
         Some(OverlayState::NewMessage { to_input, .. }) => {
             overlay_choices_from_picker(overlay::new_message_suggestions(&data.chats, to_input))
         }
-        Some(OverlayState::NeedsYou { filter, .. }) => {
+        Some(OverlayState::NeedsYou {
+            filter,
+            show_ignored,
+            ..
+        }) => {
             let now = chrono::Utc::now().timestamp_millis();
             let inbox: Vec<_> = data
                 .chats
@@ -949,16 +1018,18 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
                 .filter(|chat| !crate::state::marks::is_marked(chat, &data.marks))
                 .cloned()
                 .collect();
-            let items = tm_shell::state::needs_you::build_needs_you(
+            let index = tm_shell::state::needs_you::index_needs_you(
                 &inbox,
                 &state.noise_guids,
                 now,
                 |_| Vec::new(),
+                &state.needs_you,
+                *show_ignored,
             );
             let q = filter.trim().to_ascii_lowercase();
-            items
+            index
+                .visible
                 .into_iter()
-                .filter(|i| !state.needs_you_handled.iter().any(|g| g == &i.chat_guid))
                 .filter(|i| {
                     q.is_empty()
                         || i.title.to_ascii_lowercase().contains(&q)
@@ -1031,10 +1102,27 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
             is_group: false,
             favorited: state.is_favorite(&c.guid),
             noise_marked: state.is_noise_marked(&c.guid),
+            needs_you: None,
         })
         .collect();
     crate::state::sort_chats_favorites_first(&mut rows);
     rows.into_iter().map(|c| c.guid).collect()
+}
+
+fn chat_last_activity(bridge: &Bridge, guid: &str) -> i64 {
+    let Ok(guard) = bridge.cache.lock() else {
+        return 0;
+    };
+    guard
+        .chats()
+        .ok()
+        .and_then(|chats| {
+            chats
+                .into_iter()
+                .find(|c| c.guid == guid)
+                .map(|c| c.last_activity_ms)
+        })
+        .unwrap_or(0)
 }
 
 fn ai_strip_scroll_max(vm: &crate::viewmodel::ViewModel, area_width: u16) -> usize {
@@ -1096,7 +1184,8 @@ async fn refresh_agent_pending(state: &mut AppState, bridge: &Bridge) {
     }
 }
 
-fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::Chat]) {
+/// Apply an AI result. Returns true when Brief/Feel succeeded (for auto min-interval).
+fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::Chat]) -> bool {
     match msg {
         AiResultMsg::Analysis {
             generation,
@@ -1104,10 +1193,10 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
             result,
         } => {
             if *generation != state.ai.generation {
-                return;
+                return false;
             }
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
-                return;
+                return false;
             }
             state.ai.loading = false;
             match result {
@@ -1140,9 +1229,11 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
                             now_ms(),
                         );
                     }
+                    true
                 }
                 Err(e) => {
                     state.ai.error = Some(e.clone());
+                    false
                 }
             }
         }
@@ -1152,10 +1243,10 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
             result,
         } => {
             if *generation != state.ai.generation {
-                return;
+                return false;
             }
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
-                return;
+                return false;
             }
             state.ai.loading = false;
             match result {
@@ -1178,15 +1269,17 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
                         );
                     }
                     let _ = ai::merge_ai_user_facts(&feel.user_facts, now_ms());
+                    true
                 }
                 Err(e) => {
                     state.ai.error = Some(e.clone());
+                    false
                 }
             }
         }
         AiResultMsg::DraftCritique { generation, result } => {
             if *generation != state.ai.draft_review.generation {
-                return;
+                return false;
             }
             state.ai.draft_review.loading = false;
             match result {
@@ -1209,6 +1302,7 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
                     }
                 }
             }
+            false
         }
     }
 }
@@ -1235,7 +1329,7 @@ fn restore_ai_from_cache(
             .messages(chat_guid, ai_cfg.message_window as usize, None)
             .unwrap_or_default()
     };
-    let fp = ai::message_fingerprint(&messages);
+    let fp = ai::message_fingerprint_for(chat_guid, &messages);
     if state.ai.chat_guid.as_deref() == Some(chat_guid)
         && state.ai.last_fingerprint.as_deref() == Some(fp.as_str())
         && !state.ai.summary.is_empty()
@@ -1285,11 +1379,13 @@ fn maybe_spawn_ai_analysis(
             .messages(chat_guid, ai_cfg.message_window as usize, None)
             .unwrap_or_default()
     };
-    let fp = ai::message_fingerprint(&messages);
+    let fp = ai::message_fingerprint_for(chat_guid, &messages);
     // Another in-flight request already claimed this fingerprint.
     if state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
         return;
     }
+    // Invalidate in-flight results so overlapping auto refreshes don't race.
+    state.ai.generation = state.ai.generation.saturating_add(1);
     state.ai.last_fingerprint = Some(fp.clone());
     state.ai.loading = true;
     state.ai.error = None;
@@ -1311,7 +1407,7 @@ fn maybe_spawn_ai_analysis(
     let guid = chat_guid.to_string();
     let tx = ai_tx.clone();
     tokio::spawn(async move {
-        let result = ai::analyze(&ai_cfg, &messages, &title).await;
+        let result = ai::analyze(&ai_cfg, &messages, &guid, &title).await;
         let _ = tx.send(AiResultMsg::Analysis {
             generation,
             chat_guid: guid,
@@ -1340,7 +1436,7 @@ fn restore_feel_from_cache(
             .messages(chat_guid, ai_cfg.message_window as usize, None)
             .unwrap_or_default()
     };
-    let fp = ai::message_fingerprint(&messages);
+    let fp = ai::message_fingerprint_for(chat_guid, &messages);
     if state.ai.chat_guid.as_deref() == Some(chat_guid)
         && state.ai.feel_fingerprint.as_deref() == Some(fp.as_str())
         && !state.ai.feel_summary.is_empty()
@@ -1390,10 +1486,11 @@ fn maybe_spawn_ai_feel(
             .messages(chat_guid, ai_cfg.message_window as usize, None)
             .unwrap_or_default()
     };
-    let fp = ai::message_fingerprint(&messages);
+    let fp = ai::message_fingerprint_for(chat_guid, &messages);
     if state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
         return;
     }
+    state.ai.generation = state.ai.generation.saturating_add(1);
     state.ai.feel_fingerprint = Some(fp);
     state.ai.loading = true;
     state.ai.error = None;
@@ -1415,7 +1512,7 @@ fn maybe_spawn_ai_feel(
     let guid = chat_guid.to_string();
     let tx = ai_tx.clone();
     tokio::spawn(async move {
-        let result = ai::analyze_feel(&ai_cfg, &messages, &title).await;
+        let result = ai::analyze_feel(&ai_cfg, &messages, &guid, &title).await;
         let _ = tx.send(AiResultMsg::Feel {
             generation,
             chat_guid: guid,
@@ -1455,7 +1552,7 @@ fn spawn_draft_critique(
     state.ai.draft_review.error = None;
     let generation = state.ai.draft_review.generation;
 
-    let (messages, title) = if let Some(guid) = state.open_chat_guid.clone() {
+    let (messages, chat_guid, title) = if let Some(guid) = state.open_chat_guid.clone() {
         let messages = {
             let Ok(guard) = bridge.cache.lock() else {
                 state.ai.draft_review.loading = false;
@@ -1476,18 +1573,19 @@ fn spawn_draft_critique(
                     .ok()
                     .and_then(|cs| cs.into_iter().find(|c| c.guid == guid).map(|c| c.name))
             })
-            .unwrap_or(guid);
-        (messages, title)
+            .unwrap_or_else(|| guid.clone());
+        (messages, guid, title)
     } else {
         (
             Vec::new(),
+            String::new(),
             state.draft_to.clone().unwrap_or_else(|| "Draft".into()),
         )
     };
 
     let tx = ai_tx.clone();
     tokio::spawn(async move {
-        let result = ai::critique_draft(&ai_cfg, &messages, &title, &draft).await;
+        let result = ai::critique_draft(&ai_cfg, &messages, &chat_guid, &title, &draft).await;
         let _ = tx.send(AiResultMsg::DraftCritique { generation, result });
     });
 }
@@ -1517,6 +1615,41 @@ fn copy_selected_fact(state: &mut AppState) {
     match crate::clipboard::copy_text(&fact.text) {
         Ok(()) => {
             state.toast = Some(("Fact copied".into(), now_ms() + TOAST_MS));
+        }
+        Err(e) => {
+            state.toast = Some((format!("Copy failed: {e}"), now_ms() + TOAST_MS));
+        }
+    }
+}
+
+fn copy_selected_context_note(state: &mut AppState) {
+    let Some(OverlayState::ContextNotes {
+        selected, filter, ..
+    }) = state.overlay.as_ref()
+    else {
+        return;
+    };
+    let Some(guid) = state.open_chat_guid.as_deref() else {
+        return;
+    };
+    let notes = ai::load_context_notes(guid);
+    let idxs = ai::filter_fact_indices(
+        &notes,
+        filter,
+        |n| n.text.as_str(),
+        |n| n.when.as_deref(),
+    );
+    let Some(&orig) = idxs.get(*selected) else {
+        state.toast = Some(("No note selected".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    let Some(note) = notes.get(orig) else {
+        state.toast = Some(("No note selected".into(), now_ms() + TOAST_MS));
+        return;
+    };
+    match crate::clipboard::copy_text(&note.text) {
+        Ok(()) => {
+            state.toast = Some(("Context note copied".into(), now_ms() + TOAST_MS));
         }
         Err(e) => {
             state.toast = Some((format!("Copy failed: {e}"), now_ms() + TOAST_MS));

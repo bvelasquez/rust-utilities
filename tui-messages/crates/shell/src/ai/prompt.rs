@@ -38,7 +38,8 @@ Other rules:
 - facts: durable details about *Them only* (the other person): names, dates, prefs, numbers. Never put Me/user details here. Skip small talk. Shared plans may go here only if framed about them or the relationship from their side.
 - user_facts: durable details about *Me only* (local user / "Me:" lines): prefs, constraints, standing plans, identity. Never put their details here. Empty array if none.
 - Keep the two lists strictly separate — no mixing, no duplicates across lists.
-- Do not invent facts that are not in the messages or the provided Me dossier.
+- Do not invent facts that are not in the messages, private chat context notes, or the provided Me dossier.
+- When Private chat context notes are present, treat them as reliable background for THIS thread (situation, stakes, what a moment meant). Do not quote them as if the other person said them.
 - If the thread is empty or useless, return empty summary/replies/facts/user_facts."#;
 
 pub const FEEL_SYSTEM_PROMPT: &str = r#"You are a perceptive relationship-and-conversation coach embedded in an iMessage/SMS client.
@@ -84,6 +85,7 @@ Other rules:
 - Messages are oldest → newest with relative timestamps.
 - undercurrents: 0–4 items; only subtle patterns worth noticing.
 - user_facts: only about Me (never about Them); empty if none.
+- When Private chat context notes are present, treat them as reliable background for THIS thread. Hedge less on those points; still hedge on inferred feelings. Do not quote the notes as their words.
 - If the thread is empty or pure logistics with no interpersonal signal, say so briefly and keep fields short."#;
 
 pub const DRAFT_SYSTEM_PROMPT: &str = r#"You review a user's unsent reply in a terminal iMessage/SMS client.
@@ -104,6 +106,7 @@ Rules:
 - Be concise. Prefer 0–4 issues. Mention spelling/grammar only when real.
 - rewrite: keep the user's intent and voice; fix problems; empty string if no change needed. When a Tone profile block is present, keep the rewrite in that voice and mention a mismatch in issues.
 - Do not invent personal facts. Do not refuse casual/slang tone unless it misfires for the thread.
+- When Private chat context notes are present, treat them as reliable background for THIS thread.
 - Use thread pacing/cadence: if the local read says let settle / ok and the draft reopens without need, mention it gently."#;
 
 pub fn build_feel_user_prompt(chat_title: &str, messages: &[Message], now_ms: i64) -> String {

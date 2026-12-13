@@ -54,6 +54,18 @@ pub fn draw_status_bar(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Th
         }
     }
 
+    if let Some(idx) = vm.selected_chat {
+        if let Some(row) = vm.chats.get(idx) {
+            if let Some(ref needs) = row.needs_you {
+                spans.push(Span::raw(" · "));
+                spans.push(Span::styled(
+                    format!("{} {} · {}", needs.glyph, needs.kind_label, needs.age_label),
+                    theme.style_accent(),
+                ));
+            }
+        }
+    }
+
     if let Some(ref toast) = vm.toast {
         spans.push(Span::raw(" · "));
         spans.push(Span::styled(
@@ -132,7 +144,7 @@ fn context_hints(focus: Focus, overlay: bool) -> String {
         return "↑↓ · Enter · Esc".into();
     }
     match focus {
-        Focus::ChatList => "j/k · * fav · a AI · F facts · / · f noise · ?".into(),
+        Focus::ChatList => "j/k · * fav · U Needs · a AI · F facts · / · f noise · ?".into(),
         Focus::Thread => "j/k · y · a AI · wheel=AI scroll · 1-3 · Tab".into(),
         Focus::Composer => "Enter send · 1-3 chip · wheel on AI · Esc".into(),
     }

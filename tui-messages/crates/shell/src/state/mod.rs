@@ -15,7 +15,7 @@ mod view_model;
 pub use actions::Action;
 pub use agent_pending::{replace_agent_pending, AgentPendingEntry};
 pub use app_state::{AlbumState, AppState, MessageSearchState, OverlayState, ReadyReply};
-pub use needs_you::{NeedsYouItem, NeedsYouKind};
+pub use needs_you::{filter_needs_you, index_needs_you, NeedsYouIndex, NeedsYouItem, NeedsYouKind};
 pub use ready_reply::maybe_queue_ready_reply;
 pub use snapshot::DataSnapshot;
 pub use view_model::{

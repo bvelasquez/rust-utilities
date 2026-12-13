@@ -24,8 +24,9 @@ Ctrl+F             search messages (server, fuzzy)
 f                  favorite the selection
 Shift+F            recipient (Them) facts for this chat
 Shift+D            Me dossier — your facts only (add / copy / delete)
+Shift+C            chat context notes for AI Brief / Feel (this thread)
 Shift+T / Tone     writing-voice profile (mined from typed sends)
-Shift+U / Needs You who is waiting, cold threads, noise parked
+Shift+U / Needs You kinds + age + snooze; list glyphs ! … ~
 Shift+A            agent sends waiting for Approve
 Shift+N / Noise    mark or unmark this chat as noise
 Shift+S / Spam     spam and blocked contacts
@@ -71,6 +72,16 @@ pub fn show_overlays(
         OverlayState::Dossier { .. } => modal_card(ctx, "Me · your dossier", theme, |ui| {
             draw_dossier(ui, state, theme, &mut actions);
         }),
+        OverlayState::ContextNotes { .. } => {
+            let title = state
+                .open_chat_guid
+                .as_deref()
+                .map(|_| "Context · this chat")
+                .unwrap_or("Context");
+            modal_card(ctx, title, theme, |ui| {
+                draw_context_notes(ui, state, theme, &mut actions);
+            })
+        }
         OverlayState::QuickSwitcher { .. } => modal_card(ctx, "Jump to chat", theme, |ui| {
             let inbox = tm_shell::state::marks::inbox_chats(chats, marks);
             draw_switcher(ui, state, &inbox, theme, &mut actions);
@@ -501,6 +512,155 @@ fn draw_facts(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Ve
                         *slot = row;
                     }
                     actions.push(Action::CopySelectedFact);
+                }
+            }
+        });
+}
+
+fn draw_context_notes(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<Action>) {
+    let Some(guid) = state.open_chat_guid.clone() else {
+        ui.label(
+            RichText::new("Open a chat first — context notes are per conversation.")
+                .color(theme.muted),
+        );
+        return;
+    };
+    let notes = tm_shell::ai::load_context_notes(&guid);
+    let filter = match state.overlay.as_ref() {
+        Some(OverlayState::ContextNotes { filter, .. }) => filter.clone(),
+        _ => String::new(),
+    };
+    let filtered: Vec<(usize, &tm_shell::ai::ContextNote)> = notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| tm_shell::ai::fact_matches_query(&n.text, n.when.as_deref(), &filter))
+        .map(|(i, n)| (i, n))
+        .collect();
+
+    egui::TopBottomPanel::bottom("context_footer")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            keybind_footer(
+                ui,
+                "Enter adds · click copies · Del deletes · used by Brief / Feel / Ctrl-G",
+                theme,
+            );
+        });
+
+    egui::TopBottomPanel::top("context_add")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            ui.label(
+                RichText::new(
+                    "Private notes for this thread only — situation, stakes, what a moment meant. \
+                     AI uses them as ground truth; they are never sent as messages.",
+                )
+                .size(12.5)
+                .color(theme.muted),
+            );
+            ui.add_space(6.0);
+            let (draft, when, filter, selected) = match state.overlay.as_mut() {
+                Some(OverlayState::ContextNotes {
+                    draft,
+                    when,
+                    filter,
+                    selected,
+                    ..
+                }) => (draft, when, filter, selected),
+                _ => return,
+            };
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(when)
+                        .id(egui::Id::new("context-when"))
+                        .hint_text("when / about")
+                        .desired_width(120.0),
+                );
+                let resp = ui.add(
+                    TextEdit::singleline(draft)
+                        .id(egui::Id::new("context-draft"))
+                        .hint_text("Add context the messages omit…")
+                        .desired_width(ui.available_width() - 72.0),
+                );
+                if ui.button("Add").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    actions.push(Action::AddContextNote);
+                }
+            });
+            ui.add_space(6.0);
+            let before = filter.clone();
+            ui.add(
+                TextEdit::singleline(filter)
+                    .id(egui::Id::new("context-filter"))
+                    .hint_text("Filter notes…")
+                    .desired_width(f32::INFINITY),
+            );
+            if *filter != before {
+                *selected = 0;
+            }
+            ui.add_space(4.0);
+            let shown = filtered.len();
+            let total = notes.len();
+            ui.label(
+                RichText::new(if filter.trim().is_empty() {
+                    format!("{total} notes")
+                } else {
+                    format!("Showing {shown} of {total}")
+                })
+                .size(12.0)
+                .color(theme.muted),
+            );
+            ui.add_space(4.0);
+            ui.separator();
+        });
+
+    if notes.is_empty() {
+        ui.label(
+            RichText::new(
+                "Empty for now. Add anything Brief/Feel should know that isn't in the texts.",
+            )
+            .color(theme.muted),
+        );
+        return;
+    }
+    if filtered.is_empty() {
+        ui.label(RichText::new("No notes match this filter.").color(theme.muted));
+        return;
+    }
+
+    let selected = match state.overlay.as_ref() {
+        Some(OverlayState::ContextNotes { selected, .. }) => {
+            (*selected).min(filtered.len().saturating_sub(1))
+        }
+        _ => 0,
+    };
+    if let Some(OverlayState::ContextNotes { selected: slot, .. }) = state.overlay.as_mut() {
+        *slot = selected;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("context-list")
+        .auto_shrink([false, false])
+        .show_rows(ui, FACT_ROW_HEIGHT, filtered.len(), |ui, row_range| {
+            for row in row_range {
+                let (orig_i, note) = filtered[row];
+                let response = data_row(ui, ("context", orig_i), row == selected, theme, |ui| {
+                    ui.set_min_height(FACT_ROW_HEIGHT - 16.0);
+                    if let Some(when) = note.when.as_deref() {
+                        ui.label(RichText::new(when).small().color(theme.accent));
+                    }
+                    ui.label(one_line(&note.text, 160));
+                });
+                if response.clicked() {
+                    if let Some(OverlayState::ContextNotes { selected: slot, .. }) =
+                        state.overlay.as_mut()
+                    {
+                        *slot = row;
+                    }
+                    actions.push(Action::CopySelectedContextNote);
                 }
             }
         });
@@ -1116,16 +1276,26 @@ fn draw_needs_you(
     actions: &mut Vec<Action>,
 ) {
     let now = chrono::Utc::now().timestamp_millis();
-    let (filter, selected) = match state.overlay.as_ref() {
-        Some(OverlayState::NeedsYou { filter, selected }) => (filter.clone(), *selected),
+    let (filter, selected, show_ignored) = match state.overlay.as_ref() {
+        Some(OverlayState::NeedsYou {
+            filter,
+            selected,
+            show_ignored,
+        }) => (filter.clone(), *selected, *show_ignored),
         _ => return,
     };
-    let items =
-        tm_shell::state::needs_you::build_needs_you(chats, &state.noise_guids, now, |_| Vec::new());
+    let index = tm_shell::state::needs_you::index_needs_you(
+        chats,
+        &state.noise_guids,
+        now,
+        |_| Vec::new(),
+        &state.needs_you,
+        show_ignored,
+    );
     let q = filter.trim().to_ascii_lowercase();
-    let rows: Vec<_> = items
+    let rows: Vec<_> = index
+        .visible
         .into_iter()
-        .filter(|i| !state.needs_you_handled.iter().any(|g| g == &i.chat_guid))
         .filter(|i| {
             q.is_empty()
                 || i.title.to_ascii_lowercase().contains(&q)
@@ -1134,6 +1304,50 @@ fn draw_needs_you(
         })
         .collect();
 
+    ui.horizontal(|ui| {
+        for key in tm_client::NeedsYouKindKey::all() {
+            let kind = tm_shell::state::needs_you::NeedsYouKind::from_key(key);
+            let count = index.kind_counts.get(&kind).copied().unwrap_or(0);
+            let on = state.needs_you.kind_enabled(key);
+            let label = format!("{} {} ({count})", if on { "●" } else { "○" }, key.label());
+            let color = if on { theme.accent } else { theme.muted };
+            if ui
+                .add(egui::Button::new(RichText::new(label).color(color)).frame(false))
+                .clicked()
+            {
+                actions.push(Action::ToggleNeedsYouKind(key));
+            }
+        }
+        ui.separator();
+        ui.label(
+            RichText::new(format!("Age {}", state.needs_you.age_label()))
+                .small()
+                .color(theme.muted),
+        );
+        if ui.small_button("<").clicked() {
+            actions.push(Action::CycleNeedsYouAge { forward: false });
+        }
+        if ui.small_button(">").clicked() {
+            actions.push(Action::CycleNeedsYouAge { forward: true });
+        }
+        let ign_label = if show_ignored {
+            "Hide ignored"
+        } else {
+            "Show ignored"
+        };
+        if ui.small_button(ign_label).clicked() {
+            if let Some(OverlayState::NeedsYou {
+                show_ignored,
+                selected,
+                ..
+            }) = state.overlay.as_mut()
+            {
+                *show_ignored = !*show_ignored;
+                *selected = 0;
+            }
+        }
+    });
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new("Filter").small().color(theme.muted));
         let mut f = filter;
@@ -1154,13 +1368,20 @@ fn draw_needs_you(
             }
         }
     });
+    if let Some(ref hint) = index.hint {
+        ui.label(RichText::new(hint).small().color(theme.muted));
+    }
     ui.add_space(6.0);
 
     if rows.is_empty() {
         ui.label(
-            RichText::new("Nothing waiting — you're clear.")
-                .size(14.0)
-                .color(theme.text),
+            RichText::new(if index.hint.is_some() {
+                "Nothing in current filters."
+            } else {
+                "Nothing waiting — you're clear."
+            })
+            .size(14.0)
+            .color(theme.text),
         );
         keybind_footer(ui, "Esc closes · Shift+U opens", theme);
         return;
@@ -1172,14 +1393,19 @@ fn draw_needs_you(
         .show(ui, |ui| {
             for (i, row) in rows.iter().enumerate() {
                 let sel = i == selected.min(rows.len() - 1);
+                let ignored = state
+                    .needs_you
+                    .dismissal(&row.chat_guid)
+                    .is_some_and(|d| matches!(d.mode, tm_client::NeedsYouDismissMode::Ignore));
                 let response = ui.selectable_label(
                     sel,
                     format!(
-                        "{:<14}  {}  ·  {}  ·  {}",
+                        "{:<14}  {}  ·  {}  ·  {}{}",
                         row.kind.label(),
                         row.title,
                         row.age_label,
-                        row.beat
+                        row.beat,
+                        if ignored { "  [ignored]" } else { "" }
                     ),
                 );
                 if response.clicked() {
@@ -1190,8 +1416,17 @@ fn draw_needs_you(
                     state.overlay = None;
                 }
                 response.context_menu(|ui| {
-                    if ui.button("Mark handled").clicked() {
-                        actions.push(Action::MarkNeedsYouHandled(row.chat_guid.clone()));
+                    if ui.button("Snooze until new activity").clicked() {
+                        actions.push(Action::SnoozeNeedsYou(row.chat_guid.clone()));
+                        ui.close_menu();
+                    }
+                    if ignored {
+                        if ui.button("Clear ignore").clicked() {
+                            actions.push(Action::ClearNeedsYouDismiss(row.chat_guid.clone()));
+                            ui.close_menu();
+                        }
+                    } else if ui.button("Ignore on radar").clicked() {
+                        actions.push(Action::IgnoreNeedsYou(row.chat_guid.clone()));
                         ui.close_menu();
                     }
                 });
@@ -1199,7 +1434,7 @@ fn draw_needs_you(
         });
     keybind_footer(
         ui,
-        "Click to open · right-click mark handled · Esc closes",
+        "Click open · right-click snooze/ignore · Esc closes",
         theme,
     );
 }

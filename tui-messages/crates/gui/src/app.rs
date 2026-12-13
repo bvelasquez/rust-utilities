@@ -19,7 +19,6 @@ use crate::ui::{self, queue_send};
 
 const TOAST_MS: i64 = 4_000;
 const MIN_MESSAGES: usize = 40;
-const AI_DEBOUNCE: Duration = Duration::from_millis(1_200);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 const REPAINT_IDLE: Duration = Duration::from_millis(500);
 
@@ -72,7 +71,7 @@ pub struct GuiApp {
     inbox_rx: std::sync::mpsc::Receiver<Inbox>,
     textures: HashMap<String, egui::TextureHandle>,
     layout: GuiLayout,
-    ai_debounce: Option<(String, Instant)>,
+    ai_refresh: tm_shell::ai::AiRefreshScheduler,
     /// Query text + when it last changed (debounce clock).
     search_debounce: Option<(String, Instant)>,
     /// Last query we actually dispatched to the server.
@@ -124,6 +123,7 @@ pub fn run() -> anyhow::Result<()> {
         noise_filter: config.noise_filter,
         favorite_guids: config.favorite_guids.clone(),
         noise_guids: config.noise_guids.clone(),
+        needs_you: config.needs_you.clone(),
         ai: tm_shell::ai::AiSession::from_config(config.ai.as_ref()),
         ..AppState::default()
     };
@@ -137,7 +137,7 @@ pub fn run() -> anyhow::Result<()> {
         inbox_rx: rx,
         textures: HashMap::new(),
         layout: GuiLayout::default(),
-        ai_debounce: None,
+        ai_refresh: tm_shell::ai::AiRefreshScheduler::default(),
         search_debounce: None,
         search_fired_query: None,
         load_older_at: None,
@@ -155,7 +155,7 @@ pub fn run() -> anyhow::Result<()> {
     let _guard = rt.enter();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([760.0, 480.0])
+        .with_min_inner_size([640.0, 420.0])
         .with_title("Messages")
         .with_app_id("tm-gui");
     if let Some(icon) = crate::icon::load_icon() {
@@ -245,7 +245,9 @@ impl GuiApp {
                 Inbox::Sync(upd) => self.on_sync(upd),
                 Inbox::Ai(msg) => {
                     let chats = self.build_snapshot().chats;
-                    apply_ai_result(&mut self.state, msg, &chats);
+                    if apply_ai_result(&mut self.state, msg, &chats) {
+                        self.ai_refresh.mark_success(Instant::now());
+                    }
                 }
                 Inbox::AgentPending(result) => match result {
                     Ok(items) => tm_shell::state::replace_agent_pending(&mut self.state, items),
@@ -292,7 +294,14 @@ impl GuiApp {
                         .as_ref()
                         .is_some_and(|ai| ai.enabled && ai.auto_refresh);
                     if auto && self.state.ai.strip_visible {
-                        self.ai_debounce = Some((chat_guid, Instant::now()));
+                        let settle = self
+                            .config
+                            .ai
+                            .as_ref()
+                            .map(|ai| Duration::from_millis(ai.auto_refresh_settle_ms))
+                            .unwrap_or(tm_shell::ai::DEFAULT_AUTO_SETTLE);
+                        self.ai_refresh
+                            .request_auto(chat_guid, Instant::now(), settle);
                     }
                 }
             }
@@ -315,19 +324,23 @@ impl GuiApp {
         if self.state.ai_request_pending {
             self.state.ai_request_pending = false;
             if let Some(guid) = self.state.open_chat_guid.clone() {
-                self.ai_debounce = Some((guid, Instant::now()));
+                self.ai_refresh.request_manual(
+                    guid,
+                    Instant::now(),
+                    tm_shell::ai::MANUAL_DEBOUNCE,
+                );
             }
         }
-        let ready = self
-            .ai_debounce
+        let min_interval = self
+            .config
+            .ai
             .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= AI_DEBOUNCE);
-        if ready {
-            if let Some((guid, _)) = self.ai_debounce.take() {
-                match self.state.ai.strip_mode {
-                    tm_shell::ai::AiStripMode::Brief => self.spawn_analysis(&guid),
-                    tm_shell::ai::AiStripMode::Feel => self.spawn_feel(&guid),
-                }
+            .map(|ai| Duration::from_millis(ai.auto_refresh_min_interval_ms))
+            .unwrap_or(tm_shell::ai::DEFAULT_AUTO_MIN_INTERVAL);
+        if let Some(ready) = self.ai_refresh.poll(Instant::now(), min_interval) {
+            match self.state.ai.strip_mode {
+                tm_shell::ai::AiStripMode::Brief => self.spawn_analysis(&ready.guid),
+                tm_shell::ai::AiStripMode::Feel => self.spawn_feel(&ready.guid),
             }
         }
     }
@@ -408,16 +421,23 @@ impl GuiApp {
             )
             .show(ctx, |ui| ui::show_status(ui, vm, &theme));
 
-        let side = egui::SidePanel::left("chats")
+        let window_w = ctx.screen_rect().width();
+        let (min_side, max_side) = GuiLayout::side_width_range(window_w);
+        self.layout.side_width = self.layout.side_width.clamp(min_side, max_side);
+        crate::persist::store_side_panel_width(ctx, self.layout.side_width);
+        let panel_left = crate::persist::chats_panel_left(ctx);
+
+        egui::SidePanel::left(crate::persist::CHATS_PANEL_ID)
             .resizable(true)
             .default_width(self.layout.side_width)
-            .width_range(220.0..=480.0)
+            .width_range(min_side..=max_side)
             .frame(
                 panel_frame(theme.bg)
                     .stroke(egui::Stroke::new(1.0_f32, theme.hairline))
                     .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
+                ui.expand_to_include_rect(ui.max_rect());
                 actions.extend(ui::show_chat_list(
                     ui,
                     vm,
@@ -426,15 +446,21 @@ impl GuiApp {
                     &mut self.focus_filter,
                     scroll_list,
                 ));
+                ui.expand_to_include_rect(ui.max_rect());
             });
-        let w = side.response.rect.width().clamp(220.0, 480.0);
-        if (w - self.layout.side_width).abs() > 1.5 {
+        if let Some(w) =
+            crate::persist::dragged_outer_width(ctx, panel_left, min_side, max_side)
+        {
             self.layout.side_width = w;
         }
+        crate::persist::store_side_panel_width(ctx, self.layout.side_width);
 
         egui::CentralPanel::default()
             .frame(panel_frame(theme.bg).inner_margin(egui::Margin::symmetric(16, 12)))
             .show(ctx, |ui| {
+                let w = ui.available_width();
+                ui.set_min_width(w);
+                ui.set_max_width(w);
                 actions.extend(ui::show_thread(
                     ui,
                     vm,
@@ -460,7 +486,10 @@ impl GuiApp {
 
     fn key_actions(&mut self, ctx: &egui::Context, guids: &[String]) -> Vec<Action> {
         let mut actions = Vec::new();
-        let typing = ctx.wants_keyboard_input();
+        let typing = ctx.wants_keyboard_input()
+            || self.state.focus == Focus::Composer
+            || self.state.filter_active
+            || self.focus_filter;
         ctx.input_mut(|input| {
             if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
                 if matches!(self.state.overlay, Some(OverlayState::Album)) {
@@ -532,7 +561,12 @@ impl GuiApp {
                 return;
             }
 
-            // Global Shift+ overlays work even while the composer / filter has focus.
+            // Letter overlays (Shift+T/S/U/…) must not fire while a text field
+            // wants keys — otherwise you cannot type t/s/u in the composer.
+            if typing {
+                return;
+            }
+
             if input.modifiers.shift && input.key_pressed(egui::Key::S) {
                 self.state.overlay = Some(OverlayState::Spam { selected: 0 });
                 return;
@@ -545,6 +579,7 @@ impl GuiApp {
                 self.state.overlay = Some(OverlayState::NeedsYou {
                     filter: String::new(),
                     selected: 0,
+                    show_ignored: false,
                 });
                 return;
             }
@@ -565,6 +600,19 @@ impl GuiApp {
                 });
                 return;
             }
+            if input.modifiers.shift && input.key_pressed(egui::Key::C) {
+                if self.state.open_chat_guid.is_none() {
+                    actions.push(Action::ShowToast("Open a chat to edit context notes".into()));
+                } else {
+                    self.state.overlay = Some(OverlayState::ContextNotes {
+                        selected: 0,
+                        draft: String::new(),
+                        when: String::new(),
+                        filter: String::new(),
+                    });
+                }
+                return;
+            }
             if input.modifiers.shift && input.key_pressed(egui::Key::F) {
                 if self.state.open_chat_guid.is_none() {
                     actions.push(Action::ShowToast("Open a chat to view facts".into()));
@@ -574,10 +622,6 @@ impl GuiApp {
                         filter: String::new(),
                     });
                 }
-                return;
-            }
-
-            if typing {
                 return;
             }
 
@@ -800,6 +844,49 @@ impl GuiApp {
                 }
                 if input.key_pressed(egui::Key::Delete) {
                     actions.push(Action::DeleteDossierFact);
+                }
+            }
+            Some(OverlayState::ContextNotes {
+                selected, filter, ..
+            }) => {
+                let n = self
+                    .state
+                    .open_chat_guid
+                    .as_deref()
+                    .map(|guid| {
+                        let notes = tm_shell::ai::load_context_notes(guid);
+                        tm_shell::ai::filter_fact_indices(
+                            &notes,
+                            &filter,
+                            |n| n.text.as_str(),
+                            |n| n.when.as_deref(),
+                        )
+                        .len()
+                    })
+                    .unwrap_or(0);
+                let mut next = selected;
+                if down && n > 0 {
+                    next = (selected + 1).min(n.saturating_sub(1));
+                } else if up {
+                    next = selected.saturating_sub(1);
+                }
+                if let Some(OverlayState::ContextNotes { selected, .. }) = self.state.overlay.as_mut()
+                {
+                    *selected = next;
+                }
+                if input.key_pressed(egui::Key::Enter) && !input.modifiers.shift {
+                    let has_draft = matches!(
+                        self.state.overlay.as_ref(),
+                        Some(OverlayState::ContextNotes { draft, .. }) if !draft.trim().is_empty()
+                    );
+                    if has_draft {
+                        actions.push(Action::AddContextNote);
+                    } else {
+                        actions.push(Action::CopySelectedContextNote);
+                    }
+                }
+                if input.key_pressed(egui::Key::Delete) {
+                    actions.push(Action::DeleteContextNote);
                 }
             }
             Some(OverlayState::QuickSwitcher { .. }) => {}
@@ -1056,10 +1143,57 @@ impl GuiApp {
                 Action::CopySelectedDossierFact => self.copy_dossier_fact(),
                 Action::AddDossierFact => self.add_dossier_fact(),
                 Action::DeleteDossierFact => self.delete_dossier_fact(),
-                Action::MarkNeedsYouHandled(guid) => {
-                    if !self.state.needs_you_handled.iter().any(|g| g == &guid) {
-                        self.state.needs_you_handled.push(guid);
-                        self.toast("Marked handled");
+                Action::CopySelectedContextNote => self.copy_context_note(),
+                Action::AddContextNote => self.add_context_note(),
+                Action::DeleteContextNote => self.delete_context_note(),
+                Action::SnoozeNeedsYou(guid) => {
+                    let activity = self.chat_last_activity(&guid);
+                    self.state.snooze_needs_you(&guid, activity);
+                    self.config.needs_you = self.state.needs_you.clone();
+                    let _ = self.config.save();
+                    self.toast("Snoozed until new activity");
+                }
+                Action::IgnoreNeedsYou(guid) => {
+                    let activity = self.chat_last_activity(&guid);
+                    self.state.ignore_needs_you(&guid, activity);
+                    self.config.needs_you = self.state.needs_you.clone();
+                    let _ = self.config.save();
+                    self.toast("Ignored on Needs You");
+                }
+                Action::ClearNeedsYouDismiss(guid) => {
+                    if self.state.needs_you.clear_dismissal(&guid) {
+                        self.config.needs_you = self.state.needs_you.clone();
+                        let _ = self.config.save();
+                        self.toast("Needs You dismiss cleared");
+                    }
+                }
+                Action::ToggleNeedsYouKind(key) => {
+                    self.state.needs_you.toggle_kind(key);
+                    self.config.needs_you = self.state.needs_you.clone();
+                    let _ = self.config.save();
+                    self.toast(format!(
+                        "{}: {}",
+                        key.label(),
+                        if self.state.needs_you.kind_enabled(key) {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    ));
+                }
+                Action::CycleNeedsYouAge { forward } => {
+                    self.state.needs_you.cycle_max_age(forward);
+                    self.config.needs_you = self.state.needs_you.clone();
+                    let _ = self.config.save();
+                    self.toast(format!(
+                        "Needs You age: {}",
+                        self.state.needs_you.age_label()
+                    ));
+                }
+                Action::PersistNeedsYou => {
+                    self.config.needs_you = self.state.needs_you.clone();
+                    if let Err(e) = self.config.save() {
+                        self.toast(format!("needs_you save failed: {e}"));
                     }
                 }
                 Action::ApproveAgentPending(client_id) => {
@@ -1427,6 +1561,22 @@ impl GuiApp {
         self.state.toast = Some((msg.into(), now_ms() + TOAST_MS));
     }
 
+    fn chat_last_activity(&self, guid: &str) -> i64 {
+        let Ok(guard) = self.bridge.cache.lock() else {
+            return 0;
+        };
+        guard
+            .chats()
+            .ok()
+            .and_then(|chats| {
+                chats
+                    .into_iter()
+                    .find(|c| c.guid == guid)
+                    .map(|c| c.last_activity_ms)
+            })
+            .unwrap_or(0)
+    }
+
     fn spawn_load_older(&mut self, guid: String) {
         if self.state.loading_older {
             return;
@@ -1677,6 +1827,124 @@ impl GuiApp {
         }
     }
 
+    fn copy_context_note(&mut self) {
+        let Some(OverlayState::ContextNotes {
+            selected, filter, ..
+        }) = self.state.overlay.as_ref()
+        else {
+            return;
+        };
+        let Some(guid) = self.state.open_chat_guid.clone() else {
+            return;
+        };
+        let notes = tm_shell::ai::load_context_notes(&guid);
+        let idxs = tm_shell::ai::filter_fact_indices(
+            &notes,
+            filter,
+            |n| n.text.as_str(),
+            |n| n.when.as_deref(),
+        );
+        let Some(&orig) = idxs.get(*selected) else {
+            self.toast("No note selected");
+            return;
+        };
+        let Some(note) = notes.get(orig) else {
+            self.toast("No note selected");
+            return;
+        };
+        match crate::clipboard::copy_text(&note.text) {
+            Ok(()) => self.toast("Context note copied"),
+            Err(err) => self.toast(format!("Copy failed: {err}")),
+        }
+    }
+
+    fn add_context_note(&mut self) {
+        let Some(guid) = self.state.open_chat_guid.clone() else {
+            self.toast("Open a chat first");
+            return;
+        };
+        let Some(OverlayState::ContextNotes { draft, when, .. }) = self.state.overlay.as_ref()
+        else {
+            return;
+        };
+        let text = draft.trim().to_string();
+        if text.is_empty() {
+            self.toast("Type a note first");
+            return;
+        }
+        let when = when.trim().to_string();
+        let when = (!when.is_empty()).then_some(when);
+        match tm_shell::ai::add_context_note(&guid, &text, when, now_ms()) {
+            Ok(_) => {
+                if let Some(OverlayState::ContextNotes {
+                    draft,
+                    when,
+                    selected,
+                    ..
+                }) = self.state.overlay.as_mut()
+                {
+                    draft.clear();
+                    when.clear();
+                    *selected = 0;
+                }
+                // Notes change the AI fingerprint — refresh strip if visible.
+                if self.state.ai.strip_visible {
+                    self.state.ai.last_fingerprint = None;
+                    self.state.ai.feel_fingerprint = None;
+                    self.state.ai_request_pending = true;
+                }
+                self.toast("Context note added");
+            }
+            Err(err) => self.toast(format!("Save failed: {err}")),
+        }
+    }
+
+    fn delete_context_note(&mut self) {
+        let Some(OverlayState::ContextNotes {
+            selected, filter, ..
+        }) = self.state.overlay.as_ref()
+        else {
+            return;
+        };
+        let Some(guid) = self.state.open_chat_guid.clone() else {
+            return;
+        };
+        let notes = tm_shell::ai::load_context_notes(&guid);
+        let idxs = tm_shell::ai::filter_fact_indices(
+            &notes,
+            filter,
+            |n| n.text.as_str(),
+            |n| n.when.as_deref(),
+        );
+        let Some(&orig) = idxs.get(*selected) else {
+            self.toast("No note selected");
+            return;
+        };
+        let filter = filter.clone();
+        match tm_shell::ai::delete_context_note_at(&guid, orig) {
+            Ok(remaining) => {
+                let n = tm_shell::ai::filter_fact_indices(
+                    &remaining,
+                    &filter,
+                    |n| n.text.as_str(),
+                    |n| n.when.as_deref(),
+                )
+                .len();
+                if let Some(OverlayState::ContextNotes { selected, .. }) = self.state.overlay.as_mut()
+                {
+                    *selected = (*selected).min(n.saturating_sub(1));
+                }
+                if self.state.ai.strip_visible {
+                    self.state.ai.last_fingerprint = None;
+                    self.state.ai.feel_fingerprint = None;
+                    self.state.ai_request_pending = true;
+                }
+                self.toast("Context note removed");
+            }
+            Err(err) => self.toast(format!("Delete failed: {err}")),
+        }
+    }
+
     fn prefetch(&mut self, messages: &[tm_proto::Message]) {
         const MAX_NEW: usize = 2;
         let mut spawned = 0usize;
@@ -1889,7 +2157,7 @@ impl GuiApp {
                 .messages(chat_guid, ai_cfg.message_window as usize, None)
                 .unwrap_or_default()
         };
-        let fp = tm_shell::ai::message_fingerprint(&messages);
+        let fp = tm_shell::ai::message_fingerprint_for(chat_guid, &messages);
         if self.state.ai.chat_guid.as_deref() == Some(chat_guid)
             && self.state.ai.last_fingerprint.as_deref() == Some(fp.as_str())
             && !self.state.ai.summary.is_empty()
@@ -1920,7 +2188,7 @@ impl GuiApp {
                 .messages(chat_guid, ai_cfg.message_window as usize, None)
                 .unwrap_or_default()
         };
-        let fp = tm_shell::ai::message_fingerprint(&messages);
+        let fp = tm_shell::ai::message_fingerprint_for(chat_guid, &messages);
         if self.state.ai.chat_guid.as_deref() == Some(chat_guid)
             && self.state.ai.feel_fingerprint.as_deref() == Some(fp.as_str())
             && !self.state.ai.feel_summary.is_empty()
@@ -1978,10 +2246,12 @@ impl GuiApp {
                 .messages(chat_guid, ai_cfg.message_window as usize, None)
                 .unwrap_or_default()
         };
-        let fp = tm_shell::ai::message_fingerprint(&messages);
+        let fp = tm_shell::ai::message_fingerprint_for(chat_guid, &messages);
         if self.state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && self.state.ai.loading {
             return;
         }
+        // Invalidate in-flight results so overlapping auto refreshes don't race.
+        self.state.ai.generation = self.state.ai.generation.saturating_add(1);
         self.state.ai.last_fingerprint = Some(fp);
         self.state.ai.loading = true;
         self.state.ai.error = None;
@@ -1991,7 +2261,7 @@ impl GuiApp {
         let guid = chat_guid.to_string();
         let tx = self.inbox_tx.clone();
         self.rt.spawn(async move {
-            let result = tm_shell::ai::analyze(&ai_cfg, &messages, &title).await;
+            let result = tm_shell::ai::analyze(&ai_cfg, &messages, &guid, &title).await;
             let _ = tx.send(Inbox::Ai(AiResultMsg {
                 kind: AiKind::Analysis {
                     generation,
@@ -2028,10 +2298,11 @@ impl GuiApp {
                 .messages(chat_guid, ai_cfg.message_window as usize, None)
                 .unwrap_or_default()
         };
-        let fp = tm_shell::ai::message_fingerprint(&messages);
+        let fp = tm_shell::ai::message_fingerprint_for(chat_guid, &messages);
         if self.state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && self.state.ai.loading {
             return;
         }
+        self.state.ai.generation = self.state.ai.generation.saturating_add(1);
         self.state.ai.feel_fingerprint = Some(fp);
         self.state.ai.loading = true;
         self.state.ai.error = None;
@@ -2041,7 +2312,7 @@ impl GuiApp {
         let guid = chat_guid.to_string();
         let tx = self.inbox_tx.clone();
         self.rt.spawn(async move {
-            let result = tm_shell::ai::analyze_feel(&ai_cfg, &messages, &title).await;
+            let result = tm_shell::ai::analyze_feel(&ai_cfg, &messages, &guid, &title).await;
             let _ = tx.send(Inbox::Ai(AiResultMsg {
                 kind: AiKind::Feel {
                     generation,
@@ -2160,7 +2431,7 @@ impl GuiApp {
         self.state.ai.draft_review.error = None;
         self.state.ai.draft_review.clear_result();
         let generation = self.state.ai.draft_review.generation;
-        let (messages, title) = if let Some(guid) = self.state.open_chat_guid.clone() {
+        let (messages, chat_guid, title) = if let Some(guid) = self.state.open_chat_guid.clone() {
             let messages = {
                 let Ok(guard) = self.bridge.cache.lock() else {
                     self.state.ai.draft_review.loading = false;
@@ -2184,11 +2455,12 @@ impl GuiApp {
                             .map(|chat| chat.name)
                     })
                 })
-                .unwrap_or(guid);
-            (messages, title)
+                .unwrap_or_else(|| guid.clone());
+            (messages, guid, title)
         } else {
             (
                 Vec::new(),
+                String::new(),
                 self.state
                     .draft_to
                     .clone()
@@ -2197,7 +2469,8 @@ impl GuiApp {
         };
         let tx = self.inbox_tx.clone();
         self.rt.spawn(async move {
-            let result = tm_shell::ai::critique_draft(&ai_cfg, &messages, &title, &draft).await;
+            let result =
+                tm_shell::ai::critique_draft(&ai_cfg, &messages, &chat_guid, &title, &draft).await;
             let _ = tx.send(Inbox::Ai(AiResultMsg {
                 kind: AiKind::DraftCritique { generation, result },
             }));
@@ -2235,7 +2508,8 @@ impl GuiApp {
     }
 }
 
-fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
+/// Apply an AI inbox message. Returns true when Brief/Feel succeeded (for auto min-interval).
+fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bool {
     match msg.kind {
         AiKind::Analysis {
             generation,
@@ -2243,10 +2517,10 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
             result,
         } => {
             if generation != state.ai.generation {
-                return;
+                return false;
             }
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
-                return;
+                return false;
             }
             state.ai.loading = false;
             match result {
@@ -2279,8 +2553,12 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
                             now_ms(),
                         );
                     }
+                    true
                 }
-                Err(err) => state.ai.error = Some(err),
+                Err(err) => {
+                    state.ai.error = Some(err);
+                    false
+                }
             }
         }
         AiKind::Feel {
@@ -2289,10 +2567,10 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
             result,
         } => {
             if generation != state.ai.generation {
-                return;
+                return false;
             }
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
-                return;
+                return false;
             }
             state.ai.loading = false;
             match result {
@@ -2315,13 +2593,17 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
                         );
                     }
                     let _ = tm_shell::ai::merge_ai_user_facts(&feel.user_facts, now_ms());
+                    true
                 }
-                Err(err) => state.ai.error = Some(err),
+                Err(err) => {
+                    state.ai.error = Some(err);
+                    false
+                }
             }
         }
         AiKind::DraftCritique { generation, result } => {
             if generation != state.ai.draft_review.generation {
-                return;
+                return false;
             }
             state.ai.draft_review.loading = false;
             match result {
@@ -2339,6 +2621,7 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) {
             if !matches!(state.overlay, Some(OverlayState::DraftReview)) {
                 state.overlay = Some(OverlayState::DraftReview);
             }
+            false
         }
     }
 }
@@ -2408,6 +2691,7 @@ fn filtered_guids(state: &AppState, data: &DataSnapshot) -> Vec<String> {
             is_group: false,
             favorited: state.is_favorite(&chat.guid),
             noise_marked: state.is_noise_marked(&chat.guid),
+            needs_you: None,
         })
         .collect();
     sort_chats_favorites_first(&mut rows);

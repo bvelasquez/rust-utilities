@@ -19,6 +19,11 @@ pub fn sample_view_model() -> ViewModel {
                 is_group: false,
                 favorited: true,
                 noise_marked: false,
+                needs_you: Some(crate::viewmodel::NeedsYouListStatus {
+                    kind_label: "Waiting on you".into(),
+                    glyph: "!".into(),
+                    age_label: "2m".into(),
+                }),
             },
             ChatRow {
                 guid: "g2".into(),
@@ -30,6 +35,7 @@ pub fn sample_view_model() -> ViewModel {
                 is_group: true,
                 favorited: false,
                 noise_marked: false,
+                needs_you: None,
             },
         ],
         selected_chat: Some(0),

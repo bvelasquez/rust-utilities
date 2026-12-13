@@ -55,6 +55,12 @@ pub enum Action {
     AddDossierFact,
     /// Delete the selected Me-dossier fact.
     DeleteDossierFact,
+    /// Copy the selected private chat context note.
+    CopySelectedContextNote,
+    /// Persist a private chat context note (draft lives on overlay).
+    AddContextNote,
+    /// Delete the selected private chat context note.
+    DeleteContextNote,
     /// Open a message-search hit (chat + select message guid).
     OpenSearchHit {
         chat_guid: String,
@@ -68,8 +74,20 @@ pub enum Action {
         message_guid: String,
         attachment_id: String,
     },
-    /// Mark a Needs You row as handled/snoozed for this session.
-    MarkNeedsYouHandled(String),
+    /// Snooze a Needs You chat until new activity (persisted).
+    SnoozeNeedsYou(String),
+    /// Ignore a chat on the Needs You radar until cleared (persisted).
+    IgnoreNeedsYou(String),
+    /// Clear a Needs You dismissal.
+    ClearNeedsYouDismiss(String),
+    /// Toggle a Needs You kind chip.
+    ToggleNeedsYouKind(tm_client::NeedsYouKindKey),
+    /// Cycle Needs You age preset (`forward` = next).
+    CycleNeedsYouAge {
+        forward: bool,
+    },
+    /// Persist `AppState.needs_you` into config.toml.
+    PersistNeedsYou,
     /// Approve a pending agent send by client_id.
     ApproveAgentPending(String),
     /// Reject a pending agent send by client_id.

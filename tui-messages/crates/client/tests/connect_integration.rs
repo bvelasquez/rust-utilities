@@ -233,6 +233,7 @@ async fn diagnose_ordering_with_config() {
         noise_filter: tm_client::NoiseFilterMode::default(),
         favorite_guids: Vec::new(),
         noise_guids: Vec::new(),
+        needs_you: tm_client::NeedsYouConfig::default(),
         ai: None,
     };
 

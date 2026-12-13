@@ -11,7 +11,8 @@ pub use ai::{scrub_json_leak, AiClient, AiFact, DraftCritique, ThreadAnalysis, T
 pub use cache::{Cache, ImageAttachmentHit};
 pub use config::{
     clamp_ui_scale, config_dir, data_dir, default_ui_scale, zoom_in_scale, zoom_out_scale,
-    AiConfig, Config, NoiseFilterMode,
+    AiConfig, Config, NeedsYouConfig, NeedsYouDismissMode, NeedsYouDismissal, NeedsYouKindKey,
+    NoiseFilterMode,
 };
 pub use error::{ClientError, Result};
 pub use http::Client;

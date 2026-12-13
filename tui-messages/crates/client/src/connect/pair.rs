@@ -55,6 +55,7 @@ pub async fn pair(link: &TmLink, code: &str, device_name: &str) -> Result<Config
         noise_filter: crate::NoiseFilterMode::default(),
         favorite_guids: Vec::new(),
         noise_guids: Vec::new(),
+        needs_you: crate::NeedsYouConfig::default(),
         ai: None,
     };
     cfg.save()?;

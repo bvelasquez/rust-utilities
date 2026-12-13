@@ -1,5 +1,8 @@
 //! Cross-inbox "Needs You" open-loop radar (client-local).
 
+use std::collections::HashMap;
+
+use tm_client::{NeedsYouConfig, NeedsYouKindKey};
 use tm_proto::{Chat, Message};
 
 use crate::ai::{compute_thread_pace, BallIn, CadenceRead, PaceHint};
@@ -7,7 +10,7 @@ use crate::ai::{compute_thread_pace, BallIn, CadenceRead, PaceHint};
 use super::noise::is_noise_chat;
 
 /// Bucket for a Needs You row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NeedsYouKind {
     /// Ball in your court — they are waiting.
     WaitingOnYou,
@@ -26,6 +29,43 @@ impl NeedsYouKind {
             Self::YouPromised => "You promised",
             Self::GoingCold => "Going cold",
             Self::NoiseParked => "Noise parked",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::WaitingOnYou => "Waiting",
+            Self::YouPromised => "Promised",
+            Self::GoingCold => "Cold",
+            Self::NoiseParked => "Noise",
+        }
+    }
+
+    pub fn key(self) -> NeedsYouKindKey {
+        match self {
+            Self::WaitingOnYou => NeedsYouKindKey::Waiting,
+            Self::YouPromised => NeedsYouKindKey::Promised,
+            Self::GoingCold => NeedsYouKindKey::Cold,
+            Self::NoiseParked => NeedsYouKindKey::Noise,
+        }
+    }
+
+    /// ASCII-safe chat-list glyph. Noise has none (not shown on list).
+    pub fn list_glyph(self) -> Option<&'static str> {
+        match self {
+            Self::WaitingOnYou => Some("!"),
+            Self::YouPromised => Some("…"),
+            Self::GoingCold => Some("~"),
+            Self::NoiseParked => None,
+        }
+    }
+
+    pub fn from_key(key: NeedsYouKindKey) -> Self {
+        match key {
+            NeedsYouKindKey::Waiting => Self::WaitingOnYou,
+            NeedsYouKindKey::Promised => Self::YouPromised,
+            NeedsYouKindKey::Cold => Self::GoingCold,
+            NeedsYouKindKey::Noise => Self::NoiseParked,
         }
     }
 }
@@ -198,6 +238,126 @@ fn sort_by_age(items: &mut [NeedsYouItem]) {
     items.sort_by(|a, b| b.age_ms.cmp(&a.age_ms).then_with(|| a.title.cmp(&b.title)));
 }
 
+/// Filtered Needs You index shared by the overlay and chat-list glyphs.
+#[derive(Debug, Clone, Default)]
+pub struct NeedsYouIndex {
+    /// Rows that pass age + dismiss + kind mask (and not ignored unless requested).
+    pub visible: Vec<NeedsYouItem>,
+    /// guid → kind for list glyphs (excludes noise; same membership as `visible`).
+    pub by_guid: HashMap<String, NeedsYouKind>,
+    /// Counts after age + dismiss, before kind mask (for chip badges).
+    pub kind_counts: HashMap<NeedsYouKind, usize>,
+    /// Rows after age + dismiss (any kind).
+    pub total_triaged: usize,
+    /// Hint when the visible list is empty but triage still has items.
+    pub hint: Option<String>,
+}
+
+/// Classify then apply prefs. `show_ignored` includes Ignore dismissals in `visible`.
+pub fn index_needs_you<F>(
+    chats: &[Chat],
+    noise_guids: &[String],
+    now_ms: i64,
+    messages_for: F,
+    prefs: &NeedsYouConfig,
+    show_ignored: bool,
+) -> NeedsYouIndex
+where
+    F: FnMut(&str) -> Vec<Message>,
+{
+    let raw = build_needs_you(chats, noise_guids, now_ms, messages_for);
+    filter_needs_you(raw, chats, prefs, show_ignored)
+}
+
+pub fn filter_needs_you(
+    raw: Vec<NeedsYouItem>,
+    chats: &[Chat],
+    prefs: &NeedsYouConfig,
+    show_ignored: bool,
+) -> NeedsYouIndex {
+    let activity: HashMap<&str, i64> = chats
+        .iter()
+        .map(|c| (c.guid.as_str(), c.last_activity_ms))
+        .collect();
+
+    let max_age_ms = if prefs.max_age_days == 0 {
+        None
+    } else {
+        Some(prefs.max_age_days as i64 * 86_400_000)
+    };
+
+    let mut kind_counts: HashMap<NeedsYouKind, usize> = HashMap::new();
+    let mut after_age_dismiss = Vec::new();
+
+    for item in raw {
+        let last_activity = activity.get(item.chat_guid.as_str()).copied().unwrap_or(0);
+        let dismissed = prefs.is_dismissed(&item.chat_guid, last_activity);
+        let ignored = prefs
+            .dismissal(&item.chat_guid)
+            .is_some_and(|d| matches!(d.mode, tm_client::NeedsYouDismissMode::Ignore));
+        if dismissed && !(show_ignored && ignored) {
+            continue;
+        }
+        if let Some(max) = max_age_ms {
+            if item.age_ms > max {
+                continue;
+            }
+        }
+        *kind_counts.entry(item.kind).or_insert(0) += 1;
+        after_age_dismiss.push(item);
+    }
+
+    let total_triaged = after_age_dismiss.len();
+    let mut visible = Vec::new();
+    let mut by_guid = HashMap::new();
+    for item in after_age_dismiss {
+        if !prefs.kind_enabled(item.kind.key()) {
+            continue;
+        }
+        if let Some(glyph_kind) = item.kind.list_glyph().map(|_| item.kind) {
+            by_guid.insert(item.chat_guid.clone(), glyph_kind);
+        }
+        visible.push(item);
+    }
+
+    let hint = if visible.is_empty() && total_triaged > 0 {
+        let mut parts = Vec::new();
+        for key in NeedsYouKindKey::all() {
+            let kind = NeedsYouKind::from_key(key);
+            let n = kind_counts.get(&kind).copied().unwrap_or(0);
+            if n > 0 && !prefs.kind_enabled(key) {
+                parts.push(format!("enable {}", kind.short_label()));
+            }
+        }
+        if parts.is_empty() {
+            Some(format!(
+                "{total_triaged} hidden — widen age ({})",
+                prefs.age_label()
+            ))
+        } else {
+            Some(format!(
+                "{total_triaged} hidden — {} or widen age",
+                parts.join(" / ")
+            ))
+        }
+    } else if !visible.is_empty() && total_triaged > visible.len() {
+        Some(format!(
+            "{} of {total_triaged} — widen age or enable more kinds",
+            visible.len()
+        ))
+    } else {
+        None
+    };
+
+    NeedsYouIndex {
+        visible,
+        by_guid,
+        kind_counts,
+        total_triaged,
+        hint,
+    }
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= max {
@@ -303,5 +463,68 @@ mod tests {
         let items = build_needs_you(&[c], &["c1".into()], now, |_| Vec::new());
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, NeedsYouKind::NoiseParked);
+    }
+
+    #[test]
+    fn age_and_kind_filters_and_snooze() {
+        let now = 10_000_000_i64;
+        let waiting = chat("w1", "Wait", false, "hey?", now - 60_000, 1);
+        let cold = chat("c1", "Cold", true, "ping", now - 20 * 86_400_000, 0);
+        let prefs = NeedsYouConfig {
+            show_waiting: true,
+            show_promised: true,
+            show_cold: false,
+            show_noise: false,
+            max_age_days: 14,
+            dismissals: vec![],
+        };
+        let idx = index_needs_you(
+            &[waiting.clone(), cold.clone()],
+            &[],
+            now,
+            |_| Vec::new(),
+            &prefs,
+            false,
+        );
+        assert!(idx.visible.iter().any(|i| i.chat_guid == "w1"));
+        assert!(!idx.visible.iter().any(|i| i.chat_guid == "c1"));
+        assert!(idx.by_guid.contains_key("w1"));
+
+        let mut snoozed = prefs.clone();
+        snoozed.upsert_dismissal(tm_client::NeedsYouDismissal {
+            guid: "w1".into(),
+            mode: tm_client::NeedsYouDismissMode::Snooze,
+            activity_ms: waiting.last_activity_ms,
+        });
+        let idx2 = index_needs_you(
+            &[waiting.clone()],
+            &[],
+            now,
+            |_| Vec::new(),
+            &snoozed,
+            false,
+        );
+        assert!(idx2.visible.is_empty());
+
+        let mut newer = waiting.clone();
+        newer.last_activity_ms += 1;
+        let idx3 = index_needs_you(&[newer], &[], now, |_| Vec::new(), &snoozed, false);
+        assert_eq!(idx3.visible.len(), 1);
+    }
+
+    #[test]
+    fn ignore_stays_until_cleared() {
+        let now = 1_000_000_i64;
+        let c = chat("w1", "Wait", false, "hey?", now - 60_000, 1);
+        let mut prefs = NeedsYouConfig::default();
+        prefs.upsert_dismissal(tm_client::NeedsYouDismissal {
+            guid: "w1".into(),
+            mode: tm_client::NeedsYouDismissMode::Ignore,
+            activity_ms: c.last_activity_ms,
+        });
+        let idx = index_needs_you(&[c.clone()], &[], now, |_| Vec::new(), &prefs, false);
+        assert!(idx.visible.is_empty());
+        let shown = index_needs_you(&[c], &[], now, |_| Vec::new(), &prefs, true);
+        assert_eq!(shown.visible.len(), 1);
     }
 }

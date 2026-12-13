@@ -108,6 +108,16 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<
         return vec![Action::ShowToast("Edit Tone in tm-gui".into())];
     }
 
+    // Shift+C — private chat context notes (edit in tm-gui).
+    if shift
+        && !ctrl
+        && !super_key
+        && matches!(key.code, KeyCode::Char('C'))
+        && state.focus != Focus::Composer
+    {
+        return open_context_notes_overlay(state);
+    }
+
     match state.focus {
         Focus::ChatList => handle_chat_list(state, key, ctx),
         Focus::Thread => handle_thread(state, key, ctx),
@@ -153,6 +163,7 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
                 state.overlay = Some(OverlayState::NeedsYou {
                     filter: String::new(),
                     selected: 0,
+                    show_ignored: false,
                 });
             }
         }
@@ -609,11 +620,45 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
         }
         return actions;
     }
-    if matches!(state.overlay, Some(OverlayState::NeedsYou { .. })) {
+    if matches!(state.overlay, Some(OverlayState::ContextNotes { .. })) {
         match key.code {
             KeyCode::Esc => state.overlay = None,
             KeyCode::Up => bump_overlay_selection(state, -1),
             KeyCode::Down => bump_overlay_selection(state, 1),
+            KeyCode::Backspace => {
+                if let Some(OverlayState::ContextNotes {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.pop();
+                    *selected = 0;
+                }
+            }
+            KeyCode::Char('y') => {
+                actions.push(Action::CopySelectedContextNote);
+            }
+            KeyCode::Enter => {
+                actions.push(Action::CopySelectedContextNote);
+                state.overlay = None;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::ContextNotes {
+                    filter, selected, ..
+                }) = state.overlay.as_mut()
+                {
+                    filter.push(c);
+                    *selected = 0;
+                }
+            }
+            _ => {}
+        }
+        return actions;
+    }
+    if matches!(state.overlay, Some(OverlayState::NeedsYou { .. })) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => bump_overlay_selection(state, -1),
+            KeyCode::Down | KeyCode::Char('j') => bump_overlay_selection(state, 1),
             KeyCode::Backspace => {
                 if let Some(OverlayState::NeedsYou {
                     filter, selected, ..
@@ -623,13 +668,70 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
                     *selected = 0;
                 }
             }
+            KeyCode::Char('1') => {
+                actions.push(Action::ToggleNeedsYouKind(
+                    tm_client::NeedsYouKindKey::Waiting,
+                ));
+            }
+            KeyCode::Char('2') => {
+                actions.push(Action::ToggleNeedsYouKind(
+                    tm_client::NeedsYouKindKey::Promised,
+                ));
+            }
+            KeyCode::Char('3') => {
+                actions.push(Action::ToggleNeedsYouKind(tm_client::NeedsYouKindKey::Cold));
+            }
+            KeyCode::Char('4') => {
+                actions.push(Action::ToggleNeedsYouKind(
+                    tm_client::NeedsYouKindKey::Noise,
+                ));
+            }
+            KeyCode::Char('[') => {
+                actions.push(Action::CycleNeedsYouAge { forward: false });
+            }
+            KeyCode::Char(']') => {
+                actions.push(Action::CycleNeedsYouAge { forward: true });
+            }
+            KeyCode::Char('i') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::NeedsYou {
+                    show_ignored,
+                    selected,
+                    ..
+                }) = state.overlay.as_mut()
+                {
+                    *show_ignored = !*show_ignored;
+                    *selected = 0;
+                }
+            }
             KeyCode::Char('h') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Mark handled without opening.
                 if let Some(OverlayState::NeedsYou { selected, .. }) = state.overlay.as_ref() {
                     let sel = *selected;
                     if let Some(choice) = ctx.overlay_choices.get(sel) {
                         if let Some(ref g) = choice.chat_guid {
-                            actions.push(Action::MarkNeedsYouHandled(g.clone()));
+                            actions.push(Action::SnoozeNeedsYou(g.clone()));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('x') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(OverlayState::NeedsYou {
+                    selected,
+                    show_ignored,
+                    ..
+                }) = state.overlay.as_ref()
+                {
+                    let sel = *selected;
+                    let show_ignored = *show_ignored;
+                    if let Some(choice) = ctx.overlay_choices.get(sel) {
+                        if let Some(ref g) = choice.chat_guid {
+                            let ignored = state.needs_you.dismissal(g).is_some_and(|d| {
+                                matches!(d.mode, tm_client::NeedsYouDismissMode::Ignore)
+                            });
+                            if show_ignored && ignored {
+                                actions.push(Action::ClearNeedsYouDismiss(g.clone()));
+                            } else {
+                                actions.push(Action::IgnoreNeedsYou(g.clone()));
+                            }
                         }
                     }
                 }
@@ -637,7 +739,12 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
             KeyCode::Enter => {
                 actions.extend(overlay_confirm(state, ctx));
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !c.is_ascii_digit()
+                    && c != '['
+                    && c != ']' =>
+            {
                 if let Some(OverlayState::NeedsYou {
                     filter, selected, ..
                 }) = state.overlay.as_mut()
@@ -790,6 +897,7 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
         OverlayState::Help
         | OverlayState::Facts { .. }
         | OverlayState::Dossier { .. }
+        | OverlayState::ContextNotes { .. }
         | OverlayState::DraftReview
         | OverlayState::MessageSearch
         | OverlayState::Album
@@ -850,6 +958,7 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
         | OverlayState::NewMessage { selected, .. }
         | OverlayState::Facts { selected, .. }
         | OverlayState::Dossier { selected, .. }
+        | OverlayState::ContextNotes { selected, .. }
         | OverlayState::NeedsYou { selected, .. }
         | OverlayState::AgentPending { selected, .. }
         | OverlayState::Spam { selected, .. } => {
@@ -967,6 +1076,19 @@ fn open_facts_overlay(state: &mut AppState) -> Vec<Action> {
     Vec::new()
 }
 
+fn open_context_notes_overlay(state: &mut AppState) -> Vec<Action> {
+    if state.open_chat_guid.is_none() {
+        return vec![Action::ShowToast("Open a chat to view context notes".into())];
+    }
+    state.overlay = Some(OverlayState::ContextNotes {
+        selected: 0,
+        draft: String::new(),
+        when: String::new(),
+        filter: String::new(),
+    });
+    vec![Action::ShowToast("Edit Context in tm-gui (Shift+C)".into())]
+}
+
 fn reply_chip_index(code: KeyCode) -> Option<usize> {
     match code {
         KeyCode::Char('1') => Some(0),
@@ -1049,6 +1171,22 @@ mod tests {
         );
         assert!(acts.iter().any(|a| matches!(a, Action::OpenChat(_))));
         assert_eq!(st.focus, Focus::Composer);
+    }
+
+    #[test]
+    fn composer_t_and_shift_t_type_instead_of_tone() {
+        let mut st = AppState::default();
+        st.focus = Focus::Composer;
+        handle_key(&mut st, key_char('t'), &KeyContext::default());
+        assert_eq!(st.composer_text, "t");
+        assert!(st.overlay.is_none());
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT),
+            &KeyContext::default(),
+        );
+        assert_eq!(st.composer_text, "tT");
+        assert!(st.overlay.is_none());
     }
 
     #[test]

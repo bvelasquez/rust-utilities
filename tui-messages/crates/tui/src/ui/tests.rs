@@ -309,6 +309,7 @@ fn list_truncation_wide_title() {
             is_group: false,
             favorited: false,
             noise_marked: false,
+            needs_you: None,
         }],
         selected_chat: Some(0),
         now_ms: now,

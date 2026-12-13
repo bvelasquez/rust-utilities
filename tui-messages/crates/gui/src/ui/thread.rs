@@ -9,7 +9,7 @@ use crate::persist::GuiLayout;
 use crate::theme::Theme;
 use crate::time::{format_clock, format_day};
 
-use super::helpers::{hairline, tool_button, tool_button_colored};
+use super::helpers::{hairline, more_menu, more_menu_item, tool_button, tool_button_colored};
 use super::one_line;
 
 #[allow(clippy::too_many_arguments)]
@@ -199,26 +199,83 @@ fn header(
     theme: &Theme,
     actions: &mut Vec<Action>,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).strong().size(17.0).color(theme.text));
+            let max = ((ui.max_rect().width() / 12.0) as usize).clamp(10, 36);
+            ui.label(
+                RichText::new(one_line(title, max))
+                    .strong()
+                    .size(17.0)
+                    .color(theme.text),
+            )
+            .on_hover_text(title);
             if !subtitle.is_empty() {
                 ui.label(
-                    RichText::new(one_line(subtitle, 72))
+                    RichText::new(one_line(subtitle, max.saturating_add(8)))
                         .size(12.0)
                         .color(theme.muted),
                 );
             }
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if tool_button(ui, "?", theme)
-                .on_hover_text("Help (? )")
-                .clicked()
-            {
-                state.overlay = Some(tm_shell::OverlayState::Help);
+
+        // Priority: day-to-day chat actions stay on the bar.
+        if tool_button(ui, "Photos", theme)
+            .on_hover_text("Photos shared in this chat (Shift+P)")
+            .clicked()
+        {
+            // Always open scoped to the conversation you're viewing.
+            state.album.chat_only = true;
+            actions.push(Action::OpenAlbum);
+        }
+        let feel_on =
+            state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
+        if tool_button_colored(ui, "Feel", theme.accent, theme, feel_on)
+            .on_hover_text("Feel / direction reading (e)")
+            .clicked()
+        {
+            actions.extend(activate_feel_mode(state));
+        }
+        let ai_on =
+            state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief;
+        let ai_label = if state.ai.strip_visible {
+            "AI"
+        } else {
+            "AI off"
+        };
+        let ai_hint = if ai_on {
+            "Hide brief AI strip (a)"
+        } else {
+            "Show brief AI analysis (a)"
+        };
+        if tool_button_colored(ui, ai_label, theme.accent, theme, ai_on)
+            .on_hover_text(ai_hint)
+            .clicked()
+        {
+            actions.extend(toggle_ai_strip(state));
+        }
+        let guid = state.open_chat_guid.clone();
+        let starred = guid.as_deref().is_some_and(|g| state.is_favorite(g));
+        let star = if starred { "★" } else { "☆" };
+        let star_color = if starred { theme.favorite } else { theme.muted };
+        if tool_button_colored(ui, star, star_color, theme, starred)
+            .on_hover_text("Favorite (f)")
+            .clicked()
+        {
+            if let Some(guid) = guid.clone() {
+                let on = state.toggle_favorite(&guid);
+                actions.push(Action::PersistFavorites);
+                actions.push(Action::ShowToast(
+                    if on { "Favorited" } else { "Unfavorited" }.into(),
+                ));
             }
-            if tool_button(ui, "Them", theme)
+        }
+
+        // Spill-over: dossier / tone / moderation / help.
+        let noise_on = guid.as_deref().is_some_and(|g| state.is_noise_marked(g));
+        more_menu(ui, "thread-more-menu", theme, noise_on, |ui| {
+            if more_menu_item(ui, "Them")
                 .on_hover_text("Recipient facts for this chat (Shift+F)")
                 .clicked()
             {
@@ -227,7 +284,7 @@ fn header(
                     filter: String::new(),
                 });
             }
-            if tool_button(ui, "Me", theme)
+            if more_menu_item(ui, "Me")
                 .on_hover_text("Your dossier — facts about you only (Shift+D)")
                 .clicked()
             {
@@ -238,31 +295,30 @@ fn header(
                     filter: String::new(),
                 });
             }
-            if tool_button(ui, "Tone", theme)
+            if more_menu_item(ui, "Context")
+                .on_hover_text("Private notes for this chat — used by Brief / Feel (Shift+C)")
+                .clicked()
+            {
+                state.overlay = Some(tm_shell::OverlayState::ContextNotes {
+                    selected: 0,
+                    draft: String::new(),
+                    when: String::new(),
+                    filter: String::new(),
+                });
+            }
+            if more_menu_item(ui, "Tone")
                 .on_hover_text("Your writing voice — mined from typed sends (Shift+T)")
                 .clicked()
             {
                 state.overlay = Some(tm_shell::OverlayState::Tone);
             }
-            let noise_on = state
-                .open_chat_guid
-                .as_ref()
-                .is_some_and(|g| state.is_noise_marked(g));
-            if !is_group {
-                if tool_button_colored(ui, "Spam", theme.warn, theme, false)
-                    .on_hover_text("Hide this contact as spam")
-                    .clicked()
-                {
-                    actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Spam));
-                }
-                if tool_button_colored(ui, "Block", theme.warn, theme, false)
-                    .on_hover_text("Hide this contact as blocked")
-                    .clicked()
-                {
-                    actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Blocked));
-                }
-            }
-            if tool_button_colored(ui, "Noise", theme.warn, theme, noise_on)
+            ui.separator();
+            let noise_label = if noise_on {
+                "Unmark noise"
+            } else {
+                "Mark as noise"
+            };
+            if more_menu_item(ui, noise_label)
                 .on_hover_text(if noise_on {
                     "Unmark this chat as noise (Shift+N)"
                 } else {
@@ -283,75 +339,26 @@ fn header(
                     ));
                 }
             }
-            if tool_button(ui, "Photos", theme)
-                .on_hover_text("Photos shared in this chat (Shift+P)")
-                .clicked()
-            {
-                // Always open scoped to the conversation you're viewing.
-                state.album.chat_only = true;
-                actions.push(Action::OpenAlbum);
-            }
-            let feel_on =
-                state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Feel;
-            if tool_button_colored(ui, "Feel", theme.accent, theme, feel_on)
-                .on_hover_text("Feel / direction reading (e)")
-                .clicked()
-            {
-                actions.extend(activate_feel_mode(state));
-            }
-            let ai_on =
-                state.ai.strip_visible && state.ai.strip_mode == tm_shell::ai::AiStripMode::Brief;
-            let ai_label = if state.ai.strip_visible {
-                "AI"
-            } else {
-                "AI off"
-            };
-            let ai_hint = if ai_on {
-                "Hide brief AI strip (a)"
-            } else {
-                "Show brief AI analysis (a)"
-            };
-            if tool_button_colored(ui, ai_label, theme.accent, theme, ai_on)
-                .on_hover_text(ai_hint)
-                .clicked()
-            {
-                actions.extend(toggle_ai_strip(state));
-            }
-            let guid = state.open_chat_guid.clone();
-            let starred = guid.as_deref().is_some_and(|g| state.is_favorite(g));
-            let star = if starred { "★" } else { "☆" };
-            let star_color = if starred { theme.favorite } else { theme.muted };
-            if tool_button_colored(ui, star, star_color, theme, starred)
-                .on_hover_text("Favorite (f)")
-                .clicked()
-            {
-                if let Some(guid) = guid.clone() {
-                    let on = state.toggle_favorite(&guid);
-                    actions.push(Action::PersistFavorites);
-                    actions.push(Action::ShowToast(
-                        if on { "Favorited" } else { "Unfavorited" }.into(),
-                    ));
+            if !is_group {
+                if more_menu_item(ui, "Spam")
+                    .on_hover_text("Hide this contact as spam")
+                    .clicked()
+                {
+                    actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Spam));
+                }
+                if more_menu_item(ui, "Block")
+                    .on_hover_text("Hide this contact as blocked")
+                    .clicked()
+                {
+                    actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Blocked));
                 }
             }
-            let noised = guid.as_deref().is_some_and(|g| state.is_noise_marked(g));
-            let noise_label = if noised { "# noise" } else { "# quiet" };
-            let noise_color = if noised { theme.warn } else { theme.muted };
-            if tool_button_colored(ui, noise_label, noise_color, theme, noised)
-                .on_hover_text("Mark as noise (Shift+N)")
+            ui.separator();
+            if more_menu_item(ui, "Help")
+                .on_hover_text("Keyboard shortcuts (? )")
                 .clicked()
             {
-                if let Some(guid) = guid {
-                    let on = state.toggle_noise(&guid);
-                    actions.push(Action::PersistNoiseGuids);
-                    actions.push(Action::ShowToast(
-                        if on {
-                            "Marked as noise"
-                        } else {
-                            "Unmarked noise"
-                        }
-                        .into(),
-                    ));
-                }
+                state.overlay = Some(tm_shell::OverlayState::Help);
             }
         });
     });

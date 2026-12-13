@@ -100,6 +100,16 @@ pub struct ChatRow {
     pub favorited: bool,
     /// Manually marked as noise (distinct from heuristic OTP noise).
     pub noise_marked: bool,
+    /// Needs You list glyph status (`!` waiting, `…` promised, `~` cold).
+    pub needs_you: Option<NeedsYouListStatus>,
+}
+
+/// Compact Needs You status for chat-list glyphs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsYouListStatus {
+    pub kind_label: String,
+    pub glyph: String,
+    pub age_label: String,
 }
 
 /// Sticky AI commentary strip above the composer.
@@ -141,6 +151,17 @@ pub struct DossierView {
     pub selected: usize,
     pub draft: String,
     pub category: String,
+    pub filter: String,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextNotesView {
+    pub chat_title: String,
+    pub notes: Vec<FactRow>,
+    pub selected: usize,
+    pub draft: String,
+    pub when: String,
     pub filter: String,
     pub total: usize,
 }
@@ -275,6 +296,7 @@ pub enum Overlay {
     Help,
     Facts(FactsView),
     Dossier(DossierView),
+    ContextNotes(ContextNotesView),
     DraftReview(DraftReviewView),
     NeedsYou(NeedsYouView),
     AgentPending(AgentPendingView),
@@ -317,6 +339,18 @@ pub struct NeedsYouView {
     pub filter: String,
     pub items: Vec<NeedsYouRow>,
     pub selected: usize,
+    pub age_label: String,
+    pub chips: Vec<NeedsYouChip>,
+    pub hint: Option<String>,
+    pub show_ignored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsYouChip {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,6 +360,8 @@ pub struct NeedsYouRow {
     pub title: String,
     pub beat: String,
     pub age_label: String,
+    /// True when this row is an Ignore dismissal shown via "show ignored".
+    pub ignored: bool,
 }
 
 /// Tone profile summary for the editor overlay.

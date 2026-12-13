@@ -42,6 +42,7 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         Overlay::Help => draw_help(frame, popup, theme),
         Overlay::Facts(f) => draw_facts(frame, popup, theme, f),
         Overlay::Dossier(d) => draw_dossier(frame, popup, theme, d),
+        Overlay::ContextNotes(c) => draw_context_notes(frame, popup, theme, c),
         Overlay::DraftReview(d) => draw_draft_review(frame, popup, theme, d),
         Overlay::NeedsYou(n) => draw_needs_you(frame, popup, theme, n),
         Overlay::AgentPending(a) => draw_agent_pending(frame, popup, theme, a),
@@ -188,6 +189,7 @@ Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
 Noise: f cycles All → Hide → Only (saved)
 AI: configure [ai] in ~/.config/tm/config.toml or TM_AI_API_KEY
 Facts: F opens extracted facts for the open chat (y to copy)
+Context: Shift+C private chat notes for Brief/Feel (edit in tm-gui)
 Draft: Ctrl-G reviews composer text; Enter applies rewrite";
     frame.render_widget(
         Paragraph::new(text)
@@ -266,6 +268,81 @@ fn draw_facts(frame: &mut Frame, area: Rect, theme: &Theme, facts: &crate::viewm
         theme.style_muted().bg(theme.surface),
     )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_context_notes(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    notes: &crate::viewmodel::ContextNotesView,
+) {
+    let title = format!("Context · {}", notes.chat_title);
+    let block = modal_block(&title, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = Vec::new();
+    let filter_label = if notes.filter.trim().is_empty() {
+        format!(" {} notes · edit in tm-gui (Shift+C)", notes.total)
+    } else {
+        format!(
+            " filter: {} · {}/{}",
+            notes.filter,
+            notes.notes.len(),
+            notes.total
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        truncate_ellipsis(&filter_label, inner.width.saturating_sub(1)),
+        theme.style_muted().bg(theme.surface),
+    )));
+
+    if notes.total == 0 {
+        lines.push(Line::from(Span::styled(
+            " No context notes yet. Add in tm-gui (Shift+C / More → Context).",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else if notes.notes.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No notes match this filter.",
+            theme.style_muted().bg(theme.surface),
+        )));
+    } else {
+        let max_rows = inner.height.saturating_sub(3) as usize;
+        let start = notes
+            .selected
+            .saturating_sub(max_rows.saturating_sub(1) / 2)
+            .min(
+                notes
+                    .notes
+                    .len()
+                    .saturating_sub(max_rows.min(notes.notes.len())),
+            );
+        let end = (start + max_rows).min(notes.notes.len());
+        for (i, n) in notes.notes[start..end].iter().enumerate() {
+            let idx = start + i;
+            let style = if idx == notes.selected {
+                theme.style_text().bg(theme.surface).add_modifier(Modifier::REVERSED)
+            } else {
+                theme.style_text().bg(theme.surface)
+            };
+            let label = match n.category.as_deref() {
+                Some(when) => format!("[{when}] {}", n.text),
+                None => n.text.clone(),
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_ellipsis(&format!(" {label}"), inner.width.saturating_sub(1)),
+                style,
+            )));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.style_text().bg(theme.surface))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn draw_dossier(
@@ -454,14 +531,42 @@ fn draw_needs_you(
     frame.render_widget(block, area);
 
     let mut lines: Vec<Line> = Vec::new();
+    let chips: String = view
+        .chips
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mark = if c.enabled { "*" } else { " " };
+            format!("{}{}{} {}", i + 1, mark, c.label, c.count)
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    lines.push(Line::from(Span::styled(
+        format!(
+            " {chips}   age:{}  {}",
+            view.age_label,
+            if view.show_ignored { "ignored" } else { "" }
+        ),
+        theme.style_muted().bg(theme.surface),
+    )));
     lines.push(Line::from(Span::styled(
         format!(" Filter: {}_", view.filter),
         theme.style_muted().bg(theme.surface),
     )));
+    if let Some(ref hint) = view.hint {
+        lines.push(Line::from(Span::styled(
+            format!(" {hint}"),
+            theme.style_muted().bg(theme.surface),
+        )));
+    }
     lines.push(Line::from(Span::raw("")));
     if view.items.is_empty() {
         lines.push(Line::from(Span::styled(
-            " Nothing waiting — you're clear.",
+            if view.hint.is_some() {
+                " Nothing in current filters."
+            } else {
+                " Nothing waiting — you're clear."
+            },
             theme.style_text().bg(theme.surface),
         )));
     } else {
@@ -478,18 +583,19 @@ fn draw_needs_you(
                 theme.style_muted().bg(theme.surface)
             };
             let title = truncate_ellipsis(&row.title, 22);
-            let beat = truncate_ellipsis(&row.beat, 40);
+            let beat = truncate_ellipsis(&row.beat, 36);
+            let ignore_tag = if row.ignored { " [ign]" } else { "" };
             lines.push(Line::from(vec![
                 Span::styled(format!(" {:<14} ", row.kind_label), kind_style),
                 Span::styled(format!("{title:<22} "), style),
                 Span::styled(format!("{:<6} ", row.age_label), kind_style),
-                Span::styled(beat, style),
+                Span::styled(format!("{beat}{ignore_tag}"), style),
             ]));
         }
     }
     lines.push(Line::from(Span::raw("")));
     lines.push(Line::from(Span::styled(
-        " Enter open · h mark handled · type to filter · Esc close",
+        " Enter open · h snooze · x ignore · 1-4 kinds · [/] age · i ignored · Esc",
         theme.style_muted().bg(theme.surface),
     )));
     frame.render_widget(
