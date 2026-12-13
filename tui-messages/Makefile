@@ -4,7 +4,7 @@ TMD_BIN := target/release/tmd
 TM_BIN := target/release/tm
 TM_GUI_BIN := target/release/tm-gui
 
-.PHONY: build release test check fmt install install-mac install-client install-desktop-icon uninstall clean dist update-beast e2e
+.PHONY: build release test check fmt install install-mac install-client install-desktop-icon uninstall clean dist update-beast update-mac e2e
 LAUNCH_AGENT_LABEL := com.tui-messages.tmd
 
 build:
@@ -104,6 +104,10 @@ dist:
 # Sync + native release build of `tm` on beast-pc-linux (see scripts/update-beast-client.sh).
 update-beast:
 	./scripts/update-beast-client.sh
+
+# From beast: git pull on the Mac + make install-mac (see scripts/update-mac-server.sh).
+update-mac:
+	./scripts/update-mac-server.sh
 
 e2e:
 	cargo test -p tm-server --test e2e_sync --test e2e_binaries

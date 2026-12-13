@@ -200,6 +200,25 @@ projects:
           kind: shell
           command: ["gh", "workflow", "run", "publish-client-release.yml", "--repo", "bvelasquez/flatland3"]
 
+  - id: tui-messages
+    name: tui-messages (tm / tmd)
+    path: "${projects_dir}/utilities/tui-messages"
+    description: iMessage sync daemon (Mac) + tm / tm-gui clients
+    targets:
+      install-mac:
+        label: Deploy tmd on Mac (ssh → git pull → make install-mac)
+        description: "Runs scripts/update-mac-server.sh (TM_MAC_HOST default macbook). Re-toggle Full Disk Access for /Applications/tmd.app if doctor fails after an ad-hoc codesign change."
+        runner: { kind: make, target: update-mac }
+      install-client:
+        label: Install tm + tm-gui on this host
+        runner: { kind: make, target: install-client }
+      update-beast:
+        label: Rsync + install tm on beast-pc-linux (run from Mac)
+        runner: { kind: make, target: update-beast }
+      test:
+        label: Workspace tests
+        runner: { kind: make, target: test }
+
   - id: mail-sweep
     name: Mail Sweep
     path: "${projects_dir}/utilities/mail-sweep"
