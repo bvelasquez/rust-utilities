@@ -73,6 +73,11 @@ pub(crate) async fn perform(args: &SendArgs, opts: SendOpts) -> Result<SendOutco
         (None, args.to.clone())
     };
 
+    let send_at_ms = match args.send_at.as_deref() {
+        None => None,
+        Some(raw) => Some(parse_send_at(raw)?),
+    };
+
     let request = SendRequest {
         client_id: new_client_id(),
         chat_guid,
@@ -80,6 +85,7 @@ pub(crate) async fn perform(args: &SendArgs, opts: SendOpts) -> Result<SendOutco
         text,
         attachment_id: None,
         require_approval: args.pending,
+        send_at_ms,
     };
     if let Err(err) = request.validate() {
         return Err(CliError::error(err.error.message));
@@ -109,6 +115,110 @@ pub(crate) async fn perform(args: &SendArgs, opts: SendOpts) -> Result<SendOutco
         });
     }
     wait_for_outbox(&client, posted, &opts).await
+}
+
+fn parse_send_at(raw: &str) -> Result<i64, CliError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(CliError::error("--at must not be empty"));
+    }
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        let ms: i64 = raw
+            .parse()
+            .map_err(|_| CliError::error("invalid --at milliseconds"))?;
+        if ms <= 0 {
+            return Err(CliError::error("send_at_ms must be positive"));
+        }
+        return Ok(ms);
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(ms) = parse_relative_send_at(&lower) {
+        if ms <= 0 {
+            return Err(CliError::error("send_at_ms must be positive"));
+        }
+        return Ok(ms);
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|e| CliError::error(format!(
+            "invalid --at (use 15m/30m/1h/2h/4h/tonight/tomorrow/monday9, RFC3339, or epoch ms): {e}"
+        )))?;
+    let ms = dt.timestamp_millis();
+    if ms <= 0 {
+        return Err(CliError::error("send_at_ms must be positive"));
+    }
+    Ok(ms)
+}
+
+fn parse_relative_send_at(raw: &str) -> Option<i64> {
+    use chrono::{Datelike, Days, Local, NaiveTime, TimeZone, Weekday};
+
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    };
+    let in_mins = |m: i64| now_ms() + m.saturating_mul(60_000);
+
+    match raw {
+        "15m" | "15min" => return Some(in_mins(15)),
+        "30m" | "30min" => return Some(in_mins(30)),
+        "1h" | "hour" => return Some(in_mins(60)),
+        "2h" => return Some(in_mins(120)),
+        "4h" => return Some(in_mins(240)),
+        "tonight" | "8pm" => {
+            let now = Local::now();
+            let today = now.date_naive();
+            let eight = NaiveTime::from_hms_opt(20, 0, 0)?;
+            let at = if now.time() < eight {
+                today.and_time(eight)
+            } else {
+                today.checked_add_days(Days::new(1))?.and_time(eight)
+            };
+            return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+        }
+        "tomorrow" | "9am" | "tomorrow9" => {
+            let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1))?;
+            let at = tomorrow.and_time(NaiveTime::from_hms_opt(9, 0, 0)?);
+            return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+        }
+        "noon" | "tomorrow12" | "tomorrownoon" => {
+            let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1))?;
+            let at = tomorrow.and_time(NaiveTime::from_hms_opt(12, 0, 0)?);
+            return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+        }
+        "monday" | "monday9" => {
+            let now = Local::now();
+            let mut day = now.date_naive();
+            let nine = NaiveTime::from_hms_opt(9, 0, 0)?;
+            for _ in 0..8 {
+                if day.weekday() == Weekday::Mon {
+                    let at = day.and_time(nine);
+                    if now.naive_local() < at {
+                        return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+                    }
+                }
+                day = day.checked_add_days(Days::new(1))?;
+            }
+            return None;
+        }
+        _ => {}
+    }
+
+    // `90m`, `3h`
+    if let Some(num) = raw.strip_suffix('m').or_else(|| raw.strip_suffix("min")) {
+        let mins: i64 = num.parse().ok()?;
+        if mins > 0 && mins <= 7 * 24 * 60 {
+            return Some(in_mins(mins));
+        }
+    }
+    if let Some(num) = raw.strip_suffix('h') {
+        let hours: i64 = num.parse().ok()?;
+        if hours > 0 && hours <= 7 * 24 {
+            return Some(in_mins(hours * 60));
+        }
+    }
+    None
 }
 
 fn read_stdin() -> Result<String, CliError> {
@@ -180,11 +290,14 @@ fn classify(
         }
         OutboxState::AgentPending => Some(Ok(SendOutcome {
             item: item.clone(),
-            note: Some(
-                "awaiting human approval; Approve in tm / tm-gui (or POST /v1/agent/pending/{client_id}/approve)"
-                    .to_string(),
-            ),
+            note: Some(scheduled_or_agent_note(item, true)),
         })),
+        OutboxState::Queued if item.send_at_ms.is_some_and(|at| at > now_ms()) => {
+            Some(Ok(SendOutcome {
+                item: item.clone(),
+                note: Some(scheduled_or_agent_note(item, false)),
+            }))
+        }
         OutboxState::Sent if timed_out => Some(Ok(SendOutcome {
             item: item.clone(),
             note: Some("accepted by Messages, not yet confirmed".to_string()),
@@ -232,6 +345,30 @@ pub(crate) fn format_send_text(outcome: &SendOutcome) -> String {
         lines.push(note.clone());
     }
     lines.join("\n")
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn scheduled_or_agent_note(item: &OutboxItem, agent_pending: bool) -> String {
+    let schedule = item.send_at_ms.and_then(|at| {
+        chrono::DateTime::from_timestamp_millis(at)
+            .map(|dt| dt.to_rfc3339())
+            .map(|when| format!("scheduled for {when}"))
+    });
+    if agent_pending {
+        let base = "awaiting human approval; Approve in tm / tm-gui (or POST /v1/agent/pending/{client_id}/approve)";
+        match schedule {
+            Some(s) => format!("{base}; {s}"),
+            None => base.to_string(),
+        }
+    } else {
+        schedule.unwrap_or_else(|| "scheduled".into())
+    }
 }
 
 fn state_name(state: OutboxState) -> &'static str {

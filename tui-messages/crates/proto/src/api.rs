@@ -315,6 +315,10 @@ pub struct SendRequest {
     /// (`POST /v1/agent/pending/{client_id}/approve`). Default false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_approval: bool,
+    /// Unix epoch ms; server queues the item but does not send until this time.
+    /// With `require_approval`, human approve happens first, then the wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_at_ms: Option<i64>,
 }
 
 impl SendRequest {
@@ -352,6 +356,11 @@ impl SendRequest {
         if self.text.len() > MAX_TEXT_BYTES {
             return bad("text too long");
         }
+        if let Some(at) = self.send_at_ms {
+            if at <= 0 {
+                return bad("send_at_ms must be positive");
+            }
+        }
         Ok(())
     }
 }
@@ -381,6 +390,7 @@ mod tests {
             text: "hi".into(),
             attachment_id: None,
             require_approval: false,
+            send_at_ms: None,
         }
     }
 

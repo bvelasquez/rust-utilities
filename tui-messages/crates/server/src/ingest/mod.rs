@@ -1283,6 +1283,7 @@ mod tests {
             attachment_path: None,
             created_ms: seed.base_ms,
             updated_ms: seed.base_ms + 500,
+            send_at_ms: None,
         };
         store.outbox_create(item).unwrap();
 
@@ -1557,6 +1558,7 @@ mod tests {
             attachment_path: None,
             created_ms: seed.base_ms + 60_000,
             updated_ms: seed.base_ms + 60_500,
+            send_at_ms: None,
         };
         store.outbox_create(item).unwrap();
         fixture.add_message(

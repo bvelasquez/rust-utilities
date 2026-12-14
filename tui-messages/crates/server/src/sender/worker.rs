@@ -1,7 +1,9 @@
 //! Outbox send worker and crash recovery.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::Utc;
 use tm_proto::OutboxState;
 use tokio::sync::mpsc;
 
@@ -17,13 +19,15 @@ pub(crate) fn spawn_worker(store: Arc<dyn Store>, sender: Arc<dyn Sender>) -> Se
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let store_worker = Arc::clone(&store);
     let sender_worker = Arc::clone(&sender);
+    let schedule_tx = tx.clone();
     tokio::spawn(async move {
         while let Some(client_id) = rx.recv().await {
             let store_item = store_worker.clone();
             let sender_item = sender_worker.clone();
+            let wake_tx = schedule_tx.clone();
             let id = client_id.clone();
             match tokio::spawn(async move {
-                process_client_id(store_item, sender_item, id).await;
+                process_client_id(store_item, sender_item, wake_tx, id).await;
             })
             .await
             {
@@ -75,7 +79,12 @@ pub(crate) fn enqueue_client(handle: &SendHandle, client_id: String) {
     }
 }
 
-async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, client_id: String) {
+async fn process_client_id(
+    store: Arc<dyn Store>,
+    sender: Arc<dyn Sender>,
+    wake_tx: mpsc::UnboundedSender<String>,
+    client_id: String,
+) {
     let store_load = Arc::clone(&store);
     let id = client_id.clone();
     let item = match tokio::task::spawn_blocking(move || store_load.outbox_get(&id)).await {
@@ -97,6 +106,25 @@ async fn process_client_id(store: Arc<dyn Store>, sender: Arc<dyn Sender>, clien
     if item.state != OutboxState::Queued {
         tracing::debug!(client_id = %client_id, state = ?item.state, "skip send; not queued");
         return;
+    }
+
+    if let Some(send_at) = item.send_at_ms {
+        let now = Utc::now().timestamp_millis();
+        if send_at > now {
+            tracing::debug!(
+                client_id = %client_id,
+                send_at_ms = send_at,
+                wait_ms = send_at - now,
+                "defer send until scheduled time"
+            );
+            spawn_send_at_wake(
+                Arc::clone(&store),
+                wake_tx,
+                item.client_id.clone(),
+                send_at,
+            );
+            return;
+        }
     }
 
     let client_id = item.client_id.clone();
@@ -283,6 +311,54 @@ async fn resolve_target(store: &Arc<dyn Store>, item: &tm_proto::OutboxItem) -> 
         Some(g) => SendTarget::Chat(g),
         None => SendTarget::Handle(to.to_string()),
     })
+}
+
+fn spawn_send_at_wake(
+    store: Arc<dyn Store>,
+    wake_tx: mpsc::UnboundedSender<String>,
+    client_id: String,
+    send_at_ms: i64,
+) {
+    tokio::spawn(async move {
+        loop {
+            let now = Utc::now().timestamp_millis();
+            let remaining = send_at_ms.saturating_sub(now);
+            if remaining <= 0 {
+                break;
+            }
+            let sleep_ms = remaining.min(60_000) as u64;
+            tokio::time::sleep(Duration::from_millis(sleep_ms.max(1))).await;
+            let store_check = Arc::clone(&store);
+            let id = client_id.clone();
+            let still_waiting = match tokio::task::spawn_blocking(move || store_check.outbox_get(&id))
+                .await
+            {
+                Ok(Ok(Some(item))) => {
+                    item.state == OutboxState::Queued && item.send_at_ms == Some(send_at_ms)
+                }
+                _ => false,
+            };
+            if !still_waiting {
+                return;
+            }
+        }
+        let store_check = Arc::clone(&store);
+        let id = client_id.clone();
+        let should_wake = match tokio::task::spawn_blocking(move || store_check.outbox_get(&id)).await
+        {
+            Ok(Ok(Some(item))) => {
+                item.state == OutboxState::Queued
+                    && item.send_at_ms.is_some_and(|at| at <= Utc::now().timestamp_millis())
+            }
+            _ => false,
+        };
+        if should_wake {
+            let id = client_id.clone();
+            if wake_tx.send(client_id).is_err() {
+                fail_item(&store, &id, WORKER_GONE_ERROR).await;
+            }
+        }
+    });
 }
 
 async fn fail_item(store: &Arc<dyn Store>, client_id: &str, message: &str) {

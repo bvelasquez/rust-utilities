@@ -430,7 +430,7 @@ async fn send_message(
         ));
     }
     if let Some(existing) = g.outbox.get(&body.client_id) {
-        if existing.text != body.text {
+        if existing.text != body.text || existing.send_at_ms != body.send_at_ms {
             return Err((
                 StatusCode::CONFLICT,
                 Json(ApiError::new(ErrorCode::Conflict, "different body")),
@@ -456,6 +456,7 @@ async fn send_message(
         attachment_path: None,
         created_ms: 1,
         updated_ms: 2,
+        send_at_ms: body.send_at_ms,
     };
     g.outbox.insert(body.client_id.clone(), item.clone());
     Ok((StatusCode::ACCEPTED, Json(item)))

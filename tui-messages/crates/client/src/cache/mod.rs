@@ -957,6 +957,7 @@ mod tests {
                     attachment_path: None,
                     created_ms: 1,
                     updated_ms: 2,
+                    send_at_ms: None,
                 },
             },
         };

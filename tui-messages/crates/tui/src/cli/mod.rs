@@ -11,8 +11,11 @@ pub mod help;
 pub mod history;
 pub mod marks;
 pub mod noise;
+pub mod remind;
+pub mod save;
 pub mod search;
 pub mod send;
+pub mod todo_cmd;
 pub mod tone;
 
 #[cfg(test)]

@@ -84,6 +84,9 @@ pub struct OutboxItem {
     pub attachment_path: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// Unix epoch ms; worker must not send until `now >= send_at_ms`. Omitted = send ASAP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_at_ms: Option<i64>,
 }
 
 /// Payload of one event. Clients MUST ignore variants they do not know
@@ -216,6 +219,7 @@ mod tests {
                     attachment_path: None,
                     created_ms: 1,
                     updated_ms: 2,
+                    send_at_ms: None,
                 },
             },
         };

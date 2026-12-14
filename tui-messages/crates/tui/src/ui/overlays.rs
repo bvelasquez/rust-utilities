@@ -48,7 +48,44 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         Overlay::AgentPending(a) => draw_agent_pending(frame, popup, theme, a),
         Overlay::Tone(t) => draw_tone(frame, popup, theme, t),
         Overlay::Spam(s) => draw_spam(frame, popup, theme, s),
+        Overlay::SavedMessages(s) => draw_saved_messages(frame, popup, theme, s),
+        Overlay::Todos(t) => draw_todos(frame, popup, theme, t),
+        Overlay::Reminders(r) => draw_reminders(frame, popup, theme, r),
     }
+}
+
+fn draw_saved_messages(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &crate::viewmodel::SavedMessagesView,
+) {
+    let _ = view;
+    draw_placeholder_overlay(frame, area, theme, "Saved messages — use tm-gui");
+}
+
+fn draw_todos(frame: &mut Frame, area: Rect, theme: &Theme, view: &crate::viewmodel::TodosView) {
+    let _ = view;
+    draw_placeholder_overlay(frame, area, theme, "Todos — use tm-gui");
+}
+
+fn draw_reminders(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    view: &crate::viewmodel::RemindersView,
+) {
+    let _ = view;
+    draw_placeholder_overlay(frame, area, theme, "Reminders — use tm-gui");
+}
+
+fn draw_placeholder_overlay(frame: &mut Frame, area: Rect, theme: &Theme, title: &str) {
+    let block = Block::default()
+        .borders(theme.block_borders())
+        .border_type(theme.border_type())
+        .title(title);
+    frame.render_widget(Paragraph::new(title).block(block), area);
+    let _ = theme;
 }
 
 struct PickerParams<'a> {
@@ -177,13 +214,14 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     frame.render_widget(block, area);
 
     let text = "\
-Chat list: j/k g/G Enter / f noise * favorite  a AI brief  e Feel  F facts
-        n new  ^K switcher  ? help  R refresh  +/- font  q quit
+Chat list: j/k g/G Enter / f noise * favorite  V Saved  L Todos  @ Reminders
+        a AI brief  e Feel  F facts  n new  ^K switcher  ? help  R refresh  q quit
 Thread: j/k select  y/c copy  Y full  PgUp/PgDn  o file  r retry
-        * favorite  a AI  F facts  1-3 chip  Tab Esc
+        s save  p pin  d todo  H/M remind  T soft-quote reply
+        * favorite chat  a AI  F facts  1-3 chip  Tab Esc
         (select image for preview — Kitty/Sixel when available; o opens full)
 Composer: Enter send  Shift-Enter newline  1-3 chip (if empty)  ^V  ^T  Esc
-        Ctrl-G grade draft (spelling/fit/rewrite)
+        Esc clears reply banner  Ctrl-G grade draft
 Copy/Paste: y/c · dbl/right-click · Ctrl-Shift-C · middle-click · Ctrl/Cmd-V
 Global: Ctrl-R / F5 refresh · Ctrl-D quit · Ctrl-+/- font
 Noise: f cycles All → Hide → Only (saved)

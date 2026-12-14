@@ -37,6 +37,21 @@ pub enum Command {
         #[command(subcommand)]
         cmd: NoiseCmd,
     },
+    /// Saved messages (list / add / remove).
+    Save {
+        #[command(subcommand)]
+        cmd: SaveCmd,
+    },
+    /// Message-linked todos (list / add / done / remove).
+    Todo {
+        #[command(subcommand)]
+        cmd: TodoCmd,
+    },
+    /// Reminders (list / add / due / dismiss).
+    Remind {
+        #[command(subcommand)]
+        cmd: RemindCmd,
+    },
     /// Server-synced spam and blocked contacts.
     Marks {
         #[command(subcommand)]
@@ -88,6 +103,71 @@ pub enum MarksCmd {
         chat: String,
         /// `spam`, `blocked`, or `clear`.
         status: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SaveCmd {
+    /// List saved messages.
+    List,
+    /// Save a message (newest in chat unless `--message-guid` is set).
+    Add {
+        /// Chat GUID or name fragment.
+        chat: String,
+        /// Message guid to save.
+        #[arg(long)]
+        message_guid: Option<String>,
+    },
+    /// Remove a save by message guid.
+    Remove {
+        message_guid: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TodoCmd {
+    /// List todos.
+    List,
+    /// Add a todo tied to a chat.
+    Add {
+        chat: String,
+        text: String,
+        #[arg(long)]
+        message_guid: Option<String>,
+    },
+    /// Toggle done on a todo id.
+    Done {
+        id: String,
+    },
+    /// Remove a todo.
+    Remove {
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RemindCmd {
+    /// List reminders (including dismissed when `--all`).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Schedule a reminder.
+    Add {
+        chat: String,
+        text: String,
+        /// Unix millis (overrides preset).
+        #[arg(long)]
+        at_ms: Option<i64>,
+        /// `1h` or `tomorrow` (default `1h`).
+        #[arg(long)]
+        preset: Option<String>,
+    },
+    /// List due (not fired) reminders.
+    Due,
+    /// Dismiss by id.
+    Dismiss {
+        id: String,
     },
 }
 
@@ -179,4 +259,9 @@ pub struct SendArgs {
     /// Queue as agent_pending — requires human Approve in tm / tm-gui.
     #[arg(long)]
     pub pending: bool,
+
+    /// Send later: relative (`15m`, `1h`, `tonight`, `tomorrow`, `monday9`),
+    /// RFC3339, or Unix epoch milliseconds.
+    #[arg(long = "at")]
+    pub send_at: Option<String>,
 }

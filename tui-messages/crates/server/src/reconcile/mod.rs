@@ -276,6 +276,7 @@ mod tests {
             attachment_path: None,
             created_ms: created,
             updated_ms: created + 500,
+            send_at_ms: None,
         }
     }
 

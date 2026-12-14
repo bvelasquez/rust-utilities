@@ -125,6 +125,9 @@ pub fn run() -> anyhow::Result<()> {
         noise_guids: config.noise_guids.clone(),
         needs_you: config.needs_you.clone(),
         ai: tm_shell::ai::AiSession::from_config(config.ai.as_ref()),
+        message_saves: tm_shell::state::load_saves(),
+        message_todos: tm_shell::state::load_todos(),
+        message_reminders: tm_shell::state::load_reminders(),
         ..AppState::default()
     };
 
@@ -193,6 +196,9 @@ impl eframe::App for GuiApp {
             self.spawn_agent_pending_fetch();
         }
         self.state.clear_toast_if_expired(now_ms());
+        for msg in tm_shell::state::tick_reminder_due(&mut self.state, now_ms()) {
+            self.toast(msg);
+        }
         self.tick_load_older();
         self.tick_ai();
         self.tick_message_search();
@@ -557,7 +563,7 @@ impl GuiApp {
                 && !input.modifiers.command
             {
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-                actions.extend(queue_send(&mut self.state));
+                actions.extend(queue_send(&mut self.state, None));
                 return;
             }
 
@@ -749,6 +755,15 @@ impl GuiApp {
                     && input.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
             {
                 actions.push(Action::CopySelectedMessage);
+                return;
+            }
+            if self.state.focus == Focus::Thread && input.key_pressed(egui::Key::T) {
+                let snap = self.build_snapshot();
+                if let Some(guid) = tm_shell::state::selected_bubble_key(&self.state, &snap) {
+                    actions.push(Action::SetReplyTarget {
+                        message_guid: guid,
+                    });
+                }
                 return;
             }
             if input.key_pressed(egui::Key::Tab) {
@@ -1022,7 +1037,11 @@ impl GuiApp {
                     self.open_chat(chat_guid);
                     self.try_select_pending_message();
                 }
-                Action::SendMessage { target, text } => {
+                Action::SendMessage {
+                    target,
+                    text,
+                    send_at_ms,
+                } => {
                     let chat_guid = match &target {
                         tm_client::SendTarget::Chat(g) => g.clone(),
                         tm_client::SendTarget::To(_) => String::new(),
@@ -1030,13 +1049,12 @@ impl GuiApp {
                     let source = self.state.composer_source;
                     self.state
                         .tag_composer(tm_shell::ai::ToneSampleSource::Typed);
-                    if let Err(err) = self.bridge.outbox.send(target, &text) {
+                    if let Err(err) = self.bridge.outbox.send_at(target, &text, send_at_ms) {
                         self.toast(format!("Send failed: {err}"));
+                    } else if let Some(at) = send_at_ms {
+                        self.toast(crate::time::format_scheduled_toast(at));
                     } else {
-                        let sent_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
+                        let sent_ms = crate::time::now_ms();
                         let _ = tm_shell::ai::record_outgoing(&text, &chat_guid, source, sent_ms);
                     }
                     self.state.draft_to = None;
@@ -1263,6 +1281,21 @@ impl GuiApp {
                     }
                 }
                 Action::SetMark { handle, status } => self.spawn_put_mark(handle, status),
+                Action::SetReplyTarget { message_guid } => {
+                    let snap = self.build_snapshot();
+                    if let Some(t) = tm_shell::state::resolve_reply_composer_target(
+                        &message_guid,
+                        &snap.open_messages,
+                        &snap.pending,
+                    ) {
+                        self.state.reply_target = Some(t);
+                        self.state.focus = Focus::Composer;
+                        self.focus_composer = true;
+                    }
+                }
+                Action::ClearReplyTarget => {
+                    self.state.reply_target = None;
+                }
                 Action::SendReadyReply => {
                     if let Some(rr) = self
                         .state
@@ -1314,6 +1347,69 @@ impl GuiApp {
                             }
                         }
                         Err(e) => self.toast(format!("Tone backfill scan failed: {e}")),
+                    }
+                }
+                Action::OpenSavedMessages => {
+                    self.state.overlay = Some(OverlayState::SavedMessages {
+                        filter: String::new(),
+                        selected: 0,
+                    });
+                }
+                Action::OpenTodos => {
+                    self.state.overlay = Some(OverlayState::Todos {
+                        filter: String::new(),
+                        selected: 0,
+                    });
+                }
+                Action::OpenReminders => {
+                    self.state.overlay = Some(OverlayState::Reminders {
+                        filter: String::new(),
+                        selected: 0,
+                    });
+                }
+                Action::OpenSavedHit {
+                    chat_guid,
+                    message_guid,
+                } => {
+                    self.state.pending_select_message_guid = Some(message_guid);
+                    self.open_chat(chat_guid);
+                    self.try_select_pending_message();
+                    self.state.overlay = None;
+                }
+                Action::OpenTodoHit {
+                    chat_guid,
+                    message_guid,
+                } => {
+                    if let Some(g) = message_guid {
+                        self.state.pending_select_message_guid = Some(g);
+                    }
+                    self.open_chat(chat_guid);
+                    self.try_select_pending_message();
+                    self.state.overlay = None;
+                }
+                Action::ToggleSaveSelectedMessage => self.toggle_save_selected(),
+                Action::TogglePinSelectedMessage => self.toggle_pin_selected(),
+                Action::AddTodoFromSelected => self.add_todo_from_selected(),
+                Action::ToggleTodo(id) => self.toggle_todo_id(&id),
+                Action::SetReminderOnSelected { preset } => {
+                    self.set_reminder_on_selected(preset);
+                }
+                Action::DismissReminder(id) => self.dismiss_reminder_id(&id),
+                Action::PersistMessageSaves => {
+                    if let Err(e) = tm_shell::state::save_saves(&self.state.message_saves) {
+                        self.toast(format!("saves write failed: {e}"));
+                    }
+                }
+                Action::PersistMessageTodos => {
+                    if let Err(e) = tm_shell::state::save_todos(&self.state.message_todos) {
+                        self.toast(format!("todos write failed: {e}"));
+                    }
+                }
+                Action::PersistMessageReminders => {
+                    if let Err(e) =
+                        tm_shell::state::save_reminders(&self.state.message_reminders)
+                    {
+                        self.toast(format!("reminders write failed: {e}"));
                     }
                 }
             }
@@ -1455,6 +1551,9 @@ impl GuiApp {
         self.state.open_chat_guid = Some(guid.clone());
         self.state.selected_chat_guid = Some(guid.clone());
         self.state.draft_to = None;
+        if switched {
+            self.state.reply_target = None;
+        }
         self.state.scroll_from_bottom = 0;
         self.state.thread_sel_from_bottom = 0;
         self.state.loading_older = false;
@@ -1698,6 +1797,149 @@ impl GuiApp {
                 self.toast(msg);
             }
             Err(err) => self.toast(err),
+        }
+    }
+
+    fn open_chat_messages(&self, limit: usize) -> Option<Vec<tm_proto::Message>> {
+        let chat = self.state.open_chat_guid.clone()?;
+        let guard = self.bridge.cache.lock().ok()?;
+        guard.messages(&chat, limit, None).ok()
+    }
+
+    fn toggle_save_selected(&mut self) {
+        let Some(msgs) = self.open_chat_messages(200) else {
+            self.toast("Open a chat first");
+            return;
+        };
+        let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
+            &msgs,
+            self.state.thread_sel_from_bottom,
+        ) else {
+            self.toast("No message to save");
+            return;
+        };
+        let now = crate::time::now_ms();
+        let (saved, _) = tm_shell::state::toggle_save(
+            &mut self.state.message_saves,
+            &sel.guid,
+            &sel.chat_guid,
+            tm_shell::state::snippet_from_message(sel),
+            now,
+        );
+        let _ = tm_shell::state::save_saves(&self.state.message_saves);
+        self.toast(if saved { "Saved message" } else { "Unsaved" });
+    }
+
+    fn toggle_pin_selected(&mut self) {
+        let Some(msgs) = self.open_chat_messages(200) else {
+            self.toast("Open a chat first");
+            return;
+        };
+        let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
+            &msgs,
+            self.state.thread_sel_from_bottom,
+        ) else {
+            self.toast("No message selected");
+            return;
+        };
+        if !tm_shell::state::is_message_saved(&self.state.message_saves, &sel.guid) {
+            self.toast("Save the message before pinning");
+            return;
+        }
+        let Some(on) = tm_shell::state::toggle_pin(&mut self.state.message_saves, &sel.guid) else {
+            return;
+        };
+        let _ = tm_shell::state::save_saves(&self.state.message_saves);
+        self.toast(if on { "Pinned in chat" } else { "Unpinned" });
+    }
+
+    fn add_todo_from_selected(&mut self) {
+        let chat_guid = match self.state.open_chat_guid.clone() {
+            Some(g) => g,
+            None => {
+                self.toast("Open a chat first");
+                return;
+            }
+        };
+        let msgs = self.open_chat_messages(200).unwrap_or_default();
+        let (message_guid, text) =
+            if let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
+                &msgs,
+                self.state.thread_sel_from_bottom,
+            ) {
+                (
+                    Some(sel.guid.clone()),
+                    tm_shell::state::snippet_from_message(sel),
+                )
+            } else {
+                (None, format!("Follow up in {chat_guid}"))
+            };
+        let now = crate::time::now_ms();
+        let id = tm_shell::state::new_todo_id(now, self.state.message_todos.len());
+        self.state.message_todos.push(tm_shell::state::MessageTodo {
+            id,
+            message_guid,
+            chat_guid,
+            text,
+            done: false,
+            created_ms: now,
+            done_ms: None,
+        });
+        let _ = tm_shell::state::save_todos(&self.state.message_todos);
+        self.toast("Todo added");
+    }
+
+    fn toggle_todo_id(&mut self, id: &str) {
+        let now = crate::time::now_ms();
+        if tm_shell::state::toggle_todo(&mut self.state.message_todos, id, now).is_some() {
+            let _ = tm_shell::state::save_todos(&self.state.message_todos);
+        }
+    }
+
+    fn set_reminder_on_selected(&mut self, preset: tm_shell::state::ReminderPreset) {
+        let chat_guid = match self.state.open_chat_guid.clone() {
+            Some(g) => g,
+            None => {
+                self.toast("Open a chat first");
+                return;
+            }
+        };
+        let msgs = self.open_chat_messages(200).unwrap_or_default();
+        let (message_guid, text) =
+            if let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
+                &msgs,
+                self.state.thread_sel_from_bottom,
+            ) {
+                (
+                    Some(sel.guid.clone()),
+                    tm_shell::state::snippet_from_message(sel),
+                )
+            } else {
+                (None, "Reminder".into())
+            };
+        let now = crate::time::now_ms();
+        let at = tm_shell::state::remind_at_for_preset(preset, now);
+        let id = tm_shell::state::new_reminder_id(now, self.state.message_reminders.len());
+        self.state.message_reminders.push(tm_shell::state::Reminder {
+            id,
+            message_guid,
+            chat_guid,
+            text,
+            remind_at_ms: at,
+            fired: false,
+            dismissed: false,
+        });
+        let _ = tm_shell::state::save_reminders(&self.state.message_reminders);
+        self.toast(format!(
+            "Reminder set {}",
+            tm_shell::state::preset_label(preset)
+        ));
+    }
+
+    fn dismiss_reminder_id(&mut self, id: &str) {
+        if tm_shell::state::dismiss_reminder(&mut self.state.message_reminders, id) {
+            let _ = tm_shell::state::save_reminders(&self.state.message_reminders);
+            self.toast("Reminder dismissed");
         }
     }
 

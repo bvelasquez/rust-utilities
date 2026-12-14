@@ -264,11 +264,16 @@ fn wrapping_emoji_cjk() {
                 image_thumb: None,
                 image_loading: false,
                 image_pixel_slot: false,
+                reply_to_guid: None,
+                reply_preview: None,
+                saved: false,
+                pinned_in_chat: false,
             })],
             scroll_from_bottom: 0,
             selected_item_index: None,
             has_older: false,
             loading_older: false,
+            pinned_strip: vec![],
         }),
         focus: Focus::Thread,
         now_ms: now,
@@ -351,6 +356,10 @@ fn perf_five_thousand_bubbles_under_250ms() {
             image_thumb: None,
             image_loading: false,
             image_pixel_slot: false,
+            reply_to_guid: None,
+            reply_preview: None,
+            saved: false,
+            pinned_in_chat: false,
         }));
     }
     let vm = ViewModel {
@@ -364,6 +373,7 @@ fn perf_five_thousand_bubbles_under_250ms() {
             selected_item_index: None,
             has_older: false,
             loading_older: false,
+            pinned_strip: vec![],
         }),
         focus: Focus::Thread,
         now_ms: now,
@@ -404,6 +414,10 @@ fn performance_guard_single_draw() {
             image_thumb: None,
             image_loading: false,
             image_pixel_slot: false,
+            reply_to_guid: None,
+            reply_preview: None,
+            saved: false,
+            pinned_in_chat: false,
         }));
     }
     let vm = ViewModel {
@@ -417,6 +431,7 @@ fn performance_guard_single_draw() {
             selected_item_index: None,
             has_older: false,
             loading_older: false,
+            pinned_strip: vec![],
         }),
         focus: Focus::Thread,
         now_ms: now,

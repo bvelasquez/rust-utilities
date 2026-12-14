@@ -334,6 +334,7 @@ mod tests {
             attachment_path: None,
             created_ms: now,
             updated_ms: now,
+            send_at_ms: None,
         }
     }
 
@@ -585,6 +586,7 @@ mod tests {
                 attachment_path: None,
                 created_ms: now,
                 updated_ms: now,
+                send_at_ms: None,
             })
             .unwrap();
         store
@@ -599,6 +601,7 @@ mod tests {
                 attachment_path: None,
                 created_ms: now,
                 updated_ms: now,
+                send_at_ms: None,
             })
             .unwrap();
         store

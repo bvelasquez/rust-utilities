@@ -1,5 +1,6 @@
 //! Interactive TUI application loop (App agent).
 
+mod message_actions;
 mod terminal;
 mod terminal_font;
 
@@ -113,6 +114,9 @@ async fn run_loop(
         noise_guids: config.noise_guids.clone(),
         needs_you: config.needs_you.clone(),
         ai: AiSession::from_config(config.ai.as_ref()),
+        message_saves: tm_shell::state::load_saves(),
+        message_todos: tm_shell::state::load_todos(),
+        message_reminders: tm_shell::state::load_reminders(),
         ..AppState::default()
     };
 
@@ -177,6 +181,10 @@ async fn run_loop(
                 }
             }
             _ = tick.tick() => {
+                let now = now_ms();
+                for t in tm_shell::state::tick_reminder_due(&mut state, now) {
+                    state.toast = Some((t, now + TOAST_MS));
+                }
                 dirty = true;
             }
         }
@@ -215,6 +223,7 @@ async fn run_loop(
         state.clear_toast_if_expired(now_ms);
 
         let snapshot = build_snapshot(&bridge, &state)?;
+        message_actions::select_pending_message(&mut state, &bridge);
         mark_open_chat_viewed(&mut state, &snapshot);
         let filtered = filtered_guids(&state, &snapshot);
         sync_list_selection(&mut state, &filtered);
@@ -530,6 +539,7 @@ async fn execute_actions(
                 let switched = state.open_chat_guid.as_deref() != Some(guid.as_str());
                 state.open_chat_guid = Some(guid.clone());
                 state.draft_to = None;
+                state.reply_target = None;
                 state.scroll_from_bottom = 0;
                 state.thread_sel_from_bottom = 0;
                 state.loading_older = false;
@@ -551,7 +561,11 @@ async fn execute_actions(
                     }
                 }
             }
-            Action::SendMessage { target, text } => {
+            Action::SendMessage {
+                target,
+                text,
+                send_at_ms,
+            } => {
                 let chat_guid = match &target {
                     tm_client::SendTarget::Chat(g) => g.clone(),
                     tm_client::SendTarget::To(_) => String::new(),
@@ -560,9 +574,10 @@ async fn execute_actions(
                 state.tag_composer(ai::ToneSampleSource::Typed);
                 if bridge
                     .outbox
-                    .send(target, &text)
+                    .send_at(target, &text, send_at_ms)
                     .map_err(log_client_err)
                     .is_ok()
+                    && send_at_ms.is_none()
                 {
                     let _ = ai::record_outgoing(&text, &chat_guid, source, now_ms());
                 }
@@ -701,6 +716,15 @@ async fn execute_actions(
                         state.toast = Some((format!("Reject failed: {e}"), now_ms() + TOAST_MS));
                     }
                 }
+            }
+            Action::SetReplyTarget { message_guid } => {
+                if let Some(t) = resolve_reply_target(state, bridge, &message_guid) {
+                    state.reply_target = Some(t);
+                    state.focus = Focus::Composer;
+                }
+            }
+            Action::ClearReplyTarget => {
+                state.reply_target = None;
             }
             Action::SetOpenChatMark(status) => {
                 let handle = {
@@ -870,6 +894,41 @@ async fn execute_actions(
                     now_ms() + TOAST_MS,
                 ));
             }
+            Action::OpenSavedMessages => message_actions::handle_open_saved(state),
+            Action::OpenTodos => message_actions::handle_open_todos(state),
+            Action::OpenReminders => message_actions::handle_open_reminders(state),
+            Action::OpenSavedHit {
+                chat_guid,
+                message_guid,
+            } => message_actions::handle_open_saved_hit(state, bridge, chat_guid, message_guid),
+            Action::OpenTodoHit {
+                chat_guid,
+                message_guid,
+            } => message_actions::handle_open_todo_hit(state, bridge, chat_guid, message_guid),
+            Action::ToggleSaveSelectedMessage => message_actions::toggle_save(state, bridge),
+            Action::TogglePinSelectedMessage => message_actions::toggle_pin(state, bridge),
+            Action::AddTodoFromSelected => message_actions::add_todo(state, bridge),
+            Action::ToggleTodo(id) => message_actions::toggle_todo(state, &id),
+            Action::SetReminderOnSelected { preset } => {
+                message_actions::set_reminder(state, bridge, preset);
+            }
+            Action::DismissReminder(id) => message_actions::dismiss_reminder(state, &id),
+            Action::PersistMessageSaves => {
+                if let Err(e) = tm_shell::state::save_saves(&state.message_saves) {
+                    state.toast = Some((format!("saves save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::PersistMessageTodos => {
+                if let Err(e) = tm_shell::state::save_todos(&state.message_todos) {
+                    state.toast = Some((format!("todos save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+            Action::PersistMessageReminders => {
+                if let Err(e) = tm_shell::state::save_reminders(&state.message_reminders) {
+                    state.toast =
+                        Some((format!("reminders save failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
         }
     }
     Ok(if quit {
@@ -985,6 +1044,31 @@ fn mark_chat_viewed_from_cache(state: &mut AppState, bridge: &Bridge, guid: &str
     state.mark_chat_viewed(guid, activity);
 }
 
+fn resolve_reply_target(
+    state: &AppState,
+    bridge: &Bridge,
+    message_guid: &str,
+) -> Option<tm_shell::state::ReplyComposerTarget> {
+    let open = state.open_chat_guid.as_ref()?;
+    let Ok(guard) = bridge.cache.lock() else {
+        return None;
+    };
+    let msgs = guard.messages(open, 500, None).ok()?;
+    let pending: Vec<tm_client::PendingMessage> = guard
+        .pending_for_chat(open)
+        .ok()?
+        .into_iter()
+        .map(|r| tm_client::PendingMessage {
+            client_id: r.client_id,
+            text: r.text,
+            created_ms: r.created_ms,
+            state: r.state,
+            error: r.error,
+        })
+        .collect();
+    tm_shell::state::resolve_reply_composer_target(message_guid, &msgs, &pending)
+}
+
 fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
     let filtered_guids = filtered_guids(state, data);
     let chat_count = filtered_guids.len();
@@ -1000,6 +1084,7 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
                 .map(|row| OverlayChoice {
                     chat_guid: row.chat_guid,
                     handle: Some(row.handle),
+                    message_guid: None,
                 })
                 .collect()
         }
@@ -1039,6 +1124,62 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
                 .map(|i| OverlayChoice {
                     chat_guid: Some(i.chat_guid),
                     handle: None,
+                    message_guid: None,
+                })
+                .collect()
+        }
+        Some(OverlayState::SavedMessages { filter, .. }) => {
+            let q = filter.trim().to_ascii_lowercase();
+            let mut rows: Vec<_> = state
+                .message_saves
+                .iter()
+                .filter(|s| {
+                    q.is_empty()
+                        || s.snippet.to_ascii_lowercase().contains(&q)
+                        || s.chat_guid.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            rows.sort_by(|a, b| b.saved_ms.cmp(&a.saved_ms));
+            rows.into_iter()
+                .map(|s| OverlayChoice {
+                    chat_guid: Some(s.chat_guid.clone()),
+                    handle: None,
+                    message_guid: Some(s.message_guid.clone()),
+                })
+                .collect()
+        }
+        Some(OverlayState::Todos { filter, .. }) => {
+            let q = filter.trim().to_ascii_lowercase();
+            state
+                .message_todos
+                .iter()
+                .filter(|t| {
+                    q.is_empty()
+                        || t.text.to_ascii_lowercase().contains(&q)
+                        || t.chat_guid.to_ascii_lowercase().contains(&q)
+                })
+                .map(|t| OverlayChoice {
+                    chat_guid: Some(t.chat_guid.clone()),
+                    handle: Some(t.id.clone()),
+                    message_guid: t.message_guid.clone(),
+                })
+                .collect()
+        }
+        Some(OverlayState::Reminders { filter, .. }) => {
+            let q = filter.trim().to_ascii_lowercase();
+            state
+                .message_reminders
+                .iter()
+                .filter(|r| !r.dismissed)
+                .filter(|r| {
+                    q.is_empty()
+                        || r.text.to_ascii_lowercase().contains(&q)
+                        || r.chat_guid.to_ascii_lowercase().contains(&q)
+                })
+                .map(|r| OverlayChoice {
+                    chat_guid: Some(r.chat_guid.clone()),
+                    handle: Some(r.id.clone()),
+                    message_guid: r.message_guid.clone(),
                 })
                 .collect()
         }
@@ -1049,6 +1190,7 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
                 e.chat_guid.clone().map(|g| OverlayChoice {
                     chat_guid: Some(g),
                     handle: None,
+                    message_guid: None,
                 })
             })
             .collect(),
@@ -1067,6 +1209,7 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
         filtered_guids,
         overlay_choices,
         failed_client_ids,
+        selected_bubble_key: tm_shell::state::selected_bubble_key(state, data),
     }
 }
 
@@ -1076,6 +1219,7 @@ fn overlay_choices_from_picker(items: Vec<crate::viewmodel::PickerItem>) -> Vec<
         .map(|i| OverlayChoice {
             chat_guid: i.chat_guid,
             handle: i.handle,
+            message_guid: None,
         })
         .collect()
 }

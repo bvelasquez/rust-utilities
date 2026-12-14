@@ -21,7 +21,12 @@ Attach / drop      attach a file to the open chat
 Ctrl+V             paste text, or attach a screenshot from the clipboard
 /                  focus chat-list filter
 Ctrl+F             search messages (server, fuzzy)
-f                  favorite the selection
+f                  favorite the selection (chat)
+V / L / @          Saved messages / Todos / Reminders
+s / p (thread)     save / pin selected message
+d / H / M          todo from selection / remind 1h / tomorrow 9am
+T / Reply          soft-quote reply to selected message
+Later ▾            schedule send (15m…Monday 9am)
 Shift+F            recipient (Them) facts for this chat
 Shift+D            Me dossier — your facts only (add / copy / delete)
 Shift+C            chat context notes for AI Brief / Feel (this thread)
@@ -135,6 +140,15 @@ pub fn show_overlays(
         OverlayState::Tone => modal_card(ctx, "Tone profile", theme, |ui| {
             draw_tone_editor(ui, theme, &mut actions);
             keybind_footer(ui, "Esc closes", theme);
+        }),
+        OverlayState::SavedMessages { .. } => modal_card(ctx, "Saved messages", theme, |ui| {
+            draw_saved_messages(ui, state, theme, &mut actions);
+        }),
+        OverlayState::Todos { .. } => modal_card(ctx, "Todos", theme, |ui| {
+            draw_todos(ui, state, theme, &mut actions);
+        }),
+        OverlayState::Reminders { .. } => modal_card(ctx, "Reminders", theme, |ui| {
+            draw_reminders(ui, state, theme, &mut actions);
         }),
     };
     if dismiss {
@@ -1437,4 +1451,54 @@ fn draw_needs_you(
         "Click open · right-click snooze/ignore · Esc closes",
         theme,
     );
+}
+
+fn draw_saved_messages(
+    ui: &mut Ui,
+    _state: &mut AppState,
+    theme: &Theme,
+    _actions: &mut Vec<Action>,
+) {
+    ui.label(RichText::new("Saved messages").strong());
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Loading saved list…")
+            .color(theme.muted),
+    );
+    keybind_footer(ui, "Esc closes", theme);
+}
+
+fn draw_todos(ui: &mut Ui, state: &mut AppState, theme: &Theme, _actions: &mut Vec<Action>) {
+    ui.label(RichText::new("Todos").strong());
+    ui.add_space(8.0);
+    let open = state
+        .message_todos
+        .iter()
+        .filter(|t| !t.done)
+        .count();
+    ui.label(
+        RichText::new(format!("{open} open · {} total", state.message_todos.len()))
+            .color(theme.muted),
+    );
+    keybind_footer(ui, "Esc closes", theme);
+}
+
+fn draw_reminders(
+    ui: &mut Ui,
+    state: &mut AppState,
+    theme: &Theme,
+    _actions: &mut Vec<Action>,
+) {
+    ui.label(RichText::new("Reminders").strong());
+    ui.add_space(8.0);
+    let pending = state
+        .message_reminders
+        .iter()
+        .filter(|r| !r.dismissed && !r.fired)
+        .count();
+    ui.label(
+        RichText::new(format!("{pending} pending"))
+            .color(theme.muted),
+    );
+    keybind_footer(ui, "Esc closes", theme);
 }

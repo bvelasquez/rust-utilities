@@ -7,6 +7,12 @@ use crate::ai::AiSession;
 use crate::media::ImageCache;
 use crate::viewmodel::Focus;
 
+use super::reply::ReplyComposerTarget;
+
+use super::message_reminders::Reminder;
+use super::message_saves::SaveRecord;
+use super::message_todos::MessageTodo;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayState {
     QuickSwitcher {
@@ -64,6 +70,21 @@ pub enum OverlayState {
     Tone,
     /// Spam and blocked contacts.
     Spam {
+        selected: usize,
+    },
+    /// Saved / pinned messages (global).
+    SavedMessages {
+        filter: String,
+        selected: usize,
+    },
+    /// Message-linked todos.
+    Todos {
+        filter: String,
+        selected: usize,
+    },
+    /// Scheduled reminders.
+    Reminders {
+        filter: String,
         selected: usize,
     },
 }
@@ -158,6 +179,14 @@ pub struct AppState {
     pub ready_reply_cursor: usize,
     /// Outbox items in `agent_pending` (refreshed from server).
     pub agent_pending: Vec<super::agent_pending::AgentPendingEntry>,
+    /// Saved messages (client-local JSON).
+    pub message_saves: Vec<SaveRecord>,
+    /// Todos (client-local JSON).
+    pub message_todos: Vec<MessageTodo>,
+    /// Reminders (client-local JSON).
+    pub message_reminders: Vec<Reminder>,
+    /// Soft-quote reply target while composing (not sent as `reply_to_guid`).
+    pub reply_target: Option<ReplyComposerTarget>,
 }
 
 /// One staged AI draft for Ready Replies.
@@ -205,6 +234,10 @@ impl Default for AppState {
             ready_replies: Vec::new(),
             ready_reply_cursor: 0,
             agent_pending: Vec::new(),
+            message_saves: Vec::new(),
+            message_todos: Vec::new(),
+            message_reminders: Vec::new(),
+            reply_target: None,
         }
     }
 }

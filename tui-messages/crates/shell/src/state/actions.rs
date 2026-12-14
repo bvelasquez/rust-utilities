@@ -1,5 +1,7 @@
 use tm_client::SendTarget;
 
+use super::message_reminders::ReminderPreset;
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Quit,
@@ -10,6 +12,8 @@ pub enum Action {
     SendMessage {
         target: SendTarget,
         text: String,
+        /// Server-side send-later (`send_at_ms` on POST /v1/messages).
+        send_at_ms: Option<i64>,
     },
     LoadOlder(String),
     RetrySend(String),
@@ -107,4 +111,47 @@ pub enum Action {
     },
     /// Mark the open direct chat.
     SetOpenChatMark(tm_proto::MarkStatus),
+    /// Save or unsave the selected thread message.
+    ToggleSaveSelectedMessage,
+    /// Pin/unpin the selected message (must be saved).
+    TogglePinSelectedMessage,
+    /// Open the global saved-messages overlay.
+    OpenSavedMessages,
+    /// Jump to a saved message in its chat.
+    OpenSavedHit {
+        chat_guid: String,
+        message_guid: String,
+    },
+    /// Add a todo from the selected message (or chat-only if none selected).
+    AddTodoFromSelected,
+    /// Toggle done on a todo by id.
+    ToggleTodo(String),
+    /// Open the todos overlay.
+    OpenTodos,
+    /// Jump to a todo's message when linked.
+    OpenTodoHit {
+        chat_guid: String,
+        #[allow(clippy::option_option)]
+        message_guid: Option<String>,
+    },
+    /// Schedule a reminder on the selected message.
+    SetReminderOnSelected {
+        preset: ReminderPreset,
+    },
+    /// Dismiss a reminder by id.
+    DismissReminder(String),
+    /// Open the reminders overlay.
+    OpenReminders,
+    /// Write `message_saves.json`.
+    PersistMessageSaves,
+    /// Write `message_todos.json`.
+    PersistMessageTodos,
+    /// Write `message_reminders.json`.
+    PersistMessageReminders,
+    /// Quote-reply to a thread message (composer soft-quote banner).
+    SetReplyTarget {
+        message_guid: String,
+    },
+    /// Dismiss the in-progress quote reply.
+    ClearReplyTarget,
 }

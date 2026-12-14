@@ -193,6 +193,14 @@ pub struct ThreadView {
     pub loading_older: bool,
     /// Index into `items` of the selected bubble (for yank / highlight).
     pub selected_item_index: Option<usize>,
+    /// Pinned saved snippets for this chat (newest first).
+    pub pinned_strip: Vec<PinnedStripItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedStripItem {
+    pub message_guid: String,
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +247,21 @@ pub struct Bubble {
     pub image_loading: bool,
     /// When true, image rows are layout placeholders — pixel protocol paints over them.
     pub image_pixel_slot: bool,
+    /// Parent message guid when the chat DB has a thread reply link.
+    pub reply_to_guid: Option<String>,
+    /// Resolved quote header for display (parent in the loaded window).
+    pub reply_preview: Option<ReplyPreview>,
+    /// Client-local saved message (★ in meta).
+    pub saved: bool,
+    pub pinned_in_chat: bool,
+}
+
+/// Quoted parent shown atop a bubble or in the reply composer banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyPreview {
+    pub parent_guid: String,
+    pub author_label: String,
+    pub snippet: String,
 }
 
 /// One Unicode halfblock cell (terminal-agnostic image preview).
@@ -287,6 +310,8 @@ pub struct ComposerView {
     /// Greyed hint when empty ("Message Alex...").
     pub placeholder: String,
     pub enabled: bool,
+    /// Soft-quote reply target above the composer (display-only send prep).
+    pub reply_banner: Option<ReplyPreview>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -302,6 +327,62 @@ pub enum Overlay {
     AgentPending(AgentPendingView),
     Tone(ToneView),
     Spam(SpamView),
+    SavedMessages(SavedMessagesView),
+    Todos(TodosView),
+    Reminders(RemindersView),
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SavedMessagesView {
+    pub filter: String,
+    pub items: Vec<SavedMessageRow>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedMessageRow {
+    pub message_guid: String,
+    pub chat_guid: String,
+    pub chat_title: String,
+    pub snippet: String,
+    pub pinned_in_chat: bool,
+    pub saved_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TodosView {
+    pub filter: String,
+    pub items: Vec<TodoRow>,
+    pub selected: usize,
+    pub open_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoRow {
+    pub id: String,
+    pub chat_guid: String,
+    pub chat_title: String,
+    pub text: String,
+    pub done: bool,
+    pub message_guid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RemindersView {
+    pub filter: String,
+    pub items: Vec<ReminderRow>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReminderRow {
+    pub id: String,
+    pub chat_guid: String,
+    pub chat_title: String,
+    pub text: String,
+    pub when_label: String,
+    pub status: String,
+    pub message_guid: Option<String>,
 }
 
 /// Spam and blocked contacts.

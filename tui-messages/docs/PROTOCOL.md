@@ -103,8 +103,11 @@ Every event is `{"seq": <int>, "ts_ms": <int>, "type": "<type>", …payload}`.
 ```json
 {"client_id":"…","chat_guid":"…","to":null,"text":"hi",
  "state":"confirmed","message_guid":"…","error":null,
- "created_ms":1,"updated_ms":2}
+ "created_ms":1,"updated_ms":2,"send_at_ms":null}
 ```
+`send_at_ms` (optional): Unix epoch milliseconds. When set, the server keeps
+the item `queued` until `now >= send_at_ms` before calling Messages. With
+`require_approval`, human approve happens first, then the wait.
 States: `queued` → `sending` → `sent` → `confirmed`, or `failed`. `sent` = the
 Messages app accepted it. `confirmed` = the real row was found; `message_guid`
 is set. If a `sent` item is never matched it stays `sent`; the normal
@@ -195,6 +198,11 @@ Progress is observable through `outbox.update` events in `/v1/sync` or by
 `message.upsert` with `client_id` set.
 Limits: `text` ≤ 16 KiB. `text` must be non-empty unless `attachment_id`
 (from `POST /v1/attachments`) is set; then `text` may be empty.
+
+Optional `send_at_ms` (positive Unix epoch ms) schedules delivery on the Mac.
+Idempotency compares `send_at_ms` as well as `text` and target. Past or omitted
+`send_at_ms` means send as soon as the outbox worker runs (after any
+`agent_pending` approval).
 
 ### `GET /v1/outbox/{client_id}`
 Current OutboxItem, or `404`.

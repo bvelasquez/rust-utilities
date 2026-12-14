@@ -1000,6 +1000,7 @@ pub fn sample_outbox(client_id: &str, chat_guid: &str, text: &str) -> OutboxItem
         attachment_path: None,
         created_ms: 0,
         updated_ms: 0,
+        send_at_ms: None,
     }
 }
 

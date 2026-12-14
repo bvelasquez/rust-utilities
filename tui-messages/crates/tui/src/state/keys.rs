@@ -10,6 +10,7 @@ use crate::viewmodel::Focus;
 pub struct OverlayChoice {
     pub chat_guid: Option<String>,
     pub handle: Option<String>,
+    pub message_guid: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -18,6 +19,8 @@ pub struct KeyContext {
     pub filtered_guids: Vec<String>,
     pub overlay_choices: Vec<OverlayChoice>,
     pub failed_client_ids: Vec<String>,
+    /// Selected bubble key in the open thread (for reply).
+    pub selected_bubble_key: Option<String>,
 }
 
 pub fn handle_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<Action> {
@@ -170,6 +173,21 @@ fn handle_chat_list(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Ve
         (_, KeyCode::Char('S')) => {
             if !typing_in_filter(state) {
                 state.overlay = Some(OverlayState::Spam { selected: 0 });
+            }
+        }
+        (_, KeyCode::Char('V')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::OpenSavedMessages);
+            }
+        }
+        (_, KeyCode::Char('L')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::OpenTodos);
+            }
+        }
+        (_, KeyCode::Char('@')) => {
+            if !typing_in_filter(state) {
+                actions.push(Action::OpenReminders);
             }
         }
         (m, KeyCode::Char('A')) if m.contains(KeyModifiers::SHIFT) && !typing_in_filter(state) => {
@@ -397,6 +415,11 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         KeyCode::Char('o') => {
             actions.push(Action::OpenAttachment);
         }
+        KeyCode::Char('T') => {
+            if let Some(guid) = ctx.selected_bubble_key.clone() {
+                actions.push(Action::SetReplyTarget { message_guid: guid });
+            }
+        }
         KeyCode::Char('y') if shift => {
             actions.push(Action::CopySelectedMessageFull);
         }
@@ -418,6 +441,25 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
         }
         KeyCode::Char('F') => {
             actions.extend(open_facts_overlay(state));
+        }
+        KeyCode::Char('s') => {
+            actions.push(Action::ToggleSaveSelectedMessage);
+        }
+        KeyCode::Char('p') => {
+            actions.push(Action::TogglePinSelectedMessage);
+        }
+        KeyCode::Char('d') => {
+            actions.push(Action::AddTodoFromSelected);
+        }
+        KeyCode::Char('H') => {
+            actions.push(Action::SetReminderOnSelected {
+                preset: tm_shell::state::ReminderPreset::OneHour,
+            });
+        }
+        KeyCode::Char('M') => {
+            actions.push(Action::SetReminderOnSelected {
+                preset: tm_shell::state::ReminderPreset::TomorrowMorning,
+            });
         }
         KeyCode::Char('S') if shift => {
             actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Spam));
@@ -443,8 +485,8 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
 
     match key.code {
         KeyCode::Enter if !(shift || alt || ctrl) => {
-            let text = state.composer_text.trim().to_string();
-            if !text.is_empty() {
+            let body = state.composer_text.trim().to_string();
+            if !body.is_empty() {
                 let target = if let Some(ref g) = state.open_chat_guid {
                     SendTarget::Chat(g.clone())
                 } else if let Some(ref h) = state.draft_to {
@@ -452,14 +494,28 @@ fn handle_composer(state: &mut AppState, key: KeyEvent) -> Vec<Action> {
                 } else {
                     return actions;
                 };
-                actions.push(Action::SendMessage { target, text });
+                let text = if let Some(ref rt) = state.reply_target {
+                    tm_shell::state::prepend_soft_quote(&body, rt)
+                } else {
+                    body
+                };
+                state.reply_target = None;
+                actions.push(Action::SendMessage {
+                    target,
+                    text,
+                    send_at_ms: None,
+                });
                 state.composer_text.clear();
                 state.composer_cursor = 0;
                 return actions;
             }
         }
         KeyCode::Esc => {
-            state.focus = Focus::Thread;
+            if state.reply_target.is_some() {
+                actions.push(Action::ClearReplyTarget);
+            } else {
+                state.focus = Focus::Thread;
+            }
         }
         KeyCode::Char('q') if ctrl => {
             actions.push(Action::Quit);
@@ -757,6 +813,81 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
         }
         return actions;
     }
+    if matches!(
+        state.overlay,
+        Some(OverlayState::SavedMessages { .. })
+            | Some(OverlayState::Todos { .. })
+            | Some(OverlayState::Reminders { .. })
+    ) {
+        match key.code {
+            KeyCode::Esc => state.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => bump_overlay_selection(state, -1),
+            KeyCode::Down | KeyCode::Char('j') => bump_overlay_selection(state, 1),
+            KeyCode::Backspace => {
+                match state.overlay.as_mut() {
+                    Some(
+                        OverlayState::SavedMessages {
+                            filter, selected, ..
+                        }
+                        | OverlayState::Todos {
+                            filter, selected, ..
+                        }
+                        | OverlayState::Reminders {
+                            filter, selected, ..
+                        },
+                    ) => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char('x') if matches!(state.overlay, Some(OverlayState::Todos { .. })) => {
+                if let Some(OverlayState::Todos { selected, .. }) = state.overlay.as_ref() {
+                    if let Some(choice) = ctx.overlay_choices.get(*selected) {
+                        if let Some(ref id) = choice.handle {
+                            actions.push(Action::ToggleTodo(id.clone()));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('x')
+                if matches!(state.overlay, Some(OverlayState::Reminders { .. })) =>
+            {
+                if let Some(OverlayState::Reminders { selected, .. }) = state.overlay.as_ref() {
+                    if let Some(choice) = ctx.overlay_choices.get(*selected) {
+                        if let Some(ref id) = choice.handle {
+                            actions.push(Action::DismissReminder(id.clone()));
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => actions.extend(overlay_confirm(state, ctx)),
+            KeyCode::Char(c)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && c != 'x' =>
+            {
+                match state.overlay.as_mut() {
+                    Some(
+                        OverlayState::SavedMessages {
+                            filter, selected, ..
+                        }
+                        | OverlayState::Todos {
+                            filter, selected, ..
+                        }
+                        | OverlayState::Reminders {
+                            filter, selected, ..
+                        },
+                    ) => {
+                        filter.push(c);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return actions;
+    }
     if matches!(state.overlay, Some(OverlayState::Spam { .. })) {
         match key.code {
             KeyCode::Esc => state.overlay = None,
@@ -885,6 +1016,7 @@ fn selected_overlay_handle(state: &AppState, ctx: &KeyContext) -> Option<String>
 
 fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
     let mut actions = Vec::new();
+    let kind = state.overlay.clone();
     let Some(overlay) = state.overlay.as_ref() else {
         return actions;
     };
@@ -893,7 +1025,10 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
         | OverlayState::NewMessage { selected, .. }
         | OverlayState::NeedsYou { selected, .. }
         | OverlayState::AgentPending { selected, .. }
-        | OverlayState::Spam { selected, .. } => *selected,
+        | OverlayState::Spam { selected, .. }
+        | OverlayState::SavedMessages { selected, .. }
+        | OverlayState::Todos { selected, .. }
+        | OverlayState::Reminders { selected, .. } => *selected,
         OverlayState::Help
         | OverlayState::Facts { .. }
         | OverlayState::Dossier { .. }
@@ -911,6 +1046,35 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
     };
     state.overlay = None;
     if let Some(ref g) = choice.chat_guid {
+        match kind {
+            Some(OverlayState::SavedMessages { .. }) => {
+                if let Some(ref mg) = choice.message_guid {
+                    actions.push(Action::OpenSavedHit {
+                        chat_guid: g.clone(),
+                        message_guid: mg.clone(),
+                    });
+                    state.focus = Focus::Thread;
+                    return actions;
+                }
+            }
+            Some(OverlayState::Todos { .. }) => {
+                actions.push(Action::OpenTodoHit {
+                    chat_guid: g.clone(),
+                    message_guid: choice.message_guid.clone(),
+                });
+                state.focus = Focus::Thread;
+                return actions;
+            }
+            Some(OverlayState::Reminders { .. }) => {
+                actions.push(Action::OpenTodoHit {
+                    chat_guid: g.clone(),
+                    message_guid: choice.message_guid.clone(),
+                });
+                state.focus = Focus::Thread;
+                return actions;
+            }
+            _ => {}
+        }
         actions.push(Action::OpenChat(g.clone()));
         actions.push(Action::MarkViewed(g.clone()));
         state.focus = Focus::Composer;
@@ -961,7 +1125,10 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
         | OverlayState::ContextNotes { selected, .. }
         | OverlayState::NeedsYou { selected, .. }
         | OverlayState::AgentPending { selected, .. }
-        | OverlayState::Spam { selected, .. } => {
+        | OverlayState::Spam { selected, .. }
+        | OverlayState::SavedMessages { selected, .. }
+        | OverlayState::Todos { selected, .. }
+        | OverlayState::Reminders { selected, .. } => {
             if delta < 0 {
                 *selected = selected.saturating_sub(1);
             } else {

@@ -10,9 +10,33 @@ use crate::viewmodel::{
     BubbleStatus, ChatRow, ComposerView, ConnectionStatus, ContextNotesView, DossierView,
     DraftReviewView, FactRow,
     FactsView, NeedsYouChip, NeedsYouListStatus, NeedsYouRow, NeedsYouView, NewMessageView,
-    OperateBannerView, Overlay, ReactionChip, SpamRow, SpamView, ThreadItem, ThreadView, ToneView,
-    ViewModel,
+    OperateBannerView, Overlay, ReactionChip, ReminderRow, RemindersView, ReplyPreview,
+    SavedMessageRow, SavedMessagesView, SpamRow, SpamView, ThreadItem, ThreadView, TodoRow,
+    TodosView, ToneView, ViewModel,
 };
+
+/// Bubble `key` for the currently selected thread message, if any.
+pub fn selected_bubble_key(state: &AppState, data: &DataSnapshot) -> Option<String> {
+    let open = state.open_chat_guid.as_ref()?;
+    let chat = data.chats.iter().find(|c| &c.guid == open)?;
+    let thread = build_thread(
+        chat,
+        &data.open_messages,
+        &data.pending,
+        state.scroll_from_bottom,
+        state.thread_sel_from_bottom,
+        data.has_older,
+        data.loading_older,
+        0,
+        state.noise_filter,
+        &state.message_saves,
+    );
+    let idx = thread.selected_item_index?;
+    match thread.items.get(idx)? {
+        ThreadItem::Bubble(b) => Some(b.key.clone()),
+        _ => None,
+    }
+}
 
 pub fn build_view_model(
     state: &AppState,
@@ -109,6 +133,7 @@ pub fn build_view_model_with_ai(
             data.loading_older,
             utc_offset_secs,
             state.noise_filter,
+            &state.message_saves,
         ))
     });
     if let Some(ref mut t) = thread {
@@ -120,6 +145,11 @@ pub fn build_view_model_with_ai(
         cursor: state.composer_cursor,
         placeholder: composer_placeholder(data, state),
         enabled: state.open_chat_guid.is_some() || state.draft_to.is_some(),
+        reply_banner: state.reply_target.as_ref().map(|t| ReplyPreview {
+            parent_guid: t.message_guid.clone(),
+            author_label: t.author_label.clone(),
+            snippet: t.snippet.clone(),
+        }),
     };
 
     let overlay = build_overlay(state, data, now_ms);
@@ -304,10 +334,38 @@ fn build_thread(
     loading_older: bool,
     utc_offset_secs: i32,
     noise_filter: tm_client::NoiseFilterMode,
+    saves: &[super::message_saves::SaveRecord],
 ) -> ThreadView {
+    let chat_saves: Vec<_> = super::message_saves::saves_for_chat(saves, &chat.guid);
+    let mut pinned_strip: Vec<crate::viewmodel::PinnedStripItem> = chat_saves
+        .iter()
+        .filter(|s| s.pinned_in_chat)
+        .map(|s| crate::viewmodel::PinnedStripItem {
+            message_guid: s.message_guid.clone(),
+            snippet: s.snippet.clone(),
+        })
+        .collect();
+    pinned_strip.sort_by(|a, b| {
+        let am = chat_saves
+            .iter()
+            .find(|s| s.message_guid == a.message_guid)
+            .map(|s| s.saved_ms)
+            .unwrap_or(0);
+        let bm = chat_saves
+            .iter()
+            .find(|s| s.message_guid == b.message_guid)
+            .map(|s| s.saved_ms)
+            .unwrap_or(0);
+        bm.cmp(&am)
+    });
     let confirmed_client_ids: std::collections::HashSet<_> = messages
         .iter()
         .filter_map(|m| m.client_id.as_ref())
+        .collect();
+
+    let by_guid: std::collections::HashMap<&str, &Message> = messages
+        .iter()
+        .map(|m| (m.guid.as_str(), m))
         .collect();
 
     let mut items = Vec::new();
@@ -355,6 +413,8 @@ fn build_thread(
             msg,
             sender_label,
             key,
+            &by_guid,
+            saves,
         )));
     }
 
@@ -381,6 +441,10 @@ fn build_thread(
             image_thumb: None,
             image_loading: false,
             image_pixel_slot: false,
+            reply_to_guid: None,
+            reply_preview: None,
+            saved: false,
+            pinned_in_chat: false,
         }));
     }
 
@@ -407,6 +471,7 @@ fn build_thread(
         has_older,
         loading_older,
         selected_item_index,
+        pinned_strip,
     }
 }
 
@@ -453,7 +518,16 @@ fn local_day_bucket(sent_ms: i64, offset_secs: i32) -> i64 {
     secs / 86_400
 }
 
-fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String) -> Bubble {
+fn bubble_from_message(
+    msg: &Message,
+    sender_label: Option<String>,
+    key: String,
+    by_guid: &std::collections::HashMap<&str, &Message>,
+    saves: &[super::message_saves::SaveRecord],
+) -> Bubble {
+    let saved = super::message_saves::is_message_saved(saves, &msg.guid);
+    let pinned_in_chat =
+        saved && super::message_saves::pin_status(saves, &msg.guid);
     let attachment_label = attachment_display_label(msg);
     let attachment_mime = msg.attachments.first().and_then(|a| a.mime.clone());
     let attachment_name = msg.attachments.first().and_then(|a| a.name.clone());
@@ -491,6 +565,10 @@ fn bubble_from_message(msg: &Message, sender_label: Option<String>, key: String)
         image_thumb: None,
         image_loading: false,
         image_pixel_slot: false,
+        reply_to_guid: msg.reply_to_guid.clone(),
+        reply_preview: super::reply::reply_preview_for_message(msg, by_guid),
+        saved,
+        pinned_in_chat,
     }
 }
 
@@ -921,6 +999,109 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 selected: sel,
             }))
         }
+        Some(OverlayState::SavedMessages { filter, selected }) => {
+            let q = filter.trim().to_ascii_lowercase();
+            let mut items: Vec<SavedMessageRow> = state
+                .message_saves
+                .iter()
+                .map(|s| SavedMessageRow {
+                    message_guid: s.message_guid.clone(),
+                    chat_guid: s.chat_guid.clone(),
+                    chat_title: chat_title(data, &s.chat_guid),
+                    snippet: s.snippet.clone(),
+                    pinned_in_chat: s.pinned_in_chat,
+                    saved_label: format_saved_ms(s.saved_ms, now_ms),
+                })
+                .filter(|r| {
+                    q.is_empty()
+                        || r.snippet.to_ascii_lowercase().contains(&q)
+                        || r.chat_title.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            items.sort_by(|a, b| b.saved_label.cmp(&a.saved_label));
+            let sel = if items.is_empty() {
+                0
+            } else {
+                (*selected).min(items.len().saturating_sub(1))
+            };
+            Some(Overlay::SavedMessages(SavedMessagesView {
+                filter: filter.clone(),
+                items,
+                selected: sel,
+            }))
+        }
+        Some(OverlayState::Todos { filter, selected }) => {
+            let q = filter.trim().to_ascii_lowercase();
+            let open_count = state.message_todos.iter().filter(|t| !t.done).count();
+            let mut items: Vec<TodoRow> = state
+                .message_todos
+                .iter()
+                .map(|t| TodoRow {
+                    id: t.id.clone(),
+                    chat_guid: t.chat_guid.clone(),
+                    chat_title: chat_title(data, &t.chat_guid),
+                    text: t.text.clone(),
+                    done: t.done,
+                    message_guid: t.message_guid.clone(),
+                })
+                .filter(|r| {
+                    q.is_empty()
+                        || r.text.to_ascii_lowercase().contains(&q)
+                        || r.chat_title.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            items.sort_by(|a, b| a.done.cmp(&b.done).then_with(|| b.text.cmp(&a.text)));
+            let sel = if items.is_empty() {
+                0
+            } else {
+                (*selected).min(items.len().saturating_sub(1))
+            };
+            Some(Overlay::Todos(TodosView {
+                filter: filter.clone(),
+                items,
+                selected: sel,
+                open_count,
+            }))
+        }
+        Some(OverlayState::Reminders { filter, selected }) => {
+            let q = filter.trim().to_ascii_lowercase();
+            let mut items: Vec<ReminderRow> = state
+                .message_reminders
+                .iter()
+                .filter(|r| !r.dismissed)
+                .map(|r| ReminderRow {
+                    id: r.id.clone(),
+                    chat_guid: r.chat_guid.clone(),
+                    chat_title: chat_title(data, &r.chat_guid),
+                    text: r.text.clone(),
+                    when_label: format_remind_at(r.remind_at_ms, now_ms),
+                    status: if r.fired {
+                        "due".into()
+                    } else if r.remind_at_ms <= now_ms {
+                        "due".into()
+                    } else {
+                        "scheduled".into()
+                    },
+                    message_guid: r.message_guid.clone(),
+                })
+                .filter(|row| {
+                    q.is_empty()
+                        || row.text.to_ascii_lowercase().contains(&q)
+                        || row.chat_title.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            items.sort_by(|a, b| a.when_label.cmp(&b.when_label));
+            let sel = if items.is_empty() {
+                0
+            } else {
+                (*selected).min(items.len().saturating_sub(1))
+            };
+            Some(Overlay::Reminders(RemindersView {
+                filter: filter.clone(),
+                items,
+                selected: sel,
+            }))
+        }
         Some(OverlayState::Tone) => {
             let profile = crate::ai::load_tone();
             let effective = crate::ai::tone_prompt_block();
@@ -946,6 +1127,38 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
         // GUI owns MessageSearch / Album rendering from AppState.
         Some(OverlayState::MessageSearch) | Some(OverlayState::Album) => None,
         None => None,
+    }
+}
+
+fn chat_title(data: &DataSnapshot, chat_guid: &str) -> String {
+    data.chats
+        .iter()
+        .find(|c| c.guid == chat_guid)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| chat_guid.chars().take(12).collect())
+}
+
+fn format_saved_ms(saved_ms: i64, now_ms: i64) -> String {
+    let days = (now_ms - saved_ms).max(0) / 86_400_000;
+    if days == 0 {
+        "today".into()
+    } else if days == 1 {
+        "yesterday".into()
+    } else {
+        format!("{days}d ago")
+    }
+}
+
+fn format_remind_at(at_ms: i64, now_ms: i64) -> String {
+    let delta = at_ms - now_ms;
+    if delta <= 0 {
+        "now".into()
+    } else if delta < 3_600_000 {
+        format!("{}m", (delta / 60_000).max(1))
+    } else if delta < 86_400_000 {
+        format!("{}h", delta / 3_600_000)
+    } else {
+        format!("{}d", delta / 86_400_000)
     }
 }
 
@@ -1029,6 +1242,7 @@ mod tests {
             false,
             0,
             tm_client::NoiseFilterMode::All,
+            &[],
         );
         let keys: Vec<_> = thread
             .items
@@ -1059,6 +1273,7 @@ mod tests {
             false,
             0,
             tm_client::NoiseFilterMode::All,
+            &[],
         );
         let sep_count = thread
             .items
@@ -1088,6 +1303,7 @@ mod tests {
             false,
             0,
             tm_client::NoiseFilterMode::All,
+            &[],
         );
         let b = thread
             .items

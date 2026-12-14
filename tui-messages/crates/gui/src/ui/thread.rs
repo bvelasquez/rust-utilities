@@ -53,6 +53,24 @@ pub fn show_thread(
         theme,
         &mut actions,
     );
+    if !thread.pinned_strip.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Pinned").size(11.0).color(theme.muted));
+            for pin in &thread.pinned_strip {
+                let label = one_line(&pin.snippet, 36);
+                if ui
+                    .small_button(label)
+                    .on_hover_text(&pin.snippet)
+                    .clicked()
+                {
+                    actions.push(Action::OpenSavedHit {
+                        chat_guid: thread.chat_guid.clone(),
+                        message_guid: pin.message_guid.clone(),
+                    });
+                }
+            }
+        });
+    }
     hairline(ui, theme);
 
     // Dock composer (and AI) to the bottom first so buttons never clip under the status bar.
@@ -163,6 +181,7 @@ pub fn show_thread(
                             theme,
                             textures,
                             state,
+                            &mut actions,
                             scroll_selected && selected && !stick,
                         ) {
                             state.thread_sel_from_bottom = from_bottom;
@@ -312,6 +331,40 @@ fn header(
             {
                 state.overlay = Some(tm_shell::OverlayState::Tone);
             }
+            if more_menu_item(ui, "Save message")
+                .on_hover_text("Toggle save on selected message (s)")
+                .clicked()
+            {
+                actions.push(Action::ToggleSaveSelectedMessage);
+            }
+            if more_menu_item(ui, "Pin message")
+                .on_hover_text("Toggle pin on saved message (P)")
+                .clicked()
+            {
+                actions.push(Action::TogglePinSelectedMessage);
+            }
+            if more_menu_item(ui, "Todo from message")
+                .on_hover_text("Add todo from selection (L)")
+                .clicked()
+            {
+                actions.push(Action::AddTodoFromSelected);
+            }
+            if more_menu_item(ui, "Remind 1h")
+                .on_hover_text("Reminder in one hour (H)")
+                .clicked()
+            {
+                actions.push(Action::SetReminderOnSelected {
+                    preset: tm_shell::state::ReminderPreset::OneHour,
+                });
+            }
+            if more_menu_item(ui, "Remind tomorrow")
+                .on_hover_text("Tomorrow ~9am local (M)")
+                .clicked()
+            {
+                actions.push(Action::SetReminderOnSelected {
+                    preset: tm_shell::state::ReminderPreset::TomorrowMorning,
+                });
+            }
             ui.separator();
             let noise_label = if noise_on {
                 "Unmark noise"
@@ -418,7 +471,8 @@ fn draw_bubble(
     selected: bool,
     theme: &Theme,
     textures: &HashMap<String, egui::TextureHandle>,
-    state: &AppState,
+    state: &mut AppState,
+    actions: &mut Vec<Action>,
     scroll_to: bool,
 ) -> bool {
     let align = if bubble.is_from_me {
@@ -449,6 +503,22 @@ fn draw_bubble(
         }
         let inner = frame.show(ui, |ui| {
             ui.set_max_width(max_w);
+            if let Some(ref rp) = bubble.reply_preview {
+                let quote = format!("↩ {} — {}", rp.author_label, rp.snippet);
+                let q = ui.add(
+                    egui::Label::new(RichText::new(quote).size(12.0).italics().color(theme.muted))
+                        .sense(egui::Sense::click()),
+                );
+                if q.clicked() {
+                    state.pending_select_message_guid = Some(rp.parent_guid.clone());
+                }
+                if q.hovered() {
+                    ui.ctx()
+                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                    q.on_hover_text("Jump to quoted message");
+                }
+                ui.add_space(4.0);
+            }
             if let Some(sender) = bubble.sender_label.as_deref() {
                 ui.label(
                     RichText::new(sender)
@@ -472,6 +542,12 @@ fn draw_bubble(
             if bubble.edited {
                 meta.push_str(" · edited");
             }
+            if bubble.saved {
+                meta.push_str(" · ★");
+            }
+            if bubble.pinned_in_chat {
+                meta.push_str(" · pin");
+            }
             if !meta.is_empty() {
                 ui.add_space(3.0);
                 let color = if matches!(bubble.status, BubbleStatus::Failed { .. }) {
@@ -482,6 +558,17 @@ fn draw_bubble(
                 ui.label(RichText::new(meta).size(11.0).color(color));
             }
         });
+        if selected {
+            let key = bubble.key.clone();
+            inner.response.context_menu(|ui| {
+                if ui.button("Reply").clicked() {
+                    actions.push(Action::SetReplyTarget {
+                        message_guid: key,
+                    });
+                    ui.close_menu();
+                }
+            });
+        }
         if inner.response.interact(egui::Sense::click()).clicked() {
             clicked = true;
         }
@@ -839,6 +926,27 @@ fn show_composer(
         .inner_margin(Margin::symmetric(12, 10))
         .corner_radius(CornerRadius::same(12))
         .show(ui, |ui| {
+            if let Some(ref banner) = vm.composer.reply_banner {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "↩ Replying to {} — {}",
+                            banner.author_label, banner.snippet
+                        ))
+                        .size(12.0)
+                        .color(theme.muted)
+                        .italics(),
+                    );
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Cancel reply")
+                        .clicked()
+                    {
+                        actions.push(Action::ClearReplyTarget);
+                    }
+                });
+                ui.add_space(4.0);
+            }
             let editor = TextEdit::multiline(&mut state.composer_text)
                 .id(egui::Id::new("composer"))
                 .desired_rows(2)
@@ -876,8 +984,37 @@ fn show_composer(
                     )
                     .clicked()
                 {
-                    actions.extend(queue_send(state));
+                    actions.extend(queue_send(state, None));
                 }
+                ui.add_enabled_ui(can_send, |ui| {
+                    let response = ui
+                        .add(
+                            egui::Button::new(RichText::new("Later ▾").color(theme.text))
+                                .fill(theme.surface)
+                                .stroke(Stroke::new(1.0_f32, theme.hairline))
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .on_hover_text("Schedule send on the Mac (tmd)");
+                    let popup_id = ui.make_persistent_id("composer-later-menu");
+                    if response.clicked() {
+                        ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+                    }
+                    egui::popup::popup_below_widget(
+                        ui,
+                        popup_id,
+                        &response,
+                        egui::popup::PopupCloseBehavior::CloseOnClick,
+                        |ui| {
+                            ui.set_min_width(168.0);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (label, at) in crate::time::later_presets() {
+                                if more_menu_item(ui, label).clicked() {
+                                    actions.extend(queue_send(state, Some(at)));
+                                }
+                            }
+                        },
+                    );
+                });
                 if ui
                     .add_enabled(
                         vm.composer.enabled && state.open_chat_guid.is_some(),
@@ -927,6 +1064,23 @@ fn show_composer(
                     actions.push(Action::RequestDraftCritique);
                 }
                 if ui
+                    .add_enabled(
+                        state.open_chat_guid.is_some(),
+                        egui::Button::new(RichText::new("Reply").color(theme.text))
+                            .fill(theme.surface)
+                            .stroke(Stroke::new(1.0_f32, theme.hairline))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .on_hover_text("Reply to selected message (T)")
+                    .clicked()
+                {
+                    if let Some(guid) = selected_bubble_key_vm(vm) {
+                        actions.push(Action::SetReplyTarget {
+                            message_guid: guid,
+                        });
+                    }
+                }
+                if ui
                     .add(
                         egui::Button::new(RichText::new("Copy").color(theme.muted))
                             .fill(Color32::TRANSPARENT)
@@ -949,11 +1103,26 @@ fn show_composer(
     actions
 }
 
-pub fn queue_send(state: &mut AppState) -> Vec<Action> {
-    let text = state.composer_text.trim().to_string();
-    if text.is_empty() {
+fn selected_bubble_key_vm(vm: &ViewModel) -> Option<String> {
+    let thread = vm.thread.as_ref()?;
+    let idx = thread.selected_item_index?;
+    match thread.items.get(idx)? {
+        ThreadItem::Bubble(b) => Some(b.key.clone()),
+        _ => None,
+    }
+}
+
+pub fn queue_send(state: &mut AppState, send_at_ms: Option<i64>) -> Vec<Action> {
+    let body = state.composer_text.trim().to_string();
+    if body.is_empty() {
         return Vec::new();
     }
+    let text = if let Some(ref rt) = state.reply_target {
+        tm_shell::state::prepend_soft_quote(&body, rt)
+    } else {
+        body
+    };
+    state.reply_target = None;
     let target = if let Some(guid) = state.open_chat_guid.clone() {
         tm_client::SendTarget::Chat(guid)
     } else if let Some(to) = state.draft_to.clone() {
@@ -963,7 +1132,11 @@ pub fn queue_send(state: &mut AppState) -> Vec<Action> {
     };
     state.composer_text.clear();
     state.composer_cursor = 0;
-    vec![Action::SendMessage { target, text }]
+    vec![Action::SendMessage {
+        target,
+        text,
+        send_at_ms,
+    }]
 }
 
 #[cfg(test)]

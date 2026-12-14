@@ -375,6 +375,7 @@ impl Client {
             text: String::new(),
             attachment_id: Some(attachment_id.clone()),
             require_approval: false,
+            send_at_ms: None,
         };
         tracing::info!(
             %client_id,

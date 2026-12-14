@@ -316,6 +316,7 @@ fn send_text_mentions_unconfirmed_note() {
         attachment_path: None,
         created_ms: 1,
         updated_ms: 2,
+        send_at_ms: None,
     };
     let text = format_send_text(&send::SendOutcome {
         item,

@@ -41,6 +41,10 @@ impl Outbox {
     }
 
     pub fn send(&self, target: SendTarget, text: &str) -> Result<String> {
+        self.send_at(target, text, None)
+    }
+
+    pub fn send_at(&self, target: SendTarget, text: &str, send_at_ms: Option<i64>) -> Result<String> {
         let client_id = uuid::Uuid::new_v4().to_string();
         let created_ms = now_ms();
         let (chat_guid, to_handle) = match &target {
@@ -54,7 +58,7 @@ impl Outbox {
                 .map_err(|_| ClientError::Cache("lock".into()))?;
             cache.add_pending(&client_id, chat_guid, to_handle, text, created_ms)?;
         }
-        self.spawn_send(client_id.clone(), target, text.to_string());
+        self.spawn_send(client_id.clone(), target, text.to_string(), send_at_ms);
         Ok(client_id)
     }
 
@@ -88,7 +92,7 @@ impl Outbox {
                 .map_err(|_| ClientError::Cache("lock".into()))?;
             cache.replace_pending(client_id, &new_id, &row)?;
         }
-        self.spawn_send(new_id, target, text);
+        self.spawn_send(new_id, target, text, None);
         Ok(())
     }
 
@@ -111,7 +115,7 @@ impl Outbox {
                 continue;
             }
             let target = pending_row_target(&row);
-            self.spawn_send(row.client_id.clone(), target, row.text);
+            self.spawn_send(row.client_id.clone(), target, row.text, None);
         }
     }
 
@@ -133,13 +137,27 @@ impl Outbox {
             .collect())
     }
 
-    fn spawn_send(&self, client_id: String, target: SendTarget, text: String) {
+    fn spawn_send(
+        &self,
+        client_id: String,
+        target: SendTarget,
+        text: String,
+        send_at_ms: Option<i64>,
+    ) {
         let client = self.client.clone();
         let cache = Arc::clone(&self.cache);
         let backoff = self.backoff_secs.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                post_with_retry(&client, &cache, &client_id, target, &text, &backoff).await
+            if let Err(e) = post_with_retry(
+                &client,
+                &cache,
+                &client_id,
+                target,
+                &text,
+                send_at_ms,
+                &backoff,
+            )
+            .await
             {
                 warn!(client_id = %client_id, error = %e, "outbox send failed");
             }
@@ -153,6 +171,7 @@ async fn post_with_retry(
     client_id: &str,
     target: SendTarget,
     text: &str,
+    send_at_ms: Option<i64>,
     backoff_secs: &[u32],
 ) -> Result<()> {
     let mut attempt: usize = 0;
@@ -177,6 +196,7 @@ async fn post_with_retry(
             text: text.to_string(),
             attachment_id: None,
             require_approval: false,
+            send_at_ms,
         };
 
         match client.send(&req).await {

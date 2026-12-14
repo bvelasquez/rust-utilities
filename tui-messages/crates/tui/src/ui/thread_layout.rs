@@ -14,6 +14,10 @@ pub enum ThreadLineKind {
     DaySeparator,
     System,
     SenderLabel,
+    /// Quoted parent message atop a reply bubble.
+    BubbleReplyQuote {
+        is_from_me: bool,
+    },
     BubbleLine {
         is_from_me: bool,
         line_index: usize,
@@ -120,6 +124,9 @@ impl<'a> ThreadLayoutCtx<'a> {
         }
         let mut n = 0usize;
         if b.sender_label.is_some() {
+            n += 1;
+        }
+        if b.reply_preview.is_some() {
             n += 1;
         }
         let mw = self.wrap_width();
@@ -250,6 +257,17 @@ impl<'a> ThreadLayoutCtx<'a> {
             out.push(ThreadLine {
                 kind: ThreadLineKind::SenderLabel,
                 text: label.clone(),
+                item_index,
+            });
+        }
+
+        if let Some(ref rp) = b.reply_preview {
+            let quote = format!("↩ {} — {}", rp.author_label, rp.snippet);
+            out.push(ThreadLine {
+                kind: ThreadLineKind::BubbleReplyQuote {
+                    is_from_me: b.is_from_me,
+                },
+                text: quote,
                 item_index,
             });
         }

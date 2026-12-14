@@ -1859,6 +1859,11 @@
           "updated_ms": {
             "type": "integer",
             "format": "int64"
+          },
+          "send_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Optional Unix epoch ms; server does not send until `now >= send_at_ms`. With `require_approval`, approve happens first, then the wait."
           }
         }
       },
@@ -1997,6 +2002,11 @@
             "type": "boolean",
             "default": false,
             "description": "When true, outbox stays `agent_pending` until a human Approves or rejects."
+          },
+          "send_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Optional Unix epoch ms for server-side send-later. With `require_approval`, human approve first, then wait until this time."
           }
         },
         "oneOf": [

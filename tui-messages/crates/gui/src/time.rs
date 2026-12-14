@@ -52,6 +52,110 @@ pub fn format_day(ms: i64) -> String {
     format!("{month} {}", local.day())
 }
 
+pub fn in_minutes_ms(minutes: i64) -> i64 {
+    now_ms() + minutes.saturating_mul(60_000)
+}
+
+pub fn in_one_hour_ms() -> i64 {
+    in_minutes_ms(60)
+}
+
+/// Today (or tomorrow if already past) at the given local hour:minute.
+pub fn next_local_hm_ms(hour: u32, minute: u32) -> i64 {
+    use chrono::{Days, Local, NaiveTime};
+    let now = Local::now();
+    let today = now.date_naive();
+    let time = NaiveTime::from_hms_opt(hour, minute, 0).unwrap_or_else(|| {
+        NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default()
+    });
+    let today_at = today.and_time(time);
+    let candidate = if now.naive_local() < today_at {
+        today_at
+    } else {
+        today
+            .checked_add_days(Days::new(1))
+            .unwrap_or(today)
+            .and_time(time)
+    };
+    Local
+        .from_local_datetime(&candidate)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(in_one_hour_ms)
+}
+
+/// Next calendar day at 09:00 in the local timezone.
+pub fn tomorrow_nine_am_local_ms() -> i64 {
+    use chrono::{Days, Local, NaiveTime};
+    let today = Local::now().date_naive();
+    let tomorrow = today.checked_add_days(Days::new(1)).unwrap_or(today);
+    let at = tomorrow.and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default());
+    Local
+        .from_local_datetime(&at)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(in_one_hour_ms)
+}
+
+/// Tomorrow at local noon.
+pub fn tomorrow_noon_local_ms() -> i64 {
+    use chrono::{Days, Local, NaiveTime};
+    let today = Local::now().date_naive();
+    let tomorrow = today.checked_add_days(Days::new(1)).unwrap_or(today);
+    let at = tomorrow.and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap_or_default());
+    Local
+        .from_local_datetime(&at)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or_else(in_one_hour_ms)
+}
+
+/// Next Monday at 09:00 local (skips today if already Monday morning past 9).
+pub fn next_monday_nine_am_local_ms() -> i64 {
+    use chrono::{Datelike, Days, Local, NaiveTime, Weekday};
+    let now = Local::now();
+    let mut day = now.date_naive();
+    let nine = NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default();
+    for _ in 0..8 {
+        if day.weekday() == Weekday::Mon {
+            let at = day.and_time(nine);
+            if now.naive_local() < at {
+                return Local
+                    .from_local_datetime(&at)
+                    .single()
+                    .map(|dt| dt.timestamp_millis())
+                    .unwrap_or_else(in_one_hour_ms);
+            }
+        }
+        day = day.checked_add_days(Days::new(1)).unwrap_or(day);
+    }
+    in_one_hour_ms()
+}
+
+/// Presets for the Later ▾ composer menu: (label, epoch ms).
+pub fn later_presets() -> Vec<(&'static str, i64)> {
+    vec![
+        ("In 15 minutes", in_minutes_ms(15)),
+        ("In 30 minutes", in_minutes_ms(30)),
+        ("In 1 hour", in_minutes_ms(60)),
+        ("In 2 hours", in_minutes_ms(120)),
+        ("In 4 hours", in_minutes_ms(240)),
+        ("Tonight 8pm", next_local_hm_ms(20, 0)),
+        ("Tomorrow 9am", tomorrow_nine_am_local_ms()),
+        ("Tomorrow noon", tomorrow_noon_local_ms()),
+        ("Next Monday 9am", next_monday_nine_am_local_ms()),
+    ]
+}
+
+pub fn format_scheduled_toast(send_at_ms: i64) -> String {
+    let when = Utc
+        .timestamp_millis_opt(send_at_ms)
+        .single()
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%a %b %d, %I:%M %p").to_string())
+        .unwrap_or_else(|| send_at_ms.to_string());
+    format!("Scheduled on server for {when}")
+}
+
 pub fn format_clock(ms: i64) -> String {
     let Some(dt) = Utc.timestamp_millis_opt(ms).single() else {
         return String::new();

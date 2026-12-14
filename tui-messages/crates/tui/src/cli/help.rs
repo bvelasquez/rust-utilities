@@ -69,7 +69,7 @@ pub(crate) fn offline_document() -> Value {
                 {"name": "chats", "summary": "List chats", "example": "tm chats --limit 50 --json"},
                 {"name": "history", "summary": "Messages for one chat", "example": "tm history <chat> --limit 50 --json"},
                 {"name": "search", "summary": "Cross-chat search", "example": "tm search \"saturday\" --limit 50 --json"},
-                {"name": "send", "summary": "Send text; use --pending for human approval", "example": "tm send --chat <ref> --pending \"draft\""},
+                {"name": "send", "summary": "Send text; --pending for approval; --at for server send-later", "example": "tm send --chat <ref> --at 2026-12-15T09:00:00-08:00 \"reminder\""},
                 {"name": "facts", "summary": "Local Them facts for a chat", "example": "tm facts --open --json"},
                 {"name": "noise", "summary": "Manual noise marks", "example": "tm noise list --json"},
                 {"name": "marks", "summary": "Server-synced spam and blocked contacts", "example": "tm marks list --json"},

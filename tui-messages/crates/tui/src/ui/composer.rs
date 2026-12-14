@@ -6,7 +6,7 @@
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 use unicode_segmentation::UnicodeSegmentation;
@@ -22,6 +22,7 @@ pub fn composer_row_count(composer: &ComposerView, width: u16) -> u16 {
     if width < 4 {
         return 3;
     }
+    let banner = composer.reply_banner.is_some() as u16;
     let inner = width.saturating_sub(2);
     let text = if composer.text.is_empty() {
         " "
@@ -29,7 +30,7 @@ pub fn composer_row_count(composer: &ComposerView, width: u16) -> u16 {
         composer.text.as_str()
     };
     let lines = wrap_lines(text, inner).len().clamp(1, MAX_COMPOSER_LINES);
-    (lines as u16).saturating_add(2)
+    (lines as u16).saturating_add(2).saturating_add(banner)
 }
 
 pub fn draw_composer(
@@ -41,6 +42,32 @@ pub fn draw_composer(
 ) {
     let c = &vm.composer;
     let focused = vm.focus == Focus::Composer && vm.overlay.is_none();
+
+    if let Some(ref banner) = c.reply_banner {
+        if area.height > 1 {
+            let banner_h = 1u16.min(area.height);
+            let banner_area = Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: banner_h,
+            };
+            let text = format!("↩ Replying to {} — {}", banner.author_label, banner.snippet);
+            let line = ratatui::text::Line::from(vec![
+                ratatui::text::Span::styled(text, theme.style_muted()),
+            ]);
+            frame.render_widget(Paragraph::new(line), banner_area);
+        }
+    }
+
+    let top = area.y.saturating_add(c.reply_banner.is_some() as u16);
+    let height = area.height.saturating_sub(c.reply_banner.is_some() as u16);
+    let composer_area = Rect {
+        x: area.x,
+        y: top,
+        width: area.width,
+        height: height,
+    };
 
     let block = Block::default()
         .borders(theme.block_borders())
@@ -83,7 +110,7 @@ pub fn draw_composer(
     let (row, col) = cursor_row_col(&c.text, c.cursor);
     textarea.move_cursor(CursorMove::Jump(row as u16, col as u16));
 
-    frame.render_widget(&textarea, area);
+    frame.render_widget(&textarea, composer_area);
 }
 
 fn cursor_row_col(text: &str, cursor: usize) -> (usize, usize) {

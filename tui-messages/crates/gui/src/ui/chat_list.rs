@@ -53,6 +53,24 @@ pub fn show_chat_list(
                 show_ignored: false,
             });
         }
+        if tool_button(ui, "Saved", theme)
+            .on_hover_text("Saved messages (V)")
+            .clicked()
+        {
+            actions.push(Action::OpenSavedMessages);
+        }
+        if tool_button(ui, "Todos", theme)
+            .on_hover_text("Message todos (L)")
+            .clicked()
+        {
+            actions.push(Action::OpenTodos);
+        }
+        if tool_button(ui, "Reminders", theme)
+            .on_hover_text("Reminders (@)")
+            .clicked()
+        {
+            actions.push(Action::OpenReminders);
+        }
         let spam_label = if vm.spam_count == 0 {
             "Spam".to_string()
         } else {

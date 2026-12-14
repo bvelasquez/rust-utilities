@@ -210,6 +210,22 @@ pub(crate) fn render_thread_line_styled(
                 theme.style_muted().add_modifier(Modifier::BOLD),
             ),
         ]),
+        ThreadLineKind::BubbleReplyQuote { is_from_me } => {
+            let mut style = theme
+                .style_muted()
+                .add_modifier(Modifier::ITALIC | Modifier::DIM);
+            if selected {
+                style = style
+                    .add_modifier(Modifier::BOLD)
+                    .bg(theme.accent)
+                    .fg(theme.accent_fg);
+            }
+            if is_from_me {
+                align_right(&row.text, w, style, theme)
+            } else {
+                align_left(&row.text, w, style, theme)
+            }
+        }
         ThreadLineKind::ImageRow {
             is_from_me,
             row_index,

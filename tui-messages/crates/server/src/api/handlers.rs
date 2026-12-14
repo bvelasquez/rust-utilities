@@ -497,8 +497,9 @@ fn same_requested_send(
     requested_chat: &Option<String>,
     requested_to: &Option<String>,
     text: &str,
+    send_at_ms: Option<i64>,
 ) -> bool {
-    if existing.text != text {
+    if existing.text != text || existing.send_at_ms != send_at_ms {
         return false;
     }
     match (requested_chat, requested_to) {
@@ -584,6 +585,7 @@ pub async fn post_messages(
         attachment_path,
         created_ms: now,
         updated_ms: now,
+        send_at_ms: req.send_at_ms,
     };
 
     let store = Arc::clone(&state.store);
@@ -598,7 +600,13 @@ pub async fn post_messages(
             Ok((StatusCode::ACCEPTED, Json(out)))
         }
         OutboxCreate::Existing(existing) => {
-            if same_requested_send(&existing, &requested_chat, &requested_to, &req.text) {
+            if same_requested_send(
+                &existing,
+                &requested_chat,
+                &requested_to,
+                &req.text,
+                req.send_at_ms,
+            ) {
                 Ok((StatusCode::OK, Json(existing)))
             } else {
                 Err(conflict("client_id already used with a different body"))
