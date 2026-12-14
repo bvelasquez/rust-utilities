@@ -31,8 +31,232 @@ Mac keeps Messages signed in. Everything else — Linux laptop, second Mac, remo
 - **Agents with a seatbelt** — `tm … --json` or HTTP; discover via `/v1/help`. Default agent pairing can only queue sends for **Approve** in `tm` / `tm-gui` — nothing silent to Messages.app.
 - **Noise & favorites** — pin what matters; hide OTP/bank heuristics *and* chats you mark as noise yourself.
 - **Ready Replies** — favorites that put the ball in your court get staged drafts you can cycle and send with one key.
+- **Saved / pins / todos / reminders** — client-local marks on messages (recall, checklist, time nudges) without waiting on Apple schemas.
+- **Send later** — schedule on the Mac outbox (`Later ▾` / `tm send --at`); **soft-quote reply** when you answer a bubble (true iMessage thread reply is not available via AppleScript).
 
 Message bodies stay on your Mac. Tailscale (WireGuard) is the recommended transport.
+
+---
+
+## Design & architecture
+
+This section is the map of the system. Wire details live in [docs/PROTOCOL.md](docs/PROTOCOL.md); deeper module notes in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); product intent in [PRODUCT.md](PRODUCT.md); UI tokens in [DESIGN.md](DESIGN.md).
+
+### Big picture
+
+The Mac is the **source of truth**. `tmd` reads Apple’s `chat.db` and sends through Messages.app. Clients never talk to iCloud; they sync a private HTTP API over Tailscale (or loopback).
+
+```mermaid
+flowchart TB
+  subgraph mac [Mac — source of truth]
+    MessagesApp[Messages.app]
+    chatdb[(chat.db WAL)]
+    tmd[tmd daemon]
+    tmddb[(tmd.db + event log)]
+    MessagesApp --- chatdb
+    chatdb -->|read-only ingest| tmd
+    tmd --> tmddb
+    tmd -->|AppleScript send| MessagesApp
+  end
+  subgraph net [Private network]
+    TS[Tailscale / loopback :7878]
+  end
+  subgraph clients [Client machines]
+    shell[tm-shell shared brain]
+    tm[tm TUI + CLI]
+    gui[tm-gui]
+    cdb[("~/.local/share/tm/{server}.db")]
+    annot[("saves / todos / reminders JSON")]
+    tm --> shell
+    gui --> shell
+    shell --> cdb
+    shell --> annot
+  end
+  tmd <-->|Bearer JSON long-poll| TS
+  TS <--> shell
+```
+
+| Process | Runs on | Job |
+|---|---|---|
+| **`tmd`** | Mac | Ingest `chat.db`, cache, auth, HTTP API, outbox → AppleScript |
+| **`tm`** | Anywhere | Ratatui UI + agent CLI (`--json`) |
+| **`tm-gui`** | Desktop | Same shell state; richer media and menus |
+| **`tm-shell`** | Library | Shared view-models, Actions, AI, noise, Needs You, annotations |
+
+### Crate map
+
+```mermaid
+flowchart LR
+  proto[tm-proto]
+  server[tm-server / tmd]
+  client[tm-client]
+  shell[tm-shell]
+  tui[tm-tui / tm]
+  gui[tm-gui]
+  proto --> server
+  proto --> client
+  client --> shell
+  shell --> tui
+  shell --> gui
+```
+
+| Crate | Responsibility |
+|---|---|
+| **tm-proto** | Wire types, events, capabilities, pairing rules |
+| **tm-server** | Ingest, `tmd.db`, event log, auth, axum API, sender worker |
+| **tm-client** | HTTP, config, local sync cache, outbox POST |
+| **tm-shell** | UI state machine shared by TUI and GUI |
+| **tm-tui** / **tm-gui** | Presentation only — dispatch `Action`, render `ViewModel` |
+
+**Invariant:** new product behavior lands in **tm-shell** (and proto/server when the Mac must know). TUI and GUI stay thin.
+
+### Where data lives
+
+| Data | Location | Synced? |
+|---|---|---|
+| Message bodies, reactions, attachments metadata | Mac `chat.db` → `tmd.db` → client `{server_id}.db` | Yes — via `/v1/sync` events |
+| Device tokens, pairing | Mac `auth.db` | No (per device) |
+| Chat favorites, noise filter, Needs You dismissals | Client `~/.config/tm/config.toml` | No |
+| Spam / blocked marks | Server `contact_marks` + sync events | Yes |
+| Saved / pinned messages, todos, reminders | Client `~/.local/share/tm/*.json` | No (local annotations) |
+| AI facts, tone, context notes, audit | Client `~/.local/share/tm/ai_*` | No |
+| Scheduled sends (`send_at_ms`) | Mac outbox until fire time | Yes — `outbox.update` |
+
+Client-local annotations survive Linux reinstalls of the UI binary but **do not** follow you to a second laptop unless you copy the data dir.
+
+### Read path (inbox → screen)
+
+```mermaid
+sequenceDiagram
+  participant chatdb as chat.db
+  participant ingest as tmd ingest
+  participant elog as event log
+  participant api as HTTP /v1/sync
+  participant client as tm / tm-gui
+  participant ui as tm-shell ViewModel
+  chatdb->>ingest: WAL watch + ROWID poll
+  ingest->>elog: chat.upsert / message.upsert
+  client->>api: long-poll cursor + epoch
+  api->>client: events[]
+  client->>client: apply to local SQLite
+  client->>ui: snapshot → bubbles / list
+```
+
+1. Ingest opens `~/Library/Messages/chat.db` **read-only** (Full Disk Access on `/Applications/tmd.app`).
+2. Rows map to proto `Chat` / `Message` (GUID ids; `reply_to_guid` ingested when Apple has a thread link).
+3. Server appends monotonic events; clients long-poll and apply **idempotent upserts**.
+4. On `reset: true` (epoch change), client drops chat/message cache, refetches `/v1/chats`, resumes.
+
+### Send path (composer → Messages.app)
+
+```mermaid
+sequenceDiagram
+  participant ui as tm / tm-gui
+  participant outbox as client outbox
+  participant api as POST /v1/messages
+  participant worker as SendWorker
+  participant as as AppleScript
+  participant chatdb as chat.db
+  ui->>outbox: SendMessage (+ optional send_at_ms)
+  outbox->>api: client_id idempotency key
+  api->>worker: queued (or agent_pending)
+  Note over worker: if send_at_ms in future — sleep / re-enqueue
+  worker->>as: send to chat id / buddy
+  as->>chatdb: Messages writes row
+  chatdb-->>api: ingest + reconcile → confirmed
+  api-->>ui: outbox.update + message.upsert
+```
+
+| Mode | Behavior |
+|---|---|
+| Immediate | `queued` → `sending` → `sent` → `confirmed` (or `failed`) |
+| **Send later** | Same outbox; worker **defers** until `send_at_ms` (Mac clock). GUI: **Later ▾**. CLI: `tm send --at 1h\|tonight\|tomorrow\|…` |
+| **Agent pending** | `require_approval` → stays `agent_pending` until human Approve; then respects `send_at_ms` if set |
+| Soft-quote reply | UI sets a reply banner; send prepends `> snippet` in text. **Does not** set Apple `reply_to_guid` (AppleScript cannot) |
+
+True inline/threaded iMessage send needs private IMCore — researched and rejected for v1 ([spike/reply_send.md](spike/reply_send.md)).
+
+### Shared UI brain (`tm-shell`)
+
+```mermaid
+flowchart LR
+  keys[Keys / buttons]
+  act[Action enum]
+  state[AppState]
+  vm[ViewModel]
+  render[TUI or GUI paint]
+  keys --> act
+  act --> state
+  state --> vm
+  vm --> render
+```
+
+- **Actions** are the only way surfaces mutate state (send, overlays, favorites, saves, todos, reminders, reply target, …).
+- **ViewModel** is pure projection: chat rows, bubbles (including quote headers, saved ★, delivery status), composer, overlays.
+- Both `tm` and `tm-gui` call the same reducers so shortcuts and toolbar stay aligned.
+
+### Feature layers (what talks to the Mac)
+
+```mermaid
+flowchart TB
+  subgraph needs_tmd [Requires current tmd]
+    sync[Sync / search / send]
+    later[Send later]
+    marks[Spam / blocked marks]
+    attach[Attachments]
+  end
+  subgraph client_only [Client only — no tmd rebuild]
+    saves[Saved + pin messages]
+    todos[Message todos]
+    remind[Reminders]
+    soft[Soft-quote reply UI]
+    ai[AI Brief / Feel / tone / facts]
+    noise[Noise + chat favorites]
+    needs[Needs You]
+  end
+```
+
+After a **send-later** or protocol change, redeploy Mac with `make install-mac` / soki-ci `install-mac` and re-grant Full Disk Access if codesign changed. Pure UI/annotation features only need `make install-client` on the laptop.
+
+### Design system (operate mode)
+
+Telegram-inspired chrome; dark default. Full tokens: [DESIGN.md](DESIGN.md).
+
+| Pattern | How we use it |
+|---|---|
+| Favorites ★ | Chat pin to top; gold accent |
+| Noise | All / People / Noise-only + manual marks |
+| Overlays | Filterable lists, ↑↓, Enter, Esc (Saved / Todos / Reminders / Needs You / search) |
+| Operate strip | Ready Replies + agent Pending Approve/Reject |
+| Composer | Enter send · Shift+Enter newline · **Later ▾** schedule · Reply soft-quote |
+| Theme | `theme` in config or `~/.config/tm/theme.yaml` — no one-off hex in widgets |
+
+### Trust & pairing
+
+```mermaid
+flowchart LR
+  pair[tmd pair / setup link]
+  code[One-time code 10m]
+  token[Device bearer token]
+  scopes[Scopes on token]
+  pair --> code
+  code --> token
+  token --> scopes
+```
+
+| Pairing | Typical scopes |
+|---|---|
+| `tm connect` (human) | Full trust — read, search, send, marks, … |
+| Agent-style device | `read` + `search` + `send_pending` unless `full_trust` |
+
+Agents discover live API shape via `GET /v1/help` and `GET /v1/capabilities` — no MCP.
+
+### Security model (short)
+
+- Bodies stay on the Mac; clients sync JSON over **your** network only.
+- Prefer Tailscale; avoid `--lan` on untrusted networks.
+- Pairing links carry a **code**, never a long-lived token.
+- Revoke devices anytime: `tmd devices revoke <id>`.
 
 ---
 
@@ -130,6 +354,16 @@ Keys never print via `tm config`. Env: `TM_AI_API_KEY`, `TM_AI_BASE_URL`, `TM_AI
 - **Manual noise** — Shift+N · **Noise** · `tm noise add|remove <chat>`
 - **Spam & blocked** — server-synced hide list. GUI: Shift+S or **Spam**, then Spam/Block on a direct thread. TUI: `S` opens the list; in a direct thread Shift+S / Shift+B marks. `tm marks list` and `tm marks set <chat> spam|blocked|clear`. This does not block the sender in Messages.
 
+### Message annotations & schedule
+
+| Feature | UI | CLI | Storage |
+|---|---|---|---|
+| Save / pin message | `s` / `p` · Saved overlay `V` | `tm save list\|add\|rm` | `message_saves.json` |
+| Todos from messages | `d` · Todos `L` | `tm todo list\|add\|done\|rm` | `message_todos.json` |
+| Reminders | `H` / `M` · Reminders `@` | `tm remind list\|add\|due\|dismiss` | `message_reminders.json` |
+| Soft-quote reply | `T` / **Reply** | — | Ephemeral composer banner |
+| Send later | **Later ▾** presets | `tm send --at 15m\|1h\|tonight\|…` | Mac outbox `send_at_ms` |
+
 ---
 
 ## Agent access
@@ -150,7 +384,9 @@ tm capabilities --json
 | `tm tone` | Show / set / pause · `tm tone backfill` |
 | `tm noise` | Manual noise marks |
 | `tm marks` | Server-synced spam / blocked contacts |
+| `tm save` / `tm todo` / `tm remind` | Local annotations (`--json`) |
 | `tm send --pending` | Queue `agent_pending` — human Approves in the client |
+| `tm send --at …` | Schedule on Mac outbox (needs current `tmd`) |
 | `tm audit` | Local approve / reject / pending log |
 | `tm send` | Immediate send — needs a **full-trust** device |
 
@@ -171,6 +407,8 @@ Focus: list → thread → composer (`Tab`). Quit: `q` / `Ctrl-D`. Full map: pre
 | Open / send | `Enter` |
 | Filter / jump | `/` · `Ctrl-K` |
 | Favorite / noise mark | `*` · Shift+N |
+| Saved / Todos / Reminders | `V` · `L` · `@` |
+| Save / pin / todo / remind / reply | `s` · `p` · `d` · `H`/`M` · `T` |
 | Needs You / Tone / pending | Shift+U · Shift+T · Shift+A |
 | AI / Feel / Context / critique | `a` · `e` · Shift+C · Ctrl-G |
 | Photos (GUI) | Shift+P |
@@ -211,7 +449,8 @@ Set `theme = "…"` in config, or `TM_THEME=…`. Full override: `~/.config/tm/t
 | Can’t connect | Tailscale up? `tmd status` / `tmd doctor`. |
 | 401 after reinstall | `tmd pair` → `tm connect` again · or revoke the device. |
 | Sends fail | Automation → Messages must pass; Messages.app running. |
-| FDA prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`**. |
+| Later sends immediately | Mac `tmd` too old — `make install-mac` / soki-ci `install-mac`, then FDA toggle if codesign changed. |
+| FDA prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`** (OFF→ON after ad-hoc codesign). |
 | Photos empty | Sync chats that have images, then reopen **Photos**. |
 | Agent send stuck | Approve / Reject in GUI (Pending) or Shift+A. |
 
@@ -231,7 +470,10 @@ Set `theme = "…"` in config, or `TM_THEME=…`. Full override: `~/.config/tm/t
 
 - Reactions: display-only (no send).
 - No read-receipt sync, typing indicators, or mark-as-read API.
-- Mac must stay awake and logged in (live `chat.db` / WAL).
+- Soft-quote replies only — no true Apple `reply_to_guid` on outbound sends ([spike/reply_send.md](spike/reply_send.md)).
+- Message saves / todos / reminders are **per client**, not multi-device sync.
+- Scheduled send cancel API is not exposed yet (item stays queued until fire).
+- Mac must stay awake and logged in (live `chat.db` / WAL) for ingest and send-later.
 - Tested on recent macOS; chat GUIDs use the `any;…` form.
 
 ---
@@ -240,21 +482,31 @@ Set `theme = "…"` in config, or `TM_THEME=…`. Full override: `~/.config/tm/t
 
 Workspace: **tm-proto** · **tm-server** (`tmd`) · **tm-client** · **tm-shell** · **tm-tui** (`tm`) · **tm-gui**.
 
+Start with **[Design & architecture](#design--architecture)** above, then:
+
+| Doc | Contents |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module-level server/client detail, failure modes, test hooks |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire format, sync cursor/epoch, outbox states |
+| [docs/openapi.json](docs/openapi.json) | Machine-readable HTTP surface |
+| [docs/SETUP.md](docs/SETUP.md) | Permissions and first-run ops |
+| [PRODUCT.md](PRODUCT.md) | Jobs-to-be-done and constraints |
+| [DESIGN.md](DESIGN.md) | Operate-mode tokens and UI patterns |
+| [spike/reply_send.md](spike/reply_send.md) | Why threaded send is blocked |
+
 ```bash
 make check    # fmt + clippy + test
 make e2e
 make dist
+make install-client   # Linux tm + tm-gui → ~/.local/bin
+make install-mac      # Mac tmd (or soki-ci target install-mac)
 ```
-
-Protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md) · [docs/openapi.json](docs/openapi.json) · live `GET /v1/help` · `GET /v1/capabilities` · `GET /v1/openapi.json`
 
 ```bash
 curl -sS "$TM_SERVER/v1/capabilities"
 curl -sS "$TM_SERVER/v1/help"
 # Pair, then long-poll / send — see PROTOCOL.md
 ```
-
-More: [docs/SETUP.md](docs/SETUP.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md)
 
 ---
 
