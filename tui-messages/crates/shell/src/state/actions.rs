@@ -29,6 +29,24 @@ pub enum Action {
     PersistAiStripVisible,
     /// Download + open the newest attachment in the open thread.
     OpenAttachment,
+    /// Download the selected (or newest) attachment into ~/Downloads.
+    SaveAttachment,
+    /// Download an attachment and open it with the OS default app.
+    OpenAttachmentFile {
+        attachment_id: String,
+        message_guid: Option<String>,
+    },
+    /// Download an attachment and reveal it in the file manager.
+    RevealAttachmentFile {
+        attachment_id: String,
+        message_guid: Option<String>,
+    },
+    /// Download an attachment and save a durable copy (GUI: Save As; TUI: ~/Downloads).
+    SaveAttachmentFile {
+        attachment_id: String,
+        message_guid: Option<String>,
+        suggested_name: Option<String>,
+    },
     /// Attach a local file path and send it (Phase 3).
     AttachFile(String),
     /// Copy the selected (or newest) message; prefers a 2FA/OTP code when present.

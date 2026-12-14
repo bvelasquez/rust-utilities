@@ -62,6 +62,12 @@ struct ImageResultMsg {
     result: Result<DynamicImage, String>,
 }
 
+#[derive(Clone, Copy)]
+enum AttachmentFileOp {
+    Open,
+    Reveal,
+}
+
 pub struct GuiApp {
     rt: tokio::runtime::Handle,
     bridge: Bridge,
@@ -963,6 +969,34 @@ impl GuiApp {
                                 self.state.overlay = None;
                             }
                         }
+                    } else if input.key_pressed(egui::Key::O) {
+                        if let Some(&orig) = filtered.get(lb) {
+                            if let Some(entry) = self.state.album.entries.get(orig) {
+                                actions.push(Action::OpenAttachmentFile {
+                                    attachment_id: entry.attachment_id.clone(),
+                                    message_guid: Some(entry.message_guid.clone()),
+                                });
+                            }
+                        }
+                    } else if input.key_pressed(egui::Key::S) {
+                        if let Some(&orig) = filtered.get(lb) {
+                            if let Some(entry) = self.state.album.entries.get(orig) {
+                                actions.push(Action::SaveAttachmentFile {
+                                    attachment_id: entry.attachment_id.clone(),
+                                    message_guid: Some(entry.message_guid.clone()),
+                                    suggested_name: entry.name.clone(),
+                                });
+                            }
+                        }
+                    } else if input.key_pressed(egui::Key::F) {
+                        if let Some(&orig) = filtered.get(lb) {
+                            if let Some(entry) = self.state.album.entries.get(orig) {
+                                actions.push(Action::RevealAttachmentFile {
+                                    attachment_id: entry.attachment_id.clone(),
+                                    message_guid: Some(entry.message_guid.clone()),
+                                });
+                            }
+                        }
                     }
                 } else {
                     if down && n > 0 {
@@ -1096,7 +1130,82 @@ impl GuiApp {
                     }
                 }
                 Action::OpenAttachment => {
-                    self.toast("Image preview is on the selected message");
+                    if let Some((id, guid, _)) = self.selected_attachment() {
+                        self.spawn_attachment_file_op(
+                            AttachmentFileOp::Open,
+                            id,
+                            Some(guid),
+                            None,
+                        );
+                    } else {
+                        self.toast("No attachment on the selected message");
+                    }
+                }
+                Action::SaveAttachment => {
+                    if let Some((id, guid, name)) = self.selected_attachment() {
+                        let default_name = name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("tm-attachment.bin");
+                        let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
+                        if let Some(ext) = std::path::Path::new(default_name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                        {
+                            dialog = dialog.add_filter("Attachment", &[ext]);
+                        }
+                        dialog = dialog.add_filter("All files", &["*"]);
+                        if let Some(dest) = dialog.save_file() {
+                            self.spawn_attachment_save(id, Some(guid), dest);
+                        }
+                    } else {
+                        self.toast("No attachment on the selected message");
+                    }
+                }
+                Action::OpenAttachmentFile {
+                    attachment_id,
+                    message_guid,
+                } => {
+                    self.spawn_attachment_file_op(
+                        AttachmentFileOp::Open,
+                        attachment_id,
+                        message_guid,
+                        None,
+                    );
+                }
+                Action::RevealAttachmentFile {
+                    attachment_id,
+                    message_guid,
+                } => {
+                    self.spawn_attachment_file_op(
+                        AttachmentFileOp::Reveal,
+                        attachment_id,
+                        message_guid,
+                        None,
+                    );
+                }
+                Action::SaveAttachmentFile {
+                    attachment_id,
+                    message_guid,
+                    suggested_name,
+                } => {
+                    let default_name = suggested_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("tm-attachment.bin");
+                    let mut dialog = rfd::FileDialog::new().set_file_name(default_name);
+                    if let Some(ext) = std::path::Path::new(default_name)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                    {
+                        dialog = dialog.add_filter("Attachment", &[ext]);
+                    }
+                    dialog = dialog.add_filter("All files", &["*"]);
+                    if let Some(dest) = dialog.save_file() {
+                        self.spawn_attachment_save(attachment_id, message_guid, dest);
+                    }
                 }
                 Action::AttachFile(path) => {
                     self.send_attachment_file(path);
@@ -1658,6 +1767,98 @@ impl GuiApp {
 
     fn toast(&mut self, msg: impl Into<String>) {
         self.state.toast = Some((msg.into(), now_ms() + TOAST_MS));
+    }
+
+    /// Selected thread message's first attachment: `(id, message_guid, suggested_name)`.
+    fn selected_attachment(&self) -> Option<(String, String, Option<String>)> {
+        let chat = self.state.open_chat_guid.as_deref()?;
+        let Ok(guard) = self.bridge.cache.lock() else {
+            return None;
+        };
+        let msgs = guard.messages(chat, 200, None).ok()?;
+        let msg =
+            tm_shell::state::message_saves::selected_message_rev(&msgs, self.state.thread_sel_from_bottom)?;
+        let att = msg.attachments.first()?;
+        Some((att.id.clone(), msg.guid.clone(), att.name.clone()))
+    }
+
+    fn spawn_attachment_file_op(
+        &mut self,
+        op: AttachmentFileOp,
+        attachment_id: String,
+        message_guid: Option<String>,
+        _suggested_name: Option<String>,
+    ) {
+        let client = self.bridge.client.clone();
+        let tx = self.inbox_tx.clone();
+        let label = match op {
+            AttachmentFileOp::Open => "Opening…",
+            AttachmentFileOp::Reveal => "Downloading…",
+        };
+        self.toast(label);
+        self.rt.spawn(async move {
+            match client
+                .download_attachment(&attachment_id, message_guid.as_deref())
+                .await
+            {
+                Ok(path) => {
+                    let result = tokio::task::spawn_blocking(move || match op {
+                        AttachmentFileOp::Open => tm_shell::media::open_local_path(&path)
+                            .map(|_| "Opened in system viewer".to_string()),
+                        AttachmentFileOp::Reveal => tm_shell::media::reveal_local_path(&path)
+                            .map(|_| format!("Folder: {}", path.display())),
+                    })
+                    .await;
+                    let msg = match result {
+                        Ok(Ok(m)) => m,
+                        Ok(Err(e)) => e,
+                        Err(e) => format!("task failed: {e}"),
+                    };
+                    let _ = tx.send(Inbox::Toast(msg));
+                }
+                Err(e) => {
+                    let _ = tx.send(Inbox::Toast(format!("download failed: {e}")));
+                }
+            }
+        });
+    }
+
+    fn spawn_attachment_save(
+        &mut self,
+        attachment_id: String,
+        message_guid: Option<String>,
+        dest: std::path::PathBuf,
+    ) {
+        let client = self.bridge.client.clone();
+        let tx = self.inbox_tx.clone();
+        self.toast("Downloading…");
+        self.rt.spawn(async move {
+            match client
+                .download_attachment(&attachment_id, message_guid.as_deref())
+                .await
+            {
+                Ok(path) => {
+                    let result = tokio::task::spawn_blocking(move || {
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("create folder: {e}"))?;
+                        }
+                        std::fs::copy(&path, &dest).map_err(|e| format!("save failed: {e}"))?;
+                        Ok::<_, String>(dest)
+                    })
+                    .await;
+                    let msg = match result {
+                        Ok(Ok(dest)) => format!("Saved {}", dest.display()),
+                        Ok(Err(e)) => e,
+                        Err(e) => format!("task failed: {e}"),
+                    };
+                    let _ = tx.send(Inbox::Toast(msg));
+                }
+                Err(e) => {
+                    let _ = tx.send(Inbox::Toast(format!("download failed: {e}")));
+                }
+            }
+        });
     }
 
     fn chat_last_activity(&self, guid: &str) -> i64 {

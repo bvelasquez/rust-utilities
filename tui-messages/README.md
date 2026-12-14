@@ -411,7 +411,8 @@ Focus: list → thread → composer (`Tab`). Quit: `q` / `Ctrl-D`. Full map: pre
 | Save / pin / todo / remind / reply | `s` · `p` · `d` · `H`/`M` · `T` |
 | Needs You / Tone / pending | Shift+U · Shift+T · Shift+A |
 | AI / Feel / Context / critique | `a` · `e` · Shift+C · Ctrl-G |
-| Photos (GUI) | Shift+P |
+| Photos (GUI) | Shift+P · in lightbox: Open file / Show in folder / Save as… (`o` `f` `s`) |
+| Open / save attachment | `o` open · `O` save to Downloads (TUI) · right-click on image (GUI) |
 | Copy / paste | `y` · Ctrl-V |
 
 Mouse works in the TUI; Shift-drag uses the terminal’s native selection.

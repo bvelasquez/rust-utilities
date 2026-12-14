@@ -13,10 +13,125 @@ pub use halfblocks::{
     PREVIEW_MAX_ROWS, THUMB_MAX_COLS, THUMB_ROWS,
 };
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use image::DynamicImage;
+
+/// Open a local file with the OS default application (`open` / `xdg-open`).
+pub fn open_local_path(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Detach: xdg-open often exits 0 before the viewer is up; waiting can hang.
+        Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("open not supported on this OS".into())
+    }
+}
+
+/// Reveal a local file in the desktop file manager (select when possible).
+pub fn reveal_local_path(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = path.parent().unwrap_or(path);
+        Command::new("xdg-open")
+            .arg(parent)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("reveal not supported on this OS".into())
+    }
+}
+
+/// Copy `src` into the user's Downloads folder under `suggested_name` (unique if needed).
+pub fn copy_to_downloads(src: &Path, suggested_name: Option<&str>) -> Result<PathBuf, String> {
+    let downloads = downloads_dir()?;
+    std::fs::create_dir_all(&downloads).map_err(|e| format!("create Downloads: {e}"))?;
+    let base = suggested_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            src.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "tm-attachment.bin".into());
+    let dest = unique_path(&downloads, &base);
+    std::fs::copy(src, &dest).map_err(|e| format!("copy to Downloads: {e}"))?;
+    Ok(dest)
+}
+
+fn downloads_dir() -> Result<PathBuf, String> {
+    if let Some(home) = std::env::var_os("HOME") {
+        return Ok(PathBuf::from(home).join("Downloads"));
+    }
+    Err("HOME not set; cannot resolve Downloads".into())
+}
+
+fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tm-attachment");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    for n in 2..10_000 {
+        let next = dir.join(format!("{stem}-{n}{ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-dup{ext}"))
+}
 
 /// Braille placeholder sized like the large preview (layout slot for pixel overlay).
 pub fn placeholder_preview_slot() -> ImageThumb {

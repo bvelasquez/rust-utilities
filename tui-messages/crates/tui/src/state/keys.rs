@@ -412,6 +412,9 @@ fn handle_thread(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> Vec<A
                 actions.push(Action::RetrySend(cid));
             }
         }
+        KeyCode::Char('O') => {
+            actions.push(Action::SaveAttachment);
+        }
         KeyCode::Char('o') => {
             actions.push(Action::OpenAttachment);
         }

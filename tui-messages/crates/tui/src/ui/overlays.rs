@@ -216,10 +216,10 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
     let text = "\
 Chat list: j/k g/G Enter / f noise * favorite  V Saved  L Todos  @ Reminders
         a AI brief  e Feel  F facts  n new  ^K switcher  ? help  R refresh  q quit
-Thread: j/k select  y/c copy  Y full  PgUp/PgDn  o file  r retry
-        s save  p pin  d todo  H/M remind  T soft-quote reply
+Thread: j/k select  y/c copy  Y full  PgUp/PgDn  o file  O save→Downloads  r retry
+        s save msg  p pin  d todo  H/M remind  T soft-quote reply
         * favorite chat  a AI  F facts  1-3 chip  Tab Esc
-        (select image for preview — Kitty/Sixel when available; o opens full)
+        (select image for preview — Kitty/Sixel when available; o opens · O saves)
 Composer: Enter send  Shift-Enter newline  1-3 chip (if empty)  ^V  ^T  Esc
         Esc clears reply banner  Ctrl-G grade draft
 Copy/Paste: y/c · dbl/right-click · Ctrl-Shift-C · middle-click · Ctrl/Cmd-V

@@ -818,6 +818,37 @@ async fn execute_actions(
             Action::OpenAttachment => {
                 open_newest_attachment(state, bridge).await;
             }
+            Action::SaveAttachment => {
+                save_newest_attachment(state, bridge).await;
+            }
+            Action::OpenAttachmentFile {
+                attachment_id,
+                message_guid,
+            } => {
+                open_attachment_file(state, bridge, &attachment_id, message_guid.as_deref(), false)
+                    .await;
+            }
+            Action::RevealAttachmentFile {
+                attachment_id,
+                message_guid,
+            } => {
+                open_attachment_file(state, bridge, &attachment_id, message_guid.as_deref(), true)
+                    .await;
+            }
+            Action::SaveAttachmentFile {
+                attachment_id,
+                message_guid,
+                suggested_name,
+            } => {
+                save_attachment_file(
+                    state,
+                    bridge,
+                    &attachment_id,
+                    message_guid.as_deref(),
+                    suggested_name.as_deref(),
+                )
+                .await;
+            }
             Action::AttachFile(path) => {
                 send_attachment_file(state, bridge, path).await;
             }
@@ -1885,56 +1916,136 @@ fn spawn_refresh_messages(bridge: &Bridge, guid: String) {
     });
 }
 
-async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
-    let Some(chat) = state.open_chat_guid.clone() else {
-        state.toast = Some(("Open a chat first".into(), now_ms() + TOAST_MS));
-        return;
+fn pick_thread_attachment(
+    state: &AppState,
+    bridge: &Bridge,
+) -> Result<(String, String, Option<String>), String> {
+    let chat = state
+        .open_chat_guid
+        .clone()
+        .ok_or_else(|| "Open a chat first".to_string())?;
+    let Ok(guard) = bridge.cache.lock() else {
+        return Err("Cache locked".into());
     };
-    let picked = {
-        let Ok(guard) = bridge.cache.lock() else {
-            state.toast = Some(("Cache locked".into(), now_ms() + TOAST_MS));
-            return;
-        };
-        let Ok(msgs) = guard.messages(&chat, 80, None) else {
-            state.toast = Some(("No messages".into(), now_ms() + TOAST_MS));
-            return;
-        };
-        // Prefer the selected message's attachment, else newest with one.
-        let from_end = state.thread_sel_from_bottom;
-        let selected = msgs.iter().rev().nth(from_end).and_then(|m| {
-            m.attachments
-                .first()
-                .map(|a| (a.id.clone(), m.guid.clone()))
-        });
-        selected.or_else(|| {
+    let Ok(msgs) = guard.messages(&chat, 80, None) else {
+        return Err("No messages".into());
+    };
+    // Prefer the selected message's attachment, else newest with one.
+    let from_end = state.thread_sel_from_bottom;
+    let selected = msgs.iter().rev().nth(from_end).and_then(|m| {
+        m.attachments
+            .first()
+            .map(|a| (a.id.clone(), m.guid.clone(), a.name.clone()))
+    });
+    selected
+        .or_else(|| {
             msgs.iter().rev().find_map(|m| {
                 m.attachments
                     .first()
-                    .map(|a| (a.id.clone(), m.guid.clone()))
+                    .map(|a| (a.id.clone(), m.guid.clone(), a.name.clone()))
             })
         })
-    };
-    let Some((id, message_guid)) = picked else {
-        state.toast = Some(("No attachment in this chat".into(), now_ms() + TOAST_MS));
-        return;
-    };
-    state.toast = Some(("Opening attachment…".into(), now_ms() + TOAST_MS));
-    match bridge
-        .client
-        .download_attachment(&id, Some(message_guid.as_str()))
-        .await
-    {
+        .ok_or_else(|| "No attachment in this chat".into())
+}
+
+async fn open_newest_attachment(state: &mut AppState, bridge: &Bridge) {
+    match pick_thread_attachment(state, bridge) {
+        Ok((id, message_guid, _)) => {
+            open_attachment_file(state, bridge, &id, Some(message_guid.as_str()), false).await;
+        }
+        Err(msg) => {
+            state.toast = Some((msg, now_ms() + TOAST_MS));
+        }
+    }
+}
+
+async fn save_newest_attachment(state: &mut AppState, bridge: &Bridge) {
+    match pick_thread_attachment(state, bridge) {
+        Ok((id, message_guid, name)) => {
+            save_attachment_file(
+                state,
+                bridge,
+                &id,
+                Some(message_guid.as_str()),
+                name.as_deref(),
+            )
+            .await;
+        }
+        Err(msg) => {
+            state.toast = Some((msg, now_ms() + TOAST_MS));
+        }
+    }
+}
+
+async fn open_attachment_file(
+    state: &mut AppState,
+    bridge: &Bridge,
+    id: &str,
+    message_guid: Option<&str>,
+    reveal: bool,
+) {
+    state.toast = Some((
+        if reveal {
+            "Downloading attachment…"
+        } else {
+            "Opening attachment…"
+        }
+        .into(),
+        now_ms() + TOAST_MS,
+    ));
+    match bridge.client.download_attachment(id, message_guid).await {
         Ok(path) => {
-            let open_result = tokio::task::spawn_blocking(move || open_local_path(&path)).await;
+            let open_result = tokio::task::spawn_blocking(move || {
+                if reveal {
+                    tm_shell::media::reveal_local_path(&path)
+                        .map(|_| format!("Folder: {}", path.display()))
+                } else {
+                    tm_shell::media::open_local_path(&path).map(|_| "Opened attachment".into())
+                }
+            })
+            .await;
             match open_result {
-                Ok(Ok(())) => {
-                    state.toast = Some(("Opened attachment".into(), now_ms() + TOAST_MS));
+                Ok(Ok(msg)) => {
+                    state.toast = Some((msg, now_ms() + TOAST_MS));
                 }
                 Ok(Err(e)) => {
                     state.toast = Some((format!("open failed: {e}"), now_ms() + TOAST_MS));
                 }
                 Err(e) => {
                     state.toast = Some((format!("open failed: {e}"), now_ms() + TOAST_MS));
+                }
+            }
+        }
+        Err(e) => {
+            state.toast = Some((format!("download failed: {e}"), now_ms() + TOAST_MS));
+        }
+    }
+}
+
+async fn save_attachment_file(
+    state: &mut AppState,
+    bridge: &Bridge,
+    id: &str,
+    message_guid: Option<&str>,
+    suggested_name: Option<&str>,
+) {
+    state.toast = Some(("Saving attachment…".into(), now_ms() + TOAST_MS));
+    let suggested = suggested_name.map(str::to_string);
+    match bridge.client.download_attachment(id, message_guid).await {
+        Ok(path) => {
+            let save_result = tokio::task::spawn_blocking(move || {
+                tm_shell::media::copy_to_downloads(&path, suggested.as_deref())
+            })
+            .await;
+            match save_result {
+                Ok(Ok(dest)) => {
+                    state.toast = Some((format!("Saved {}", dest.display()), now_ms() + TOAST_MS));
+                }
+                Ok(Err(e)) => {
+                    state.toast = Some((format!("save failed: {e}"), now_ms() + TOAST_MS));
+                }
+                Err(e) => {
+                    state.toast = Some((format!("save failed: {e}"), now_ms() + TOAST_MS));
                 }
             }
         }
@@ -2059,38 +2170,6 @@ fn paste_clipboard(state: &mut AppState) {
         Err(e) => {
             state.toast = Some((e, now_ms() + TOAST_MS));
         }
-    }
-}
-
-fn open_local_path(path: &std::path::Path) -> Result<(), String> {
-    use std::process::{Command, Stdio};
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // Detach: xdg-open often exits 0 before the viewer is up; waiting can hang.
-        Command::new("xdg-open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = path;
-        Err("open not supported on this OS".into())
     }
 }
 

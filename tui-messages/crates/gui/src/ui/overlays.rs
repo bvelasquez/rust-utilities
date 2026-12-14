@@ -37,6 +37,7 @@ Shift+N / Noise    mark or unmark this chat as noise
 Shift+S / Spam     spam and blocked contacts
 S / B in tm        mark the open direct chat spam or blocked
 Shift+P            photos shared in this chat (toggle All inside)
+o / Save as…       open photo externally · save a copy (Photos lightbox)
 n / People btn     cycle noise filter (all / people / noise-only)
 [ ]                cycle Ready Replies · Ctrl/Cmd+Y use · Ctrl/Cmd+X discard
 a                  brief AI strip (analyze when turning on)
@@ -900,7 +901,7 @@ fn draw_album(
         .show_inside(ui, |ui| {
             keybind_footer(
                 ui,
-                "Click opens preview · Open chat jumps to the message · Esc closes",
+                "Click preview · o open file · f folder · s save as · Enter open in chat · Esc",
                 theme,
             );
         });
@@ -1077,6 +1078,37 @@ fn draw_album_lightbox(
                 attachment_id: entry.attachment_id.clone(),
             });
             state.overlay = None;
+        }
+        if ui
+            .button("Open file")
+            .on_hover_text("Download and open with the system viewer (o)")
+            .clicked()
+        {
+            actions.push(Action::OpenAttachmentFile {
+                attachment_id: entry.attachment_id.clone(),
+                message_guid: Some(entry.message_guid.clone()),
+            });
+        }
+        if ui
+            .button("Show in folder")
+            .on_hover_text("Download and reveal in the file manager")
+            .clicked()
+        {
+            actions.push(Action::RevealAttachmentFile {
+                attachment_id: entry.attachment_id.clone(),
+                message_guid: Some(entry.message_guid.clone()),
+            });
+        }
+        if ui
+            .button("Save as…")
+            .on_hover_text("Download a durable copy you can reuse elsewhere")
+            .clicked()
+        {
+            actions.push(Action::SaveAttachmentFile {
+                attachment_id: entry.attachment_id.clone(),
+                message_guid: Some(entry.message_guid.clone()),
+                suggested_name: entry.name.clone(),
+            });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui

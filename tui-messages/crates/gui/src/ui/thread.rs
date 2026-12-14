@@ -560,12 +560,39 @@ fn draw_bubble(
         });
         if selected {
             let key = bubble.key.clone();
+            let attach_id = bubble.attachment_ids.first().cloned();
+            let attach_label = bubble.attachment_label.clone();
             inner.response.context_menu(|ui| {
                 if ui.button("Reply").clicked() {
                     actions.push(Action::SetReplyTarget {
-                        message_guid: key,
+                        message_guid: key.clone(),
                     });
                     ui.close_menu();
+                }
+                if let Some(id) = attach_id {
+                    ui.separator();
+                    if ui.button("Open file").clicked() {
+                        actions.push(Action::OpenAttachmentFile {
+                            attachment_id: id.clone(),
+                            message_guid: Some(key.clone()),
+                        });
+                        ui.close_menu();
+                    }
+                    if ui.button("Show in folder").clicked() {
+                        actions.push(Action::RevealAttachmentFile {
+                            attachment_id: id.clone(),
+                            message_guid: Some(key.clone()),
+                        });
+                        ui.close_menu();
+                    }
+                    if ui.button("Save as…").clicked() {
+                        actions.push(Action::SaveAttachmentFile {
+                            attachment_id: id,
+                            message_guid: Some(key),
+                            suggested_name: attach_label,
+                        });
+                        ui.close_menu();
+                    }
                 }
             });
         }
