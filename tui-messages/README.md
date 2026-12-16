@@ -204,6 +204,7 @@ flowchart TB
     later[Send later]
     marks[Spam / blocked marks]
     attach[Attachments]
+    health[Ingest / send health]
   end
   subgraph client_only [Client only — no tmd rebuild]
     saves[Saved + pin messages]
@@ -216,7 +217,7 @@ flowchart TB
   end
 ```
 
-After a **send-later** or protocol change, redeploy Mac with `make install-mac` / soki-ci `install-mac` and re-grant Full Disk Access if codesign changed. Pure UI/annotation features only need `make install-client` on the laptop.
+After a **send-later**, health, schema, or protocol change, redeploy Mac with `make install-mac` / soki-ci `install-mac` and re-grant Full Disk Access if codesign changed. Pure UI/annotation features only need `make install-client` on the laptop. See [Updates, schema, and migration](#updates-schema-and-migration).
 
 ### Design system (operate mode)
 
@@ -297,9 +298,75 @@ Config lands in `~/.config/tm/config.toml` (`0600`). Linux rebuilds: `make insta
 
 | Option | Effect |
 |---|---|
-| *(default)* | `127.0.0.1` + Tailscale IPv4 · HTTP **7878** under WireGuard |
+| *(default)* | `127.0.0.1` always. Also binds Tailscale IPv4 when that address is present · HTTP **7878** |
 | `--tailscale-serve` | HTTPS on the tailnet (`tms://`, port 443) |
 | `--lan` | Also bind `0.0.0.0` — trusted LAN only |
+
+Tailscale is the recommended encrypted path. Loopback, `--lan`, or an explicit `--bind` also work.
+
+---
+
+## Updates, schema, and migration
+
+Apple’s `chat.db` stays read-only. `tmd` never migrates or repairs it. Upgrades migrate **our** stores, adapt reads to Messages schema drift, and keep the last cache available when live ingest is down.
+
+### What survives a restart or upgrade
+
+| Store | Current version | Upgrade behavior |
+|---|---|---|
+| `tmd.db` | `2` | Opens today’s files and older `"1"` / unstamped v1 caches, then migrates forward |
+| `auth.db` | `1` | Keeps device tokens and token hashes. Pairing codes still expire as before |
+| Apple `chat.db` | Apple’s | Read-only probe. No writes |
+
+Before the first mutating migration, `tmd` copies the database plus WAL/SHM into `~/Library/Application Support/tmd/backups/`. A data dir newer than this binary is refused with an upgrade-`tmd` error. `tmd uninstall` without `--purge` keeps the migrated databases. Re-pair only if `auth.db` was purged.
+
+Routine Mac upgrade:
+
+```bash
+make install-mac
+# or, from beast:
+#   soki-ci deploy run -p tui-messages -t install-mac --yes --wait
+make launch          # restart the LaunchAgent after a permission change
+tmd doctor
+```
+
+Linux clients that need the new doctor/status strings: `make install-client` or soki-ci `install-client`. Protocol major stays `1`. New `/v1/info` fields are additive; older clients ignore them.
+
+### Messages schema
+
+On every `chat.db` open, `tmd` probes tables and columns and builds SQL from that live profile:
+
+| Profile | Meaning |
+|---|---|
+| `macos26` | Current fixture shape, including emoji tapback columns |
+| `legacy` | Core columns present; emoji column absent |
+| `compatible` | Core present; some optional columns missing |
+| `unsupported` | A required table or column is missing |
+
+Compatible profiles keep ingesting. Missing optional fields fall back instead of failing every poll. An unsupported schema keeps serving the last cache, marks ingest failed, and `tmd doctor` reports **chat.db schema**. Upgrade `tmd` after Apple changes the core schema. If the profile changes after a successful ingest, `tmd` rebuilds the cache and bumps `epoch` so clients resnapshot.
+
+### Ready cache vs live ingest
+
+`GET /v1/info` `ready: true` means the cache is usable. After the first successful scan, `ready` stays true even if ingest later fails.
+
+Authenticated `/v1/info` also returns `ingest` (`ok`, `live`, `last_sync_ms`, `schema_profile`) and `send` (`automation_ok`). Those objects never include filesystem paths. Public `/v1/info` stays minimal.
+
+When the Mac is reachable and `ready`, but `ingest.ok` is false:
+
+- `tm doctor` warns that the Mac cache is stale
+- `tm` / `tm-gui` show **Cache stale**
+- Clients keep reading the last synced cache
+
+### After a macOS update or reboot
+
+1. Log in. Confirm the LaunchAgent, Messages, and the network path clients use.
+2. `tmd doctor`.
+3. If Full Disk Access or Automation failed, re-grant **`/Applications/tmd.app`** and **Automation → Messages**, then `make launch`.
+4. Contacts is optional. Enable **Contacts** for **tmd**, or grant Full Disk Access to **`/Applications/tmd.app`**. Adding the Contacts app itself to Full Disk Access does not help.
+5. If doctor reports an unsupported `chat.db` schema, upgrade `tmd`, then run doctor again.
+6. From a client, `tm doctor`. Re-pair only if `auth.db` was purged.
+
+`tmd` waits for `chat.db` after login, restarts the ingest thread if it dies, and rebinds Tailscale if that address appears later. `health.json` records macOS version, schema profile, and codesign identity, and writes a final snapshot on shutdown.
 
 ---
 
@@ -439,6 +506,7 @@ Set `theme = "…"` in config, or `TM_THEME=…`. Full override: `~/.config/tm/t
 | `setup` | App, agent, network, permissions, pairing link |
 | `pair` / `devices` | Codes · list · `devices revoke <id>` |
 | `status` / `doctor` / `logs` | Health and ops |
+| `make launch` | Restart the LaunchAgent after FDA / Contacts / Automation changes |
 | `serve` | Foreground API |
 | `uninstall` | Agent off · `--purge` wipes data |
 
@@ -448,12 +516,15 @@ Set `theme = "…"` in config, or `TM_THEME=…`. Full override: `~/.config/tm/t
 
 | Symptom | Fix |
 |---|---|
-| Can’t connect | Tailscale up? `tmd status` / `tmd doctor`. |
+| Can’t connect | Check the client’s network path to the Mac, then `tmd status` / `tmd doctor`. Tailscale is optional. |
 | 401 after reinstall | `tmd pair` → `tm connect` again · or revoke the device. |
 | Sends fail | Automation → Messages must pass; Messages.app running. |
 | Later sends immediately | Mac `tmd` too old — `make install-mac` / soki-ci `install-mac`, then FDA toggle if codesign changed. |
-| FDA prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`** (OFF→ON after ad-hoc codesign). |
-| After macOS update | Log in, `tmd doctor`, re-grant FDA/Automation if needed. `tm doctor` warns if the cache is stale. Re-pair only if `auth.db` was purged. |
+| FDA prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`** (OFF→ON after ad-hoc codesign), then `make launch`. |
+| Cache stale | Mac is reachable and `ready`, but ingest is down. `tmd doctor` on the Mac; `tm doctor` warns on the client. |
+| Contacts WARN | Grant **Contacts** to **tmd**, or Full Disk Access to **`/Applications/tmd.app`**. The Contacts app does not need Full Disk Access. |
+| Unsupported chat.db schema | Upgrade `tmd`, then `tmd doctor`. The last cache stays readable until ingest can adapt. |
+| After macOS update | Follow [After a macOS update or reboot](#after-a-macos-update-or-reboot). |
 | Photos empty | Sync chats that have images, then reopen **Photos**. |
 | Agent send stuck | Approve / Reject in GUI (Pending) or Shift+A. |
 
@@ -503,6 +574,7 @@ make e2e
 make dist
 make install-client   # Linux tm + tm-gui → ~/.local/bin
 make install-mac      # Mac tmd (or soki-ci target install-mac)
+make launch           # Mac: restart com.tui-messages.tmd
 ```
 
 ```bash
