@@ -29,7 +29,7 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -41,7 +41,7 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -62,7 +62,7 @@ pub fn reveal_local_path(path: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -74,7 +74,7 @@ pub fn reveal_local_path(path: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| e.to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

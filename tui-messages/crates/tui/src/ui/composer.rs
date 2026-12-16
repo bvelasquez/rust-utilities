@@ -53,9 +53,10 @@ pub fn draw_composer(
                 height: banner_h,
             };
             let text = format!("↩ Replying to {} — {}", banner.author_label, banner.snippet);
-            let line = ratatui::text::Line::from(vec![
-                ratatui::text::Span::styled(text, theme.style_muted()),
-            ]);
+            let line = ratatui::text::Line::from(vec![ratatui::text::Span::styled(
+                text,
+                theme.style_muted(),
+            )]);
             frame.render_widget(Paragraph::new(line), banner_area);
         }
     }
@@ -66,7 +67,7 @@ pub fn draw_composer(
         x: area.x,
         y: top,
         width: area.width,
-        height: height,
+        height,
     };
 
     let block = Block::default()

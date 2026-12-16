@@ -402,7 +402,7 @@ pub fn backfill_from_outgoing<'a>(
     messages: impl IntoIterator<Item = (&'a str, &'a str, i64)>,
     max_add: usize,
 ) -> std::io::Result<BackfillResult> {
-    let max_add = max_add.max(1).min(EXAMPLES_CAP);
+    let max_add = max_add.clamp(1, EXAMPLES_CAP);
     let mut profile = load_tone();
     let mut considered = 0usize;
     let mut added = 0usize;
@@ -530,9 +530,7 @@ fn redact_digit_otps(text: &str) -> String {
             if (5..=8).contains(&run) {
                 out.push_str("[code]");
             } else {
-                for j in start..i {
-                    out.push(chars[j]);
-                }
+                out.extend(chars.iter().take(i).skip(start));
             }
         } else {
             out.push(chars[i]);
@@ -594,7 +592,7 @@ fn compute_mined_from_examples(examples: &[ToneSample]) -> ToneDimensions {
                 continue;
             }
             word_count += 1;
-            if SLANG_TOKENS.iter().any(|s| *s == token) {
+            if SLANG_TOKENS.contains(&token) {
                 slang_hits += 1;
             }
         }

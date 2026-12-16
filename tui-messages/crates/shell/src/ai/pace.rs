@@ -267,10 +267,12 @@ fn classify_cadence(
 
     // Growing distance: recent gaps clearly longer than earlier ones.
     if let (Some(early_m), Some(recent_m)) = (early, recent) {
-        if early_m > 0 && recent_m > early_m.saturating_mul(2) && recent_m > 2 * 60 * 60 * 1000 {
-            if current_gap >= recent_m {
-                return CadenceRead::Distance;
-            }
+        if early_m > 0
+            && recent_m > early_m.saturating_mul(2)
+            && recent_m > 2 * 60 * 60 * 1000
+            && current_gap >= recent_m
+        {
+            return CadenceRead::Distance;
         }
     }
 
@@ -336,6 +338,7 @@ fn pick_pace(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_alert(
     ball: BallIn,
     pace: PaceHint,

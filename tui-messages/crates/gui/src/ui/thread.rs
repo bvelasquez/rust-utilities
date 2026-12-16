@@ -58,11 +58,7 @@ pub fn show_thread(
             ui.label(RichText::new("Pinned").size(11.0).color(theme.muted));
             for pin in &thread.pinned_strip {
                 let label = one_line(&pin.snippet, 36);
-                if ui
-                    .small_button(label)
-                    .on_hover_text(&pin.snippet)
-                    .clicked()
-                {
+                if ui.small_button(label).on_hover_text(&pin.snippet).clicked() {
                     actions.push(Action::OpenSavedHit {
                         chat_guid: thread.chat_guid.clone(),
                         message_guid: pin.message_guid.clone(),
@@ -479,6 +475,7 @@ fn bubble_radius(from_me: bool) -> CornerRadius {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_bubble(
     ui: &mut Ui,
     bubble: &Bubble,
@@ -527,8 +524,7 @@ fn draw_bubble(
                     state.pending_select_message_guid = Some(rp.parent_guid.clone());
                 }
                 if q.hovered() {
-                    ui.ctx()
-                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     q.on_hover_text("Jump to quoted message");
                 }
                 ui.add_space(4.0);
@@ -978,11 +974,7 @@ fn show_composer(
                         .color(theme.muted)
                         .italics(),
                     );
-                    if ui
-                        .small_button("✕")
-                        .on_hover_text("Cancel reply")
-                        .clicked()
-                    {
+                    if ui.small_button("✕").on_hover_text("Cancel reply").clicked() {
                         actions.push(Action::ClearReplyTarget);
                     }
                 });
@@ -1116,9 +1108,7 @@ fn show_composer(
                     .clicked()
                 {
                     if let Some(guid) = selected_bubble_key_vm(vm) {
-                        actions.push(Action::SetReplyTarget {
-                            message_guid: guid,
-                        });
+                        actions.push(Action::SetReplyTarget { message_guid: guid });
                     }
                 }
                 if ui

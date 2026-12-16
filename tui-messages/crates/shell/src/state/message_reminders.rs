@@ -75,7 +75,9 @@ fn tomorrow_morning_ms(now_ms: i64) -> i64 {
         .single()
         .unwrap_or_else(Local::now);
     let tomorrow = now.date_naive() + chrono::Duration::days(1);
-    let at_nine = tomorrow.and_hms_opt(9, 0, 0).unwrap_or_else(|| now.naive_local());
+    let at_nine = tomorrow
+        .and_hms_opt(9, 0, 0)
+        .unwrap_or_else(|| now.naive_local());
     Local
         .from_local_datetime(&at_nine)
         .single()

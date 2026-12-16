@@ -827,22 +827,20 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
             KeyCode::Up | KeyCode::Char('k') => bump_overlay_selection(state, -1),
             KeyCode::Down | KeyCode::Char('j') => bump_overlay_selection(state, 1),
             KeyCode::Backspace => {
-                match state.overlay.as_mut() {
-                    Some(
-                        OverlayState::SavedMessages {
-                            filter, selected, ..
-                        }
-                        | OverlayState::Todos {
-                            filter, selected, ..
-                        }
-                        | OverlayState::Reminders {
-                            filter, selected, ..
-                        },
-                    ) => {
-                        filter.pop();
-                        *selected = 0;
+                if let Some(
+                    OverlayState::SavedMessages {
+                        filter, selected, ..
                     }
-                    _ => {}
+                    | OverlayState::Todos {
+                        filter, selected, ..
+                    }
+                    | OverlayState::Reminders {
+                        filter, selected, ..
+                    },
+                ) = state.overlay.as_mut()
+                {
+                    filter.pop();
+                    *selected = 0;
                 }
             }
             KeyCode::Char('x') if matches!(state.overlay, Some(OverlayState::Todos { .. })) => {
@@ -854,9 +852,7 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
                     }
                 }
             }
-            KeyCode::Char('x')
-                if matches!(state.overlay, Some(OverlayState::Reminders { .. })) =>
-            {
+            KeyCode::Char('x') if matches!(state.overlay, Some(OverlayState::Reminders { .. })) => {
                 if let Some(OverlayState::Reminders { selected, .. }) = state.overlay.as_ref() {
                     if let Some(choice) = ctx.overlay_choices.get(*selected) {
                         if let Some(ref id) = choice.handle {
@@ -866,25 +862,21 @@ fn handle_overlay_key(state: &mut AppState, key: KeyEvent, ctx: &KeyContext) -> 
                 }
             }
             KeyCode::Enter => actions.extend(overlay_confirm(state, ctx)),
-            KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL) && c != 'x' =>
-            {
-                match state.overlay.as_mut() {
-                    Some(
-                        OverlayState::SavedMessages {
-                            filter, selected, ..
-                        }
-                        | OverlayState::Todos {
-                            filter, selected, ..
-                        }
-                        | OverlayState::Reminders {
-                            filter, selected, ..
-                        },
-                    ) => {
-                        filter.push(c);
-                        *selected = 0;
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && c != 'x' => {
+                if let Some(
+                    OverlayState::SavedMessages {
+                        filter, selected, ..
                     }
-                    _ => {}
+                    | OverlayState::Todos {
+                        filter, selected, ..
+                    }
+                    | OverlayState::Reminders {
+                        filter, selected, ..
+                    },
+                ) = state.overlay.as_mut()
+                {
+                    filter.push(c);
+                    *selected = 0;
                 }
             }
             _ => {}
@@ -1250,7 +1242,9 @@ fn open_facts_overlay(state: &mut AppState) -> Vec<Action> {
 
 fn open_context_notes_overlay(state: &mut AppState) -> Vec<Action> {
     if state.open_chat_guid.is_none() {
-        return vec![Action::ShowToast("Open a chat to view context notes".into())];
+        return vec![Action::ShowToast(
+            "Open a chat to view context notes".into(),
+        )];
     }
     state.overlay = Some(OverlayState::ContextNotes {
         selected: 0,

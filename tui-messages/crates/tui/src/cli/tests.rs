@@ -288,6 +288,7 @@ fn futures_executor() -> CliError {
                 text: Some("hi".into()),
                 no_wait: true,
                 pending: false,
+                send_at: None,
             },
             fast_opts(),
         ))
@@ -835,6 +836,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("hello\n".into()),
             no_wait: false,
             pending: false,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -863,6 +865,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("nope".into()),
             no_wait: false,
             pending: false,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -879,6 +882,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("later".into()),
             no_wait: false,
             pending: false,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -896,6 +900,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("accepted".into()),
             no_wait: false,
             pending: false,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -915,6 +920,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("quick".into()),
             no_wait: true,
             pending: false,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -931,6 +937,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("draft".into()),
             no_wait: false,
             pending: true,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -949,6 +956,7 @@ async fn http_chats_history_and_send_flows() {
             text: Some("   ".into()),
             no_wait: true,
             pending: false,
+            send_at: None,
         },
         fast_opts(),
     )
@@ -968,10 +976,7 @@ async fn http_chats_history_and_send_flows() {
         .filter_map(|c| c["name"].as_str())
         .collect();
     for name in ["search", "facts", "noise", "tone", "help", "marks"] {
-        assert!(
-            cmd_names.iter().any(|n| *n == name),
-            "missing command {name}"
-        );
+        assert!(cmd_names.contains(&name), "missing command {name}");
     }
     assert!(doc["http"].as_array().unwrap().len() >= 3);
     assert!(doc["exit_codes"].as_array().is_some());

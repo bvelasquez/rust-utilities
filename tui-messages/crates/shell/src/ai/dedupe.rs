@@ -120,10 +120,8 @@ pub fn normalize(s: &str) -> String {
         };
         if c.is_alphanumeric() || c == '\'' || c == '"' || c == '$' || c == '%' {
             out.push(c.to_ascii_lowercase());
-        } else if c.is_whitespace() || c == '-' || c == '_' || c == '/' {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
+        } else if (c.is_whitespace() || c == '-' || c == '_' || c == '/') && !out.ends_with(' ') {
+            out.push(' ');
         }
     }
     let joined = out.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -362,7 +362,10 @@ fn draw_context_notes(
         for (i, n) in notes.notes[start..end].iter().enumerate() {
             let idx = start + i;
             let style = if idx == notes.selected {
-                theme.style_text().bg(theme.surface).add_modifier(Modifier::REVERSED)
+                theme
+                    .style_text()
+                    .bg(theme.surface)
+                    .add_modifier(Modifier::REVERSED)
             } else {
                 theme.style_text().bg(theme.surface)
             };
@@ -491,7 +494,15 @@ fn draw_ai_coach(
             theme.style_err().bg(theme.surface),
         )));
     }
-    for turn in coach.turns.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+    for turn in coach
+        .turns
+        .iter()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
         let who = if turn.is_user { "You" } else { "Coach" };
         lines.push(Line::from(Span::styled(
             format!(

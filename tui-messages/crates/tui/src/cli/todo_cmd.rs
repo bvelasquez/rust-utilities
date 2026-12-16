@@ -1,13 +1,13 @@
 //! `tm todo` — list / add / done / remove message todos.
 
 use serde_json::json;
-use tm_shell::state::{
-    load_todos, new_todo_id, remove_todo, save_todos, toggle_todo, MessageTodo,
-};
+use tm_shell::state::{load_todos, new_todo_id, remove_todo, save_todos, toggle_todo, MessageTodo};
 
 use crate::args::TodoCmd;
 
-use super::common::{connect, fail, fetch_all_chats, print_json, print_text, resolve_chat, CliError};
+use super::common::{
+    connect, fail, fetch_all_chats, print_json, print_text, resolve_chat, CliError,
+};
 
 pub async fn run(cmd: &TodoCmd, json: bool) -> anyhow::Result<()> {
     match exec(cmd).await {
@@ -88,14 +88,7 @@ fn format_text(cmd: &TodoCmd, value: &serde_json::Value) -> String {
             } else {
                 todos
                     .iter()
-                    .map(|t| {
-                        format!(
-                            "[{}] {} — {}",
-                            if t.done { "x" } else { " " },
-                            t.id,
-                            t.text
-                        )
-                    })
+                    .map(|t| format!("[{}] {} — {}", if t.done { "x" } else { " " }, t.id, t.text))
                     .collect::<Vec<_>>()
                     .join("\n")
             }

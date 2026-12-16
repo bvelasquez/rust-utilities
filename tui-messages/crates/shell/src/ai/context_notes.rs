@@ -83,9 +83,7 @@ pub fn add_context_note(
         0,
         ContextNote {
             text: text.to_string(),
-            when: when
-                .map(|w| w.trim().to_string())
-                .filter(|w| !w.is_empty()),
+            when: when.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()),
             updated_ms: now_ms,
         },
     );
@@ -97,10 +95,7 @@ pub fn add_context_note(
     Ok(notes)
 }
 
-pub fn delete_context_note_at(
-    chat_guid: &str,
-    index: usize,
-) -> std::io::Result<Vec<ContextNote>> {
+pub fn delete_context_note_at(chat_guid: &str, index: usize) -> std::io::Result<Vec<ContextNote>> {
     let mut notes = load_context_notes(chat_guid);
     if index < notes.len() {
         notes.remove(index);

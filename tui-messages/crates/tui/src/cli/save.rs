@@ -35,8 +35,8 @@ async fn exec(cmd: &SaveCmd) -> Result<serde_json::Value, CliError> {
         SaveCmd::Add { chat, message_guid } => {
             let (client, _) = connect()?;
             let chat_guid = resolve_chat_guid(&client, chat).await?;
-            let (msg_guid, snippet) = resolve_message(&client, &chat_guid, message_guid.as_deref())
-                .await?;
+            let (msg_guid, snippet) =
+                resolve_message(&client, &chat_guid, message_guid.as_deref()).await?;
             let mut saves = load_saves();
             let exists = saves.iter().any(|s| s.message_guid == msg_guid);
             let record = SaveRecord {
@@ -68,10 +68,7 @@ async fn exec(cmd: &SaveCmd) -> Result<serde_json::Value, CliError> {
     }
 }
 
-async fn resolve_chat_guid(
-    client: &tm_client::Client,
-    chat: &str,
-) -> Result<String, CliError> {
+async fn resolve_chat_guid(client: &tm_client::Client, chat: &str) -> Result<String, CliError> {
     match fetch_all_chats(client).await {
         Ok(chats) => Ok(resolve_chat(&chats, chat)?.guid.clone()),
         Err(_) if looks_like_guid(chat) => Ok(chat.to_string()),

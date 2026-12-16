@@ -175,17 +175,26 @@ fn parse_relative_send_at(raw: &str) -> Option<i64> {
             } else {
                 today.checked_add_days(Days::new(1))?.and_time(eight)
             };
-            return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+            return Local
+                .from_local_datetime(&at)
+                .single()
+                .map(|d| d.timestamp_millis());
         }
         "tomorrow" | "9am" | "tomorrow9" => {
             let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1))?;
             let at = tomorrow.and_time(NaiveTime::from_hms_opt(9, 0, 0)?);
-            return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+            return Local
+                .from_local_datetime(&at)
+                .single()
+                .map(|d| d.timestamp_millis());
         }
         "noon" | "tomorrow12" | "tomorrownoon" => {
             let tomorrow = Local::now().date_naive().checked_add_days(Days::new(1))?;
             let at = tomorrow.and_time(NaiveTime::from_hms_opt(12, 0, 0)?);
-            return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+            return Local
+                .from_local_datetime(&at)
+                .single()
+                .map(|d| d.timestamp_millis());
         }
         "monday" | "monday9" => {
             let now = Local::now();
@@ -195,7 +204,10 @@ fn parse_relative_send_at(raw: &str) -> Option<i64> {
                 if day.weekday() == Weekday::Mon {
                     let at = day.and_time(nine);
                     if now.naive_local() < at {
-                        return Local.from_local_datetime(&at).single().map(|d| d.timestamp_millis());
+                        return Local
+                            .from_local_datetime(&at)
+                            .single()
+                            .map(|d| d.timestamp_millis());
                     }
                 }
                 day = day.checked_add_days(Days::new(1))?;

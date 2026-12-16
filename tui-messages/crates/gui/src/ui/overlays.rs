@@ -594,7 +594,6 @@ fn draw_facts(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Ve
         .iter()
         .enumerate()
         .filter(|(_, f)| tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter))
-        .map(|(i, f)| (i, f))
         .collect();
 
     egui::TopBottomPanel::bottom("facts_footer")
@@ -712,7 +711,6 @@ fn draw_context_notes(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions:
         .iter()
         .enumerate()
         .filter(|(_, n)| tm_shell::ai::fact_matches_query(&n.text, n.when.as_deref(), &filter))
-        .map(|(i, n)| (i, n))
         .collect();
 
     egui::TopBottomPanel::bottom("context_footer")
@@ -854,7 +852,6 @@ fn draw_dossier(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut 
         .iter()
         .enumerate()
         .filter(|(_, f)| tm_shell::ai::fact_matches_query(&f.text, f.category.as_deref(), &filter))
-        .map(|(i, f)| (i, f))
         .collect();
 
     egui::TopBottomPanel::bottom("dossier_footer")
@@ -1220,6 +1217,7 @@ fn draw_album(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_album_lightbox(
     ui: &mut Ui,
     state: &mut AppState,
@@ -1656,21 +1654,14 @@ fn draw_saved_messages(
 ) {
     ui.label(RichText::new("Saved messages").strong());
     ui.add_space(8.0);
-    ui.label(
-        RichText::new("Loading saved list…")
-            .color(theme.muted),
-    );
+    ui.label(RichText::new("Loading saved list…").color(theme.muted));
     keybind_footer(ui, "Esc closes", theme);
 }
 
 fn draw_todos(ui: &mut Ui, state: &mut AppState, theme: &Theme, _actions: &mut Vec<Action>) {
     ui.label(RichText::new("Todos").strong());
     ui.add_space(8.0);
-    let open = state
-        .message_todos
-        .iter()
-        .filter(|t| !t.done)
-        .count();
+    let open = state.message_todos.iter().filter(|t| !t.done).count();
     ui.label(
         RichText::new(format!("{open} open · {} total", state.message_todos.len()))
             .color(theme.muted),
@@ -1678,12 +1669,7 @@ fn draw_todos(ui: &mut Ui, state: &mut AppState, theme: &Theme, _actions: &mut V
     keybind_footer(ui, "Esc closes", theme);
 }
 
-fn draw_reminders(
-    ui: &mut Ui,
-    state: &mut AppState,
-    theme: &Theme,
-    _actions: &mut Vec<Action>,
-) {
+fn draw_reminders(ui: &mut Ui, state: &mut AppState, theme: &Theme, _actions: &mut Vec<Action>) {
     ui.label(RichText::new("Reminders").strong());
     ui.add_space(8.0);
     let pending = state
@@ -1691,9 +1677,6 @@ fn draw_reminders(
         .iter()
         .filter(|r| !r.dismissed && !r.fired)
         .count();
-    ui.label(
-        RichText::new(format!("{pending} pending"))
-            .color(theme.muted),
-    );
+    ui.label(RichText::new(format!("{pending} pending")).color(theme.muted));
     keybind_footer(ui, "Esc closes", theme);
 }

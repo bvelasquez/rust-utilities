@@ -77,9 +77,7 @@ pub fn reply_composer_target_from_bubble(b: &Bubble) -> ReplyComposerTarget {
         author_label: if b.is_from_me {
             "You".into()
         } else {
-            b.sender_label
-                .clone()
-                .unwrap_or_else(|| "Unknown".into())
+            b.sender_label.clone().unwrap_or_else(|| "Unknown".into())
         },
         snippet: truncate_one_line(&body, SNIPPET_MAX),
     }
@@ -87,10 +85,7 @@ pub fn reply_composer_target_from_bubble(b: &Bubble) -> ReplyComposerTarget {
 
 pub fn reply_composer_target_from_message(msg: &Message) -> ReplyComposerTarget {
     ReplyComposerTarget {
-        message_guid: msg
-            .client_id
-            .clone()
-            .unwrap_or_else(|| msg.guid.clone()),
+        message_guid: msg.client_id.clone().unwrap_or_else(|| msg.guid.clone()),
         author_label: if msg.is_from_me {
             "You".into()
         } else {
@@ -108,9 +103,10 @@ pub fn resolve_reply_composer_target(
     messages: &[Message],
     pending: &[PendingMessage],
 ) -> Option<ReplyComposerTarget> {
-    if let Some(m) = messages.iter().find(|m| {
-        m.guid == bubble_key || m.client_id.as_deref() == Some(bubble_key)
-    }) {
+    if let Some(m) = messages
+        .iter()
+        .find(|m| m.guid == bubble_key || m.client_id.as_deref() == Some(bubble_key))
+    {
         return Some(reply_composer_target_from_message(m));
     }
     let p = pending.iter().find(|p| p.client_id == bubble_key)?;
@@ -153,6 +149,7 @@ mod tests {
     use super::*;
     use tm_proto::model::{DeliveryState, MessageKind};
 
+    #[allow(dead_code)]
     fn msg(text: &str, from_me: bool) -> Message {
         Message {
             guid: "g1".into(),

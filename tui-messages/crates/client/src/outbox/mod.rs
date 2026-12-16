@@ -44,7 +44,12 @@ impl Outbox {
         self.send_at(target, text, None)
     }
 
-    pub fn send_at(&self, target: SendTarget, text: &str, send_at_ms: Option<i64>) -> Result<String> {
+    pub fn send_at(
+        &self,
+        target: SendTarget,
+        text: &str,
+        send_at_ms: Option<i64>,
+    ) -> Result<String> {
         let client_id = uuid::Uuid::new_v4().to_string();
         let created_ms = now_ms();
         let (chat_guid, to_handle) = match &target {
@@ -149,13 +154,7 @@ impl Outbox {
         let backoff = self.backoff_secs.clone();
         tokio::spawn(async move {
             if let Err(e) = post_with_retry(
-                &client,
-                &cache,
-                &client_id,
-                target,
-                &text,
-                send_at_ms,
-                &backoff,
+                &client, &cache, &client_id, target, &text, send_at_ms, &backoff,
             )
             .await
             {

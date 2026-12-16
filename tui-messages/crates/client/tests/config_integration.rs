@@ -78,9 +78,11 @@ fn needs_you_prefs_roundtrip() {
     std::env::remove_var("TM_SERVER");
     std::env::remove_var("TM_TOKEN");
 
-    let mut needs = tm_client::NeedsYouConfig::default();
-    needs.show_cold = true;
-    needs.max_age_days = 7;
+    let mut needs = tm_client::NeedsYouConfig {
+        show_cold: true,
+        max_age_days: 7,
+        ..Default::default()
+    };
     needs.upsert_dismissal(tm_client::NeedsYouDismissal {
         guid: "chat-1".into(),
         mode: tm_client::NeedsYouDismissMode::Snooze,

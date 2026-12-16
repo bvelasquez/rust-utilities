@@ -1,7 +1,11 @@
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "tm", about = "TUI client for tmd iMessage sync")]
+#[command(
+    name = "tm",
+    about = "TUI client for tmd iMessage sync",
+    disable_help_subcommand = true
+)]
 pub struct Cli {
     #[arg(long, global = true, help = "Emit JSON on stdout")]
     pub json: bool,
@@ -119,9 +123,7 @@ pub enum SaveCmd {
         message_guid: Option<String>,
     },
     /// Remove a save by message guid.
-    Remove {
-        message_guid: String,
-    },
+    Remove { message_guid: String },
 }
 
 #[derive(Subcommand)]
@@ -136,13 +138,9 @@ pub enum TodoCmd {
         message_guid: Option<String>,
     },
     /// Toggle done on a todo id.
-    Done {
-        id: String,
-    },
+    Done { id: String },
     /// Remove a todo.
-    Remove {
-        id: String,
-    },
+    Remove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -166,9 +164,7 @@ pub enum RemindCmd {
     /// List due (not fired) reminders.
     Due,
     /// Dismiss by id.
-    Dismiss {
-        id: String,
-    },
+    Dismiss { id: String },
 }
 
 #[derive(Subcommand)]

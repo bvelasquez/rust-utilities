@@ -848,8 +848,14 @@ async fn execute_actions(
                 attachment_id,
                 message_guid,
             } => {
-                open_attachment_file(state, bridge, &attachment_id, message_guid.as_deref(), false)
-                    .await;
+                open_attachment_file(
+                    state,
+                    bridge,
+                    &attachment_id,
+                    message_guid.as_deref(),
+                    false,
+                )
+                .await;
             }
             Action::RevealAttachmentFile {
                 attachment_id,
@@ -1202,7 +1208,7 @@ fn build_key_context(state: &AppState, data: &DataSnapshot) -> KeyContext {
                         || s.chat_guid.to_ascii_lowercase().contains(&q)
                 })
                 .collect();
-            rows.sort_by(|a, b| b.saved_ms.cmp(&a.saved_ms));
+            rows.sort_by_key(|row| std::cmp::Reverse(row.saved_ms));
             rows.into_iter()
                 .map(|s| OverlayChoice {
                     chat_guid: Some(s.chat_guid.clone()),
@@ -1849,12 +1855,7 @@ fn copy_selected_context_note(state: &mut AppState) {
         return;
     };
     let notes = ai::load_context_notes(guid);
-    let idxs = ai::filter_fact_indices(
-        &notes,
-        filter,
-        |n| n.text.as_str(),
-        |n| n.when.as_deref(),
-    );
+    let idxs = ai::filter_fact_indices(&notes, filter, |n| n.text.as_str(), |n| n.when.as_deref());
     let Some(&orig) = idxs.get(*selected) else {
         state.toast = Some(("No note selected".into(), now_ms() + TOAST_MS));
         return;

@@ -65,9 +65,8 @@ pub fn next_local_hm_ms(hour: u32, minute: u32) -> i64 {
     use chrono::{Days, Local, NaiveTime};
     let now = Local::now();
     let today = now.date_naive();
-    let time = NaiveTime::from_hms_opt(hour, minute, 0).unwrap_or_else(|| {
-        NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default()
-    });
+    let time = NaiveTime::from_hms_opt(hour, minute, 0)
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(9, 0, 0).unwrap_or_default());
     let today_at = today.and_time(time);
     let candidate = if now.naive_local() < today_at {
         today_at
@@ -151,7 +150,11 @@ pub fn format_scheduled_toast(send_at_ms: i64) -> String {
     let when = Utc
         .timestamp_millis_opt(send_at_ms)
         .single()
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%a %b %d, %I:%M %p").to_string())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%a %b %d, %I:%M %p")
+                .to_string()
+        })
         .unwrap_or_else(|| send_at_ms.to_string());
     format!("Scheduled on server for {when}")
 }

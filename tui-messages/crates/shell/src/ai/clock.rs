@@ -114,7 +114,10 @@ mod tests {
         let now = 1_718_474_200_000i64;
         let sent = now - 45 * 60_000;
         let label = message_time_label(sent, now);
-        assert!(label.contains("ago") || label.contains("just now"), "{label}");
+        assert!(
+            label.contains("ago") || label.contains("just now"),
+            "{label}"
+        );
         assert!(label.contains(':'), "{label}");
     }
 

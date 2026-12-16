@@ -117,7 +117,7 @@ mod tests {
             updated_ms: 1,
         }];
         assert!(is_marked(&chat, &marks));
-        let rows = spam_contacts(&[chat.clone()], &marks);
+        let rows = spam_contacts(std::slice::from_ref(&chat), &marks);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "Alex");
         assert_eq!(rows[0].chat_guid.as_deref(), Some("any;-;+15551234567"));

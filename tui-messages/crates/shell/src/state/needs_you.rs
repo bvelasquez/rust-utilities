@@ -155,7 +155,7 @@ where
                 }
                 BallIn::TheirCourt
                     if matches!(p.cadence, CadenceRead::Dropped | CadenceRead::Distance)
-                        || matches!(p.pace, PaceHint::CanWait) && age_ms > 36 * 3600_000 =>
+                        || matches!(p.pace, PaceHint::CanWait) && age_ms > 36 * 3_600_000 =>
                 {
                     // You spoke; thread may need a nudge or was left hanging.
                     promised.push(NeedsYouItem {
@@ -206,7 +206,7 @@ where
                 });
                 continue;
             }
-            if last_from_me && age_ms > 48 * 3600_000 {
+            if last_from_me && age_ms > 48 * 3_600_000 {
                 cold.push(NeedsYouItem {
                     kind: NeedsYouKind::GoingCold,
                     chat_guid: chat.guid.clone(),
@@ -497,7 +497,7 @@ mod tests {
             activity_ms: waiting.last_activity_ms,
         });
         let idx2 = index_needs_you(
-            &[waiting.clone()],
+            std::slice::from_ref(&waiting),
             &[],
             now,
             |_| Vec::new(),
@@ -522,7 +522,14 @@ mod tests {
             mode: tm_client::NeedsYouDismissMode::Ignore,
             activity_ms: c.last_activity_ms,
         });
-        let idx = index_needs_you(&[c.clone()], &[], now, |_| Vec::new(), &prefs, false);
+        let idx = index_needs_you(
+            std::slice::from_ref(&c),
+            &[],
+            now,
+            |_| Vec::new(),
+            &prefs,
+            false,
+        );
         assert!(idx.visible.is_empty());
         let shown = index_needs_you(&[c], &[], now, |_| Vec::new(), &prefs, true);
         assert_eq!(shown.visible.len(), 1);

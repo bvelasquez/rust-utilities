@@ -213,13 +213,22 @@ pub fn open_or_reseed(
     let window = take_window(messages, message_window);
     let fp = message_fingerprint_for(chat_guid, &window);
     if let Some(cached) = load_coach(chat_guid) {
-        if cached.mode == mode_to_str(mode) && cached.seed_fingerprint == fp && !cached.turns.is_empty()
+        if cached.mode == mode_to_str(mode)
+            && cached.seed_fingerprint == fp
+            && !cached.turns.is_empty()
         {
             session.apply_transcript(&cached);
             return;
         }
     }
-    let seed = build_coach_seed(mode, chat_title, chat_guid, reading, messages, message_window);
+    let seed = build_coach_seed(
+        mode,
+        chat_title,
+        chat_guid,
+        reading,
+        messages,
+        message_window,
+    );
     let ts = now_ms();
     let turns = vec![
         CoachTurn {

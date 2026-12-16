@@ -104,10 +104,20 @@ mod tests {
         let mut s = AiRefreshScheduler::default();
         let t0 = Instant::now();
         s.request_auto("c1".into(), t0, Duration::from_millis(4_000));
-        s.request_auto("c1".into(), t0 + Duration::from_millis(500), Duration::from_millis(4_000));
-        s.request_auto("c1".into(), t0 + Duration::from_millis(1_000), Duration::from_millis(4_000));
+        s.request_auto(
+            "c1".into(),
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(4_000),
+        );
+        s.request_auto(
+            "c1".into(),
+            t0 + Duration::from_millis(1_000),
+            Duration::from_millis(4_000),
+        );
 
-        assert!(s.poll(t0 + Duration::from_millis(3_000), Duration::from_secs(20)).is_none());
+        assert!(s
+            .poll(t0 + Duration::from_millis(3_000), Duration::from_secs(20))
+            .is_none());
         let ready = s
             .poll(t0 + Duration::from_millis(5_100), Duration::from_secs(20))
             .expect("after settle");
@@ -120,7 +130,11 @@ mod tests {
         let mut s = AiRefreshScheduler::default();
         let t0 = Instant::now();
         s.mark_success(t0);
-        s.request_auto("c1".into(), t0 + Duration::from_secs(1), Duration::from_millis(100));
+        s.request_auto(
+            "c1".into(),
+            t0 + Duration::from_secs(1),
+            Duration::from_millis(100),
+        );
 
         // Settled, but only 1.1s since last success (min 20s).
         assert!(s
@@ -138,7 +152,11 @@ mod tests {
         let mut s = AiRefreshScheduler::default();
         let t0 = Instant::now();
         s.mark_success(t0);
-        s.request_manual("c1".into(), t0 + Duration::from_millis(50), Duration::from_millis(300));
+        s.request_manual(
+            "c1".into(),
+            t0 + Duration::from_millis(50),
+            Duration::from_millis(300),
+        );
 
         let ready = s
             .poll(t0 + Duration::from_millis(400), Duration::from_secs(20))
@@ -151,7 +169,11 @@ mod tests {
         let mut s = AiRefreshScheduler::default();
         let t0 = Instant::now();
         s.request_auto("c1".into(), t0, Duration::from_secs(4));
-        s.request_manual("c1".into(), t0 + Duration::from_millis(10), Duration::from_millis(300));
+        s.request_manual(
+            "c1".into(),
+            t0 + Duration::from_millis(10),
+            Duration::from_millis(300),
+        );
         let ready = s
             .poll(t0 + Duration::from_millis(400), Duration::from_secs(20))
             .expect("manual wins");

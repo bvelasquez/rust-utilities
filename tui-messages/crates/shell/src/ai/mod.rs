@@ -410,7 +410,9 @@ pub fn migrate_all_them_facts_into_dossier(now_ms: i64) -> std::io::Result<usize
 
 /// Re-run stronger dedupe across Me + all Them stores.
 /// Returns `((me_before, me_after), (them_files, them_before, them_after))`.
-pub fn compact_all_dossiers() -> std::io::Result<((usize, usize), (usize, usize, usize))> {
+pub type CompactDossierCounts = ((usize, usize), (usize, usize, usize));
+
+pub fn compact_all_dossiers() -> std::io::Result<CompactDossierCounts> {
     let me = compact_dossier_store()?;
     let them = compact_all_chat_facts()?;
     Ok((me, them))
@@ -705,11 +707,11 @@ mod tests {
 
     #[test]
     fn separate_keeps_me_and_them_apart() {
-        let them_in = vec![AiFact {
+        let them_in = [AiFact {
             text: "Loves hiking on weekends".into(),
             category: None,
         }];
-        let me_in = vec![AiFact {
+        let me_in = [AiFact {
             text: "I work remotely".into(),
             category: Some("work".into()),
         }];

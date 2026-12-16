@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use tokio::process::Command;
+#[cfg(target_os = "macos")]
 use tokio::time;
 
 use super::{SendError, SendTarget};
@@ -47,9 +49,12 @@ pub const SEND_FILE_TO_BUDDY: &str = r#"on run {handleId, filePath}
 	return "ok"
 end run"#;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const LAUNCH_WAIT: Duration = Duration::from_secs(5);
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const NO_IMESSAGE_FOR_NUMBER: &str =
     "no iMessage account for this number (SMS/RCS fallback is not supported in v1)";
 
@@ -75,6 +80,7 @@ pub(crate) fn osascript_argv(script: &str, args: &[String]) -> Vec<String> {
     argv
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn classify_osascript_failure(
     code: Option<i32>,
     stderr: &str,
@@ -106,6 +112,7 @@ pub(crate) fn classify_osascript_failure(
     SendError::Other(sanitize_osascript_stderr(stderr))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn buddy_send_no_imessage(target: &SendTarget, stderr: &str) -> bool {
     let SendTarget::Handle(handle) = target else {
         return false;
@@ -117,6 +124,7 @@ fn buddy_send_no_imessage(target: &SendTarget, stderr: &str) -> bool {
     lower.contains("can't get buddy") || lower.contains("not found")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn looks_like_phone(handle: &str) -> bool {
     if handle.contains('@') {
         return false;
@@ -125,6 +133,7 @@ fn looks_like_phone(handle: &str) -> bool {
     trimmed.starts_with('+') || trimmed.chars().any(|c| c.is_ascii_digit())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn sanitize_osascript_stderr(stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.is_empty() {
@@ -138,6 +147,7 @@ pub(crate) fn sanitize_osascript_stderr(stderr: &str) -> String {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;

@@ -381,11 +381,8 @@ impl GuiApp {
         if self.state.ai_request_pending {
             self.state.ai_request_pending = false;
             if let Some(guid) = self.state.open_chat_guid.clone() {
-                self.ai_refresh.request_manual(
-                    guid,
-                    Instant::now(),
-                    tm_shell::ai::MANUAL_DEBOUNCE,
-                );
+                self.ai_refresh
+                    .request_manual(guid, Instant::now(), tm_shell::ai::MANUAL_DEBOUNCE);
             }
         }
         let min_interval = self
@@ -506,9 +503,7 @@ impl GuiApp {
                 ));
                 ui.expand_to_include_rect(ui.max_rect());
             });
-        if let Some(w) =
-            crate::persist::dragged_outer_width(ctx, panel_left, min_side, max_side)
-        {
+        if let Some(w) = crate::persist::dragged_outer_width(ctx, panel_left, min_side, max_side) {
             self.layout.side_width = w;
         }
         crate::persist::store_side_panel_width(ctx, self.layout.side_width);
@@ -641,10 +636,7 @@ impl GuiApp {
                 });
                 return;
             }
-            if input.modifiers.shift
-                && input.modifiers.command
-                && input.key_pressed(egui::Key::A)
-            {
+            if input.modifiers.shift && input.modifiers.command && input.key_pressed(egui::Key::A) {
                 actions.push(Action::OpenAiCoach);
                 return;
             }
@@ -667,7 +659,9 @@ impl GuiApp {
             }
             if input.modifiers.shift && input.key_pressed(egui::Key::C) {
                 if self.state.open_chat_guid.is_none() {
-                    actions.push(Action::ShowToast("Open a chat to edit context notes".into()));
+                    actions.push(Action::ShowToast(
+                        "Open a chat to edit context notes".into(),
+                    ));
                 } else {
                     self.state.overlay = Some(OverlayState::ContextNotes {
                         selected: 0,
@@ -819,9 +813,7 @@ impl GuiApp {
             if self.state.focus == Focus::Thread && input.key_pressed(egui::Key::T) {
                 let snap = self.build_snapshot();
                 if let Some(guid) = tm_shell::state::selected_bubble_key(&self.state, &snap) {
-                    actions.push(Action::SetReplyTarget {
-                        message_guid: guid,
-                    });
+                    actions.push(Action::SetReplyTarget { message_guid: guid });
                 }
                 return;
             }
@@ -944,7 +936,8 @@ impl GuiApp {
                 } else if up {
                     next = selected.saturating_sub(1);
                 }
-                if let Some(OverlayState::ContextNotes { selected, .. }) = self.state.overlay.as_mut()
+                if let Some(OverlayState::ContextNotes { selected, .. }) =
+                    self.state.overlay.as_mut()
                 {
                     *selected = next;
                 }
@@ -1184,12 +1177,7 @@ impl GuiApp {
                 }
                 Action::OpenAttachment => {
                     if let Some((id, guid, _)) = self.selected_attachment() {
-                        self.spawn_attachment_file_op(
-                            AttachmentFileOp::Open,
-                            id,
-                            Some(guid),
-                            None,
-                        );
+                        self.spawn_attachment_file_op(AttachmentFileOp::Open, id, Some(guid), None);
                     } else {
                         self.toast("No attachment on the selected message");
                     }
@@ -1574,9 +1562,7 @@ impl GuiApp {
                     }
                 }
                 Action::PersistMessageReminders => {
-                    if let Err(e) =
-                        tm_shell::state::save_reminders(&self.state.message_reminders)
-                    {
+                    if let Err(e) = tm_shell::state::save_reminders(&self.state.message_reminders) {
                         self.toast(format!("reminders write failed: {e}"));
                     }
                 }
@@ -1835,8 +1821,10 @@ impl GuiApp {
             return None;
         };
         let msgs = guard.messages(chat, 200, None).ok()?;
-        let msg =
-            tm_shell::state::message_saves::selected_message_rev(&msgs, self.state.thread_sel_from_bottom)?;
+        let msg = tm_shell::state::message_saves::selected_message_rev(
+            &msgs,
+            self.state.thread_sel_from_bottom,
+        )?;
         let att = msg.attachments.first()?;
         Some((att.id.clone(), msg.guid.clone(), att.name.clone()))
     }
@@ -2122,18 +2110,18 @@ impl GuiApp {
             }
         };
         let msgs = self.open_chat_messages(200).unwrap_or_default();
-        let (message_guid, text) =
-            if let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
+        let (message_guid, text) = if let Some(sel) =
+            tm_shell::state::message_saves::selected_message_rev(
                 &msgs,
                 self.state.thread_sel_from_bottom,
             ) {
-                (
-                    Some(sel.guid.clone()),
-                    tm_shell::state::snippet_from_message(sel),
-                )
-            } else {
-                (None, format!("Follow up in {chat_guid}"))
-            };
+            (
+                Some(sel.guid.clone()),
+                tm_shell::state::snippet_from_message(sel),
+            )
+        } else {
+            (None, format!("Follow up in {chat_guid}"))
+        };
         let now = crate::time::now_ms();
         let id = tm_shell::state::new_todo_id(now, self.state.message_todos.len());
         self.state.message_todos.push(tm_shell::state::MessageTodo {
@@ -2165,30 +2153,32 @@ impl GuiApp {
             }
         };
         let msgs = self.open_chat_messages(200).unwrap_or_default();
-        let (message_guid, text) =
-            if let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
+        let (message_guid, text) = if let Some(sel) =
+            tm_shell::state::message_saves::selected_message_rev(
                 &msgs,
                 self.state.thread_sel_from_bottom,
             ) {
-                (
-                    Some(sel.guid.clone()),
-                    tm_shell::state::snippet_from_message(sel),
-                )
-            } else {
-                (None, "Reminder".into())
-            };
+            (
+                Some(sel.guid.clone()),
+                tm_shell::state::snippet_from_message(sel),
+            )
+        } else {
+            (None, "Reminder".into())
+        };
         let now = crate::time::now_ms();
         let at = tm_shell::state::remind_at_for_preset(preset, now);
         let id = tm_shell::state::new_reminder_id(now, self.state.message_reminders.len());
-        self.state.message_reminders.push(tm_shell::state::Reminder {
-            id,
-            message_guid,
-            chat_guid,
-            text,
-            remind_at_ms: at,
-            fired: false,
-            dismissed: false,
-        });
+        self.state
+            .message_reminders
+            .push(tm_shell::state::Reminder {
+                id,
+                message_guid,
+                chat_guid,
+                text,
+                remind_at_ms: at,
+                fired: false,
+                dismissed: false,
+            });
         let _ = tm_shell::state::save_reminders(&self.state.message_reminders);
         self.toast(format!(
             "Reminder set {}",
@@ -2432,7 +2422,8 @@ impl GuiApp {
                     |n| n.when.as_deref(),
                 )
                 .len();
-                if let Some(OverlayState::ContextNotes { selected, .. }) = self.state.overlay.as_mut()
+                if let Some(OverlayState::ContextNotes { selected, .. }) =
+                    self.state.overlay.as_mut()
                 {
                     *selected = (*selected).min(n.saturating_sub(1));
                 }
@@ -3027,7 +3018,11 @@ impl GuiApp {
     }
 
     fn clear_ai_coach(&mut self) {
-        let Some(guid) = self.state.open_chat_guid.clone().or(self.state.ai.coach.chat_guid.clone())
+        let Some(guid) =
+            self.state
+                .open_chat_guid
+                .clone()
+                .or(self.state.ai.coach.chat_guid.clone())
         else {
             self.toast("Open a chat first");
             return;
@@ -3042,12 +3037,24 @@ impl GuiApp {
     }
 
     fn save_coach_as_context(&mut self) {
-        let Some(guid) = self.state.ai.coach.chat_guid.clone().or(self.state.open_chat_guid.clone())
+        let Some(guid) = self
+            .state
+            .ai
+            .coach
+            .chat_guid
+            .clone()
+            .or(self.state.open_chat_guid.clone())
         else {
             self.toast("Open a chat first");
             return;
         };
-        let Some(text) = self.state.ai.coach.last_assistant_text().map(str::to_string) else {
+        let Some(text) = self
+            .state
+            .ai
+            .coach
+            .last_assistant_text()
+            .map(str::to_string)
+        else {
             self.toast("No coach reply to save yet");
             return;
         };

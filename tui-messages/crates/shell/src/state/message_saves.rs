@@ -72,10 +72,7 @@ pub fn truncate_snippet(s: &str, max_chars: usize) -> String {
 }
 
 pub fn saves_for_chat<'a>(saves: &'a [SaveRecord], chat_guid: &str) -> Vec<&'a SaveRecord> {
-    saves
-        .iter()
-        .filter(|s| s.chat_guid == chat_guid)
-        .collect()
+    saves.iter().filter(|s| s.chat_guid == chat_guid).collect()
 }
 
 pub fn is_message_saved(saves: &[SaveRecord], message_guid: &str) -> bool {
@@ -113,16 +110,13 @@ pub fn toggle_save(
     }
 }
 
-pub fn toggle_pin(saves: &mut Vec<SaveRecord>, message_guid: &str) -> Option<bool> {
+pub fn toggle_pin(saves: &mut [SaveRecord], message_guid: &str) -> Option<bool> {
     let rec = saves.iter_mut().find(|s| s.message_guid == message_guid)?;
     rec.pinned_in_chat = !rec.pinned_in_chat;
     Some(rec.pinned_in_chat)
 }
 
-pub fn selected_message_rev<'a>(
-    messages: &'a [Message],
-    sel_from_bottom: usize,
-) -> Option<&'a Message> {
+pub fn selected_message_rev(messages: &[Message], sel_from_bottom: usize) -> Option<&Message> {
     if messages.is_empty() {
         return None;
     }

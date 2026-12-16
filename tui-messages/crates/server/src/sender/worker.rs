@@ -117,12 +117,7 @@ async fn process_client_id(
                 wait_ms = send_at - now,
                 "defer send until scheduled time"
             );
-            spawn_send_at_wake(
-                Arc::clone(&store),
-                wake_tx,
-                item.client_id.clone(),
-                send_at,
-            );
+            spawn_send_at_wake(Arc::clone(&store), wake_tx, item.client_id.clone(), send_at);
             return;
         }
     }
@@ -273,28 +268,6 @@ fn handle_from_direct_chat_guid(guid: &str) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-mod guid_parse_tests {
-    use super::handle_from_direct_chat_guid;
-
-    #[test]
-    fn parses_modern_direct_guid() {
-        assert_eq!(
-            handle_from_direct_chat_guid("any;-;+15551234567").as_deref(),
-            Some("+15551234567")
-        );
-        assert_eq!(
-            handle_from_direct_chat_guid("any;-;alice@example.com").as_deref(),
-            Some("alice@example.com")
-        );
-    }
-
-    #[test]
-    fn ignores_group_guid() {
-        assert_eq!(handle_from_direct_chat_guid("any;+;chat123456"), None);
-    }
-}
-
 async fn resolve_target(store: &Arc<dyn Store>, item: &tm_proto::OutboxItem) -> Option<SendTarget> {
     if let Some(guid) = item.chat_guid.as_deref() {
         return Some(SendTarget::Chat(guid.to_string()));
@@ -330,28 +303,29 @@ fn spawn_send_at_wake(
             tokio::time::sleep(Duration::from_millis(sleep_ms.max(1))).await;
             let store_check = Arc::clone(&store);
             let id = client_id.clone();
-            let still_waiting = match tokio::task::spawn_blocking(move || store_check.outbox_get(&id))
-                .await
-            {
-                Ok(Ok(Some(item))) => {
-                    item.state == OutboxState::Queued && item.send_at_ms == Some(send_at_ms)
-                }
-                _ => false,
-            };
+            let still_waiting =
+                match tokio::task::spawn_blocking(move || store_check.outbox_get(&id)).await {
+                    Ok(Ok(Some(item))) => {
+                        item.state == OutboxState::Queued && item.send_at_ms == Some(send_at_ms)
+                    }
+                    _ => false,
+                };
             if !still_waiting {
                 return;
             }
         }
         let store_check = Arc::clone(&store);
         let id = client_id.clone();
-        let should_wake = match tokio::task::spawn_blocking(move || store_check.outbox_get(&id)).await
-        {
-            Ok(Ok(Some(item))) => {
-                item.state == OutboxState::Queued
-                    && item.send_at_ms.is_some_and(|at| at <= Utc::now().timestamp_millis())
-            }
-            _ => false,
-        };
+        let should_wake =
+            match tokio::task::spawn_blocking(move || store_check.outbox_get(&id)).await {
+                Ok(Ok(Some(item))) => {
+                    item.state == OutboxState::Queued
+                        && item
+                            .send_at_ms
+                            .is_some_and(|at| at <= Utc::now().timestamp_millis())
+                }
+                _ => false,
+            };
         if should_wake {
             let id = client_id.clone();
             if wake_tx.send(client_id).is_err() {
@@ -369,4 +343,26 @@ async fn fail_item(store: &Arc<dyn Store>, client_id: &str, message: &str) {
         store_fail.outbox_set_state(&id, OutboxState::Failed, None, Some(&msg))
     })
     .await;
+}
+
+#[cfg(test)]
+mod guid_parse_tests {
+    use super::handle_from_direct_chat_guid;
+
+    #[test]
+    fn parses_modern_direct_guid() {
+        assert_eq!(
+            handle_from_direct_chat_guid("any;-;+15551234567").as_deref(),
+            Some("+15551234567")
+        );
+        assert_eq!(
+            handle_from_direct_chat_guid("any;-;alice@example.com").as_deref(),
+            Some("alice@example.com")
+        );
+    }
+
+    #[test]
+    fn ignores_group_guid() {
+        assert_eq!(handle_from_direct_chat_guid("any;+;chat123456"), None);
+    }
 }

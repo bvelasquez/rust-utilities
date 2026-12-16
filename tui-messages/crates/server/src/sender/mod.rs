@@ -102,13 +102,13 @@ impl Sender for AppleScriptSender {
     fn send<'a>(&'a self, target: &'a SendTarget, text: &'a str) -> SendFuture<'a> {
         let (script, args) = applescript::script_args(target, text);
         Box::pin(async move {
-            if !cfg!(target_os = "macos") {
-                return Err(SendError::Other("sending requires macOS".into()));
-            }
             if text.contains('\0') {
                 return Err(SendError::Other(
                     "message text must not contain NUL bytes".into(),
                 ));
+            }
+            if !cfg!(target_os = "macos") {
+                return Err(SendError::Other("sending requires macOS".into()));
             }
             applescript::run_applescript_send(script, &args, target).await
         })
@@ -484,9 +484,13 @@ mod tests {
 
         let out = store.outbox_get("f1").unwrap().unwrap();
         assert_eq!(out.state, OutboxState::Failed);
-        assert_eq!(
-            out.error.as_deref(),
-            Some(SendError::NotAuthorized.user_message().as_str())
+        let expected = SendError::NotAuthorized.user_message();
+        assert!(
+            out.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(&expected)),
+            "{:?}",
+            out.error
         );
     }
 

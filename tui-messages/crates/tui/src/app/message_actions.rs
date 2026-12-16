@@ -1,9 +1,9 @@
 //! Saves / todos / reminders actions for the TUI.
 
 use tm_shell::state::{
-    new_reminder_id, new_todo_id, remind_at_for_preset, save_reminders,
-    save_saves, save_todos, snippet_from_message, toggle_pin as flip_pin,
-    toggle_save as flip_save, toggle_todo as flip_todo, MessageTodo, Reminder, ReminderPreset,
+    new_reminder_id, new_todo_id, remind_at_for_preset, save_reminders, save_saves, save_todos,
+    snippet_from_message, toggle_pin as flip_pin, toggle_save as flip_save,
+    toggle_todo as flip_todo, MessageTodo, Reminder, ReminderPreset,
 };
 use tm_shell::sync_bridge::Bridge;
 use tm_shell::AppState;
@@ -79,7 +79,10 @@ pub fn toggle_pin(state: &mut AppState, bridge: &Bridge) {
         return;
     };
     if !tm_shell::state::is_message_saved(&state.message_saves, &sel.guid) {
-        state.toast = Some(("Save the message before pinning".into(), now_ms() + TOAST_MS));
+        state.toast = Some((
+            "Save the message before pinning".into(),
+            now_ms() + TOAST_MS,
+        ));
         return;
     }
     let Some(on) = flip_pin(&mut state.message_saves, &sel.guid) else {
@@ -101,18 +104,13 @@ pub fn add_todo(state: &mut AppState, bridge: &Bridge) {
         }
     };
     let msgs = open_messages(state, bridge).unwrap_or_default();
-    let (message_guid, text) =
-        if let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
-            &msgs,
-            state.thread_sel_from_bottom,
-        ) {
-            (
-                Some(sel.guid.clone()),
-                snippet_from_message(sel),
-            )
-        } else {
-            (None, format!("Follow up in {chat_guid}"))
-        };
+    let (message_guid, text) = if let Some(sel) =
+        tm_shell::state::message_saves::selected_message_rev(&msgs, state.thread_sel_from_bottom)
+    {
+        (Some(sel.guid.clone()), snippet_from_message(sel))
+    } else {
+        (None, format!("Follow up in {chat_guid}"))
+    };
     let now = now_ms();
     let id = new_todo_id(now, state.message_todos.len());
     state.message_todos.push(MessageTodo {
@@ -144,18 +142,13 @@ pub fn set_reminder(state: &mut AppState, bridge: &Bridge, preset: ReminderPrese
         }
     };
     let msgs = open_messages(state, bridge).unwrap_or_default();
-    let (message_guid, text) =
-        if let Some(sel) = tm_shell::state::message_saves::selected_message_rev(
-            &msgs,
-            state.thread_sel_from_bottom,
-        ) {
-            (
-                Some(sel.guid.clone()),
-                snippet_from_message(sel),
-            )
-        } else {
-            (None, "Reminder".into())
-        };
+    let (message_guid, text) = if let Some(sel) =
+        tm_shell::state::message_saves::selected_message_rev(&msgs, state.thread_sel_from_bottom)
+    {
+        (Some(sel.guid.clone()), snippet_from_message(sel))
+    } else {
+        (None, "Reminder".into())
+    };
     let now = now_ms();
     let at = remind_at_for_preset(preset, now);
     let id = new_reminder_id(now, state.message_reminders.len());

@@ -8,7 +8,9 @@ use tm_shell::state::{
 
 use crate::args::RemindCmd;
 
-use super::common::{connect, fail, fetch_all_chats, print_json, print_text, resolve_chat, CliError};
+use super::common::{
+    connect, fail, fetch_all_chats, print_json, print_text, resolve_chat, CliError,
+};
 
 pub async fn run(cmd: &RemindCmd, json: bool) -> anyhow::Result<()> {
     match exec(cmd).await {
@@ -46,9 +48,11 @@ async fn exec(cmd: &RemindCmd) -> Result<serde_json::Value, CliError> {
             let remind_at_ms = if let Some(ms) = at_ms {
                 *ms
             } else {
-                let p = preset.as_deref().map(parse_preset).transpose()?.unwrap_or(
-                    ReminderPreset::OneHour,
-                );
+                let p = preset
+                    .as_deref()
+                    .map(parse_preset)
+                    .transpose()?
+                    .unwrap_or(ReminderPreset::OneHour);
                 remind_at_for_preset(p, now_ms)
             };
             let mut reminders = load_reminders();
@@ -63,8 +67,7 @@ async fn exec(cmd: &RemindCmd) -> Result<serde_json::Value, CliError> {
                 dismissed: false,
             };
             reminders.push(reminder.clone());
-            save_reminders(&reminders)
-                .map_err(|e| CliError::error(format!("save failed: {e}")))?;
+            save_reminders(&reminders).map_err(|e| CliError::error(format!("save failed: {e}")))?;
             Ok(json!({ "reminder": reminder, "reminders": reminders }))
         }
         RemindCmd::Due => {

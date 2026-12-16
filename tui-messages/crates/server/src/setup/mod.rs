@@ -287,6 +287,8 @@ fn ensure_cli_shim(target: &Path) -> anyhow::Result<()> {
 }
 
 fn codesign_app_or_bin<R: CommandRunner>(runner: &R, bin: &Path, as_app: bool) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = as_app;
     #[cfg(target_os = "macos")]
     {
         if as_app {

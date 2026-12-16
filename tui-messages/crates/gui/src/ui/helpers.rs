@@ -195,8 +195,8 @@ pub fn more_menu(
     active: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let response = tool_button_colored(ui, "More ▾", theme.muted, theme, active)
-        .on_hover_text("More actions");
+    let response =
+        tool_button_colored(ui, "More ▾", theme.muted, theme, active).on_hover_text("More actions");
     let popup_id = ui.make_persistent_id(id);
     if response.clicked() {
         ui.memory_mut(|mem| mem.toggle_popup(popup_id));
