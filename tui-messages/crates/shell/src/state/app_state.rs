@@ -51,6 +51,8 @@ pub enum OverlayState {
     },
     /// Pre-send draft critique (Ctrl-G); content lives on `AppState.ai.draft_review`.
     DraftReview,
+    /// Multi-turn AI Coach about Brief / Feel (GUI primary).
+    AiCoach,
     /// Server-backed message search (Ctrl-F); hits live on `AppState.message_search`.
     MessageSearch,
     /// Shared-image album / library (Shift+P).

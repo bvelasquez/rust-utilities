@@ -9,8 +9,9 @@ use crate::config::AiConfig;
 use crate::error::{ClientError, Result};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Feel + brief can run long on reasoning models once max_tokens is uncapped.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Brief / Feel hard deadline. Keep in sync with shell `AI_LOADING_WATCHDOG`
+/// (watchdog is slightly longer so the HTTP error usually wins).
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiFact {
@@ -90,10 +91,34 @@ pub struct DraftCritique {
     pub rewrite: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
+/// One turn in an OpenAI-compatible chat/completions request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".into(),
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".into(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,7 +175,9 @@ impl AiClient {
                 CompletionOpts {
                     max_tokens: None,
                     temperature: 0.2,
-                    reasoning_effort: None,
+                    // Keep thinking short — uncapped reasoning was hanging the strip.
+                    reasoning_effort: Some("low"),
+                    json_object: true,
                 },
             )
             .await?;
@@ -160,7 +187,8 @@ impl AiClient {
     /// Interpretive feel/direction reading (slightly warmer sampling).
     ///
     /// No `max_tokens` cap — reasoning models burn budget on thinking and were
-    /// truncating the JSON mid-object (`EOF while parsing`).
+    /// truncating the JSON mid-object (`EOF while parsing`). `reasoning_effort`
+    /// low keeps wall-clock time bounded without starving the JSON body.
     pub async fn analyze_feel(&self, system_prompt: &str, user_prompt: &str) -> Result<ThreadFeel> {
         let content = self
             .chat_completion_json(
@@ -170,7 +198,8 @@ impl AiClient {
                 CompletionOpts {
                     max_tokens: None,
                     temperature: 0.45,
-                    reasoning_effort: None,
+                    reasoning_effort: Some("low"),
+                    json_object: true,
                 },
             )
             .await?;
@@ -193,10 +222,30 @@ impl AiClient {
                     max_tokens: Some(220),
                     temperature: 0.2,
                     reasoning_effort: Some("low"),
+                    json_object: true,
                 },
             )
             .await?;
         parse_draft_critique_json(&content)
+    }
+
+    /// Multi-turn prose completion (no JSON schema). Used by AI Coach follow-ups.
+    pub async fn chat_completion(
+        &self,
+        messages: &[ChatMessage],
+        temperature: f32,
+    ) -> Result<String> {
+        self.chat_completion_messages(
+            &self.model,
+            messages,
+            CompletionOpts {
+                max_tokens: None,
+                temperature,
+                reasoning_effort: None,
+                json_object: false,
+            },
+        )
+        .await
     }
 
     async fn chat_completion_json(
@@ -206,16 +255,39 @@ impl AiClient {
         user_prompt: &str,
         opts: CompletionOpts,
     ) -> Result<String> {
+        let messages = [
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt),
+        ];
+        self.chat_completion_messages(
+            model,
+            &messages,
+            CompletionOpts {
+                json_object: true,
+                ..opts
+            },
+        )
+        .await
+    }
+
+    async fn chat_completion_messages(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        opts: CompletionOpts,
+    ) -> Result<String> {
+        if messages.is_empty() {
+            return Err(ClientError::Decode("AI messages empty".into()));
+        }
         let url = format!("{}/chat/completions", self.base_url);
         let mut body = json!({
             "model": model,
             "temperature": opts.temperature,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                ChatMessage { role: "system".into(), content: system_prompt.into() },
-                ChatMessage { role: "user".into(), content: user_prompt.into() },
-            ],
+            "messages": messages,
         });
+        if opts.json_object {
+            body["response_format"] = json!({ "type": "json_object" });
+        }
         if let Some(max) = opts.max_tokens {
             body["max_tokens"] = json!(max);
         }
@@ -323,6 +395,7 @@ struct CompletionOpts {
     max_tokens: Option<u32>,
     temperature: f32,
     reasoning_effort: Option<&'static str>,
+    json_object: bool,
 }
 
 pub fn parse_feel_json(raw: &str) -> Result<ThreadFeel> {
@@ -705,6 +778,13 @@ fn map_reqwest(err: reqwest::Error) -> ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_message_roles() {
+        assert_eq!(ChatMessage::system("s").role, "system");
+        assert_eq!(ChatMessage::user("u").role, "user");
+        assert_eq!(ChatMessage::assistant("a").role, "assistant");
+    }
 
     #[test]
     fn parse_analysis_happy_path() {

@@ -30,6 +30,7 @@ Later ▾            schedule send (15m…Monday 9am)
 Shift+F            recipient (Them) facts for this chat
 Shift+D            Me dossier — your facts only (add / copy / delete)
 Shift+C            chat context notes for AI Brief / Feel (this thread)
+Ask / Ctrl+Shift+A AI Coach — multi-turn follow-up on Brief / Feel
 Shift+T / Tone     writing-voice profile (mined from typed sends)
 Shift+U / Needs You kinds + age + snooze; list glyphs ! … ~
 Shift+A            agent sends waiting for Approve
@@ -42,6 +43,7 @@ n / People btn     cycle noise filter (all / people / noise-only)
 [ ]                cycle Ready Replies · Ctrl/Cmd+Y use · Ctrl/Cmd+X discard
 a                  brief AI strip (analyze when turning on)
 e                  feel / direction reading
+Ask                coach chat about Brief / Feel (Ctrl+Shift+A)
 1–3                fill AI reply suggestion
 Ctrl-G             critique the draft
 Ctrl-K             quick switcher
@@ -72,6 +74,19 @@ pub fn show_overlays(
             draw_draft(ui, state, theme, &mut actions);
             keybind_footer(ui, "Apply writes the rewrite into the composer", theme);
         }),
+        OverlayState::AiCoach => {
+            let title = {
+                let mode = state.ai.coach.mode.label();
+                state
+                    .open_chat_guid
+                    .as_deref()
+                    .map(|_| format!("Coach · {mode}"))
+                    .unwrap_or_else(|| "Coach".into())
+            };
+            modal_card(ctx, &title, theme, |ui| {
+                draw_ai_coach(ui, state, theme, &mut actions);
+            })
+        }
         OverlayState::Facts { .. } => modal_card(ctx, "Them · recipient facts", theme, |ui| {
             draw_facts(ui, state, theme, &mut actions);
         }),
@@ -372,6 +387,154 @@ fn draw_message_search(
             });
     }
     keybind_footer(ui, "Enter / click opens · Esc closes", theme);
+}
+
+fn draw_ai_coach(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<Action>) {
+    if state.open_chat_guid.is_none() {
+        ui.label(
+            RichText::new("Open a chat first — Coach follows up on that thread's Brief or Feel.")
+                .color(theme.muted),
+        );
+        return;
+    }
+
+    egui::TopBottomPanel::bottom("coach_footer")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            keybind_footer(
+                ui,
+                "Ctrl+Enter sends · Clear resets · Save note feeds Brief/Feel · Esc closes",
+                theme,
+            );
+        });
+
+    egui::TopBottomPanel::bottom("coach_compose")
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show_inside(ui, |ui| {
+            ui.separator();
+            ui.add_space(4.0);
+            let loading = state.ai.coach.loading;
+            let draft = &mut state.ai.coach.draft;
+            let resp = ui.add(
+                TextEdit::multiline(draft)
+                    .id(egui::Id::new("ai-coach-draft"))
+                    .hint_text("Ask about this reading, push back, or add private context…")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2),
+            );
+            if !loading && !resp.has_focus() && state.ai.coach.turns.len() <= 2 {
+                resp.request_focus();
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let can_send = !loading && !state.ai.coach.draft.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        can_send,
+                        egui::Button::new(RichText::new("Send").strong().color(theme.accent_fg))
+                            .fill(theme.accent),
+                    )
+                    .clicked()
+                    || (can_send
+                        && resp.has_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter)
+                                && (i.modifiers.command || i.modifiers.ctrl)
+                        }))
+                {
+                    actions.push(Action::SendAiCoach);
+                }
+                if ui
+                    .add_enabled(
+                        !loading,
+                        egui::Button::new(RichText::new("Clear").color(theme.text))
+                            .fill(theme.surface),
+                    )
+                    .on_hover_text("Reset coach transcript for this chat")
+                    .clicked()
+                {
+                    actions.push(Action::ClearAiCoach);
+                }
+                let has_assistant = state.ai.coach.last_assistant_text().is_some();
+                if ui
+                    .add_enabled(
+                        has_assistant && !loading,
+                        egui::Button::new(RichText::new("Save as note").color(theme.text))
+                            .fill(theme.surface),
+                    )
+                    .on_hover_text("Save the last coach reply as a private context note")
+                    .clicked()
+                {
+                    actions.push(Action::SaveCoachAsContext);
+                }
+                if loading {
+                    ui.spinner();
+                    ui.label(RichText::new("Thinking…").color(theme.muted));
+                }
+            });
+            ui.add_space(4.0);
+        });
+
+    ui.label(
+        RichText::new(format!(
+            "Follow-up on the {} reading — advisory only. Save durable bits as context notes; re-run Brief/Feel to refresh the strip.",
+            state.ai.coach.mode.label()
+        ))
+        .size(12.5)
+        .color(theme.muted),
+    );
+    ui.add_space(6.0);
+
+    if let Some(err) = state.ai.coach.error.as_deref() {
+        ui.label(RichText::new(err).color(theme.err));
+        ui.add_space(4.0);
+    }
+
+    let turns: Vec<(bool, String)> = state
+        .ai
+        .coach
+        .turns
+        .iter()
+        .skip(2)
+        .filter(|t| t.role == "user" || t.role == "assistant")
+        .map(|t| (t.role == "user", t.content.clone()))
+        .collect();
+
+    if turns.is_empty() && !state.ai.coach.loading {
+        ui.label(
+            RichText::new(
+                "Ask anything about this reading — motives, timing, what to say, or context the texts omit.",
+            )
+            .color(theme.muted),
+        );
+        return;
+    }
+
+    ScrollArea::vertical()
+        .id_salt("ai-coach-turns")
+        .stick_to_bottom(true)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (is_user, text) in &turns {
+                let (label, fill) = if *is_user {
+                    ("You", theme.outgoing)
+                } else {
+                    ("Coach", theme.incoming)
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() * 0.92);
+                        ui.label(RichText::new(label).small().color(theme.muted));
+                        ui.label(RichText::new(text).color(theme.text));
+                    });
+                ui.add_space(8.0);
+            }
+        });
 }
 
 fn draw_draft(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {

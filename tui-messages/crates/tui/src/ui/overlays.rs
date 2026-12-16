@@ -44,6 +44,7 @@ pub fn draw_overlays(frame: &mut Frame, vm: &ViewModel, area: Rect, theme: &Them
         Overlay::Dossier(d) => draw_dossier(frame, popup, theme, d),
         Overlay::ContextNotes(c) => draw_context_notes(frame, popup, theme, c),
         Overlay::DraftReview(d) => draw_draft_review(frame, popup, theme, d),
+        Overlay::AiCoach(c) => draw_ai_coach(frame, popup, theme, c),
         Overlay::NeedsYou(n) => draw_needs_you(frame, popup, theme, n),
         Overlay::AgentPending(a) => draw_agent_pending(frame, popup, theme, a),
         Overlay::Tone(t) => draw_tone(frame, popup, theme, t),
@@ -228,6 +229,7 @@ Noise: f cycles All → Hide → Only (saved)
 AI: configure [ai] in ~/.config/tm/config.toml or TM_AI_API_KEY
 Facts: F opens extracted facts for the open chat (y to copy)
 Context: Shift+C private chat notes for Brief/Feel (edit in tm-gui)
+Coach: Ask / Ctrl+Shift+A in tm-gui (multi-turn on Brief/Feel)
 Draft: Ctrl-G reviews composer text; Enter applies rewrite";
     frame.render_widget(
         Paragraph::new(text)
@@ -456,6 +458,59 @@ fn draw_dossier(
         theme.style_muted().bg(theme.surface),
     )));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn draw_ai_coach(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    coach: &crate::viewmodel::AiCoachView,
+) {
+    let title = format!("Coach · {}", coach.mode_label);
+    let block = modal_block(&title, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!(" {}", coach.chat_title),
+        theme.style_muted().bg(theme.surface),
+    )));
+    lines.push(Line::from(Span::styled(
+        " AI Coach chat is in tm-gui — Ask button or Ctrl+Shift+A.",
+        theme.style_text().bg(theme.surface),
+    )));
+    if coach.loading {
+        lines.push(Line::from(Span::styled(
+            " Thinking…",
+            theme.style_muted().bg(theme.surface),
+        )));
+    }
+    if let Some(ref err) = coach.error {
+        lines.push(Line::from(Span::styled(
+            format!(" {err}"),
+            theme.style_err().bg(theme.surface),
+        )));
+    }
+    for turn in coach.turns.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+        let who = if turn.is_user { "You" } else { "Coach" };
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {who}: {}",
+                truncate_ellipsis(&turn.text, inner.width.saturating_sub(4))
+            ),
+            theme.style_text().bg(theme.surface),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        " Esc closes",
+        theme.style_muted().bg(theme.surface),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 fn draw_draft_review(

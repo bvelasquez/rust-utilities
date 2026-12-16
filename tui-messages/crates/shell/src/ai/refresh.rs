@@ -91,6 +91,9 @@ impl AiRefreshScheduler {
 pub const DEFAULT_AUTO_SETTLE: Duration = Duration::from_millis(4_000);
 pub const DEFAULT_AUTO_MIN_INTERVAL: Duration = Duration::from_millis(20_000);
 pub const MANUAL_DEBOUNCE: Duration = Duration::from_millis(300);
+/// UI watchdog: slightly above the HTTP Brief/Feel request timeout so a
+/// dropped/stale result cannot leave the strip spinner spinning forever.
+pub const AI_LOADING_WATCHDOG: Duration = Duration::from_secs(65);
 
 #[cfg(test)]
 mod tests {
@@ -153,5 +156,31 @@ mod tests {
             .poll(t0 + Duration::from_millis(400), Duration::from_secs(20))
             .expect("manual wins");
         assert_eq!(ready.kind, AiRefreshKind::Manual);
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::super::AiSession;
+    use std::time::Duration;
+
+    #[test]
+    fn watchdog_clears_stuck_loading() {
+        let mut ai = AiSession::default();
+        ai.begin_loading();
+        assert!(ai.loading);
+        // Force the clock into the past so the watchdog trips immediately.
+        ai.loading_started = Some(std::time::Instant::now() - Duration::from_secs(120));
+        assert!(ai.watchdog_loading(Duration::from_secs(65)));
+        assert!(!ai.loading);
+        assert!(ai.error.as_deref().is_some_and(|e| e.contains("timed out")));
+    }
+
+    #[test]
+    fn watchdog_ignores_fresh_loading() {
+        let mut ai = AiSession::default();
+        ai.begin_loading();
+        assert!(!ai.watchdog_loading(Duration::from_secs(65)));
+        assert!(ai.loading);
     }
 }

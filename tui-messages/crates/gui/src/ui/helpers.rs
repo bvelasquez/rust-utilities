@@ -185,6 +185,9 @@ pub fn tool_button_colored(
 
 /// Spill-over menu for secondary toolbar actions. `active` tints the trigger when
 /// something inside the menu is currently on (e.g. noise-marked).
+///
+/// Uses click-outside close + a scroll cap so long menus (Spam/Block near the
+/// bottom) stay reachable instead of clipping off the window.
 pub fn more_menu(
     ui: &mut Ui,
     id: impl std::hash::Hash,
@@ -202,20 +205,29 @@ pub fn more_menu(
         ui,
         popup_id,
         &response,
-        egui::popup::PopupCloseBehavior::CloseOnClick,
+        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
-            ui.set_min_width(168.0);
+            ui.set_min_width(176.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            add_contents(ui);
+            egui::ScrollArea::vertical()
+                .id_salt(("more-menu-scroll", popup_id))
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    add_contents(ui);
+                });
         },
     );
 }
 
-/// Plain menu row used inside [`more_menu`].
+/// Plain menu row used inside [`more_menu`]. Closes the popup when chosen.
 pub fn more_menu_item(ui: &mut Ui, label: &str) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(RichText::new(label).size(13.0))
             .frame(false)
-            .min_size(egui::vec2(156.0, 26.0)),
-    )
+            .min_size(egui::vec2(164.0, 26.0)),
+    );
+    if response.clicked() {
+        ui.memory_mut(|mem| mem.close_popup());
+    }
+    response
 }

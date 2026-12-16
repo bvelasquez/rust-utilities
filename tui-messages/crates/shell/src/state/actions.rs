@@ -65,6 +65,14 @@ pub enum Action {
     RequestAiAnalysis,
     /// Request feel/direction reading for the open chat (debounced externally).
     RequestAiFeel,
+    /// Open the AI Coach overlay for the current Brief/Feel reading.
+    OpenAiCoach,
+    /// Send the coach draft as a follow-up turn.
+    SendAiCoach,
+    /// Clear the coach transcript for the open chat.
+    ClearAiCoach,
+    /// Save the selected (or last) coach assistant reply as a private context note.
+    SaveCoachAsContext,
     /// Critique the current composer draft against the open thread.
     RequestDraftCritique,
     /// Apply the AI rewrite into the composer (from DraftReview overlay).

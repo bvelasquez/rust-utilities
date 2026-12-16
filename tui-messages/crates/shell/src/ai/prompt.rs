@@ -2,6 +2,7 @@
 
 use tm_proto::Message;
 
+use super::clock::{analysis_clock_block, message_time_label};
 use super::pace::{compute_thread_pace, format_reactions};
 
 pub const SYSTEM_PROMPT: &str = r#"You are a helpful assistant embedded in a terminal iMessage/SMS client.
@@ -25,7 +26,9 @@ What "summary" should be:
 - Chronological: earlier topics first, most recent last.
 - End with the current open question / what a reply might need to address (or that letting it settle is fine).
 
-Timing / cadence (use the provided Thread pacing block):
+Timing / cadence (use As of + message local times + Thread pacing block):
+- The "As of (local)" line is wall clock for this analysis — treat it as ground truth for "now", day of week, and time of day.
+- Message stamps are local absolute times plus age vs that instant (e.g. "Tue 9:40 AM · 15m ago"). Use them for tonight/morning/weekend judgment.
 - needs_reply: true if the latest open loop from Them expects a response (question, ask, plan, soft bid). False for soft closes, tapbacks-only, or pure FYI.
 - pace: exactly one of reply_soon | can_wait | let_settle | their_move | ok
 - Weight prior message cadence: normal pause (OK) vs dropped thread vs growing distance. Do not treat every silence as urgent.
@@ -33,7 +36,7 @@ Timing / cadence (use the provided Thread pacing block):
 - timing_note: one practical line (continue the conversation vs let it settle).
 
 Other rules:
-- Messages are oldest → newest with relative timestamps — keep that order in the commentary.
+- Messages are oldest → newest with local wall-clock timestamps — keep that order in the commentary.
 - suggested_replies: natural, short, ready to send (no quotes), matching the newest open thread. Use known Me-facts when they help voice/fit. When a Tone profile block is present, match that voice (length, formality, emoji, slang, warmth) and do not mention the profile. Empty if pace is let_settle/ok and no reply is needed.
 - facts: durable details about *Them only* (the other person): names, dates, prefs, numbers. Never put Me/user details here. Skip small talk. Shared plans may go here only if framed about them or the relationship from their side.
 - user_facts: durable details about *Me only* (local user / "Me:" lines): prefs, constraints, standing plans, identity. Never put their details here. Empty array if none.
@@ -75,14 +78,16 @@ What "suggested_replies" should be:
 - Short, ready to send, no quotes. Use Me-dossier voice when helpful. When a Tone profile block is present, match that voice.
 - If pace is let_settle or ok and no reply is owed, return an empty array (or one optional light reopen only if clearly useful).
 
-Timing / cadence (use the provided Thread pacing block):
+Timing / cadence (use As of + message local times + Thread pacing block):
+- The "As of (local)" line is wall clock for this analysis — day of week and time of day matter for feel (late-night texting, weekend plans, work hours).
+- Message stamps are local absolute times plus age vs that instant.
 - needs_reply: whether their last move expects a response.
 - pace: exactly one of reply_soon | can_wait | let_settle | their_move | ok
 - Compare current silence to this thread's typical gaps: normal pause (OK) vs dropped thread vs growing distance.
 - timing_note: action guidance — continue the conversation, wait their move, or let it settle.
 
 Other rules:
-- Messages are oldest → newest with relative timestamps.
+- Messages are oldest → newest with local wall-clock timestamps.
 - undercurrents: 0–4 items; only subtle patterns worth noticing.
 - user_facts: only about Me (never about Them); empty if none.
 - When Private chat context notes are present, treat them as reliable background for THIS thread. Hedge less on those points; still hedge on inferred feelings. Do not quote the notes as their words.
@@ -107,16 +112,18 @@ Rules:
 - rewrite: keep the user's intent and voice; fix problems; empty string if no change needed. When a Tone profile block is present, keep the rewrite in that voice and mention a mismatch in issues.
 - Do not invent personal facts. Do not refuse casual/slang tone unless it misfires for the thread.
 - When Private chat context notes are present, treat them as reliable background for THIS thread.
-- Use thread pacing/cadence: if the local read says let settle / ok and the draft reopens without need, mention it gently."#;
+- Use As of / pacing: if the local read says let settle / ok and the draft reopens without need, mention it gently."#;
 
 pub fn build_feel_user_prompt(chat_title: &str, messages: &[Message], now_ms: i64) -> String {
     let mut out = String::new();
     out.push_str("Chat: ");
     out.push_str(chat_title);
+    out.push('\n');
+    out.push_str(&analysis_clock_block(now_ms));
     out.push_str(
-        "\n\nMessages in chronological order (oldest → newest). Read for feel, direction, cadence, and possible meaning behind their words:\n",
+        "\nMessages in chronological order (oldest → newest). Each stamp is local wall clock + age vs As of. Read for feel, direction, cadence, and possible meaning behind their words:\n",
     );
-    append_ordered_messages(&mut out, messages);
+    append_ordered_messages(&mut out, messages, now_ms);
     out.push_str(&compute_thread_pace(messages, now_ms).prompt_block);
     out
 }
@@ -125,10 +132,12 @@ pub fn build_user_prompt(chat_title: &str, messages: &[Message], now_ms: i64) ->
     let mut out = String::new();
     out.push_str("Chat: ");
     out.push_str(chat_title);
+    out.push('\n');
+    out.push_str(&analysis_clock_block(now_ms));
     out.push_str(
-        "\n\nMessages in chronological order (oldest → newest). Comment in this same order; elaborate briefly on topics:\n",
+        "\nMessages in chronological order (oldest → newest). Each stamp is local wall clock + age vs As of. Comment in this same order; elaborate briefly on topics:\n",
     );
-    append_ordered_messages(&mut out, messages);
+    append_ordered_messages(&mut out, messages, now_ms);
     out.push_str(&compute_thread_pace(messages, now_ms).prompt_block);
     out
 }
@@ -142,8 +151,10 @@ pub fn build_draft_user_prompt(
     let mut out = String::new();
     out.push_str("Chat: ");
     out.push_str(chat_title);
-    out.push_str("\n\nRecent thread (oldest → newest):\n");
-    append_ordered_messages(&mut out, messages);
+    out.push('\n');
+    out.push_str(&analysis_clock_block(now_ms));
+    out.push_str("\nRecent thread (oldest → newest; local times + age vs As of):\n");
+    append_ordered_messages(&mut out, messages, now_ms);
     out.push_str(&compute_thread_pace(messages, now_ms).prompt_block);
     out.push_str("\nDraft reply to review:\n");
     out.push_str(draft.trim());
@@ -151,7 +162,7 @@ pub fn build_draft_user_prompt(
     out
 }
 
-fn append_ordered_messages(out: &mut String, messages: &[Message]) {
+fn append_ordered_messages(out: &mut String, messages: &[Message], now_ms: i64) {
     if messages.is_empty() {
         out.push_str("(no messages)\n");
         return;
@@ -160,7 +171,6 @@ fn append_ordered_messages(out: &mut String, messages: &[Message]) {
     let mut ordered: Vec<&Message> = messages.iter().collect();
     ordered.sort_by(|a, b| a.sent_ms.cmp(&b.sent_ms).then_with(|| a.guid.cmp(&b.guid)));
 
-    let newest_ms = ordered.last().map(|m| m.sent_ms).unwrap_or(0);
     for m in ordered {
         let who = if m.is_from_me {
             "Me".to_string()
@@ -175,7 +185,7 @@ fn append_ordered_messages(out: &mut String, messages: &[Message]) {
         if trimmed.is_empty() && m.reactions.is_empty() {
             continue;
         }
-        let when = relative_age_label(m.sent_ms, newest_ms);
+        let when = message_time_label(m.sent_ms, now_ms);
         let body = if trimmed.is_empty() {
             "(attachment/no text)".to_string()
         } else {
@@ -189,20 +199,6 @@ fn append_ordered_messages(out: &mut String, messages: &[Message]) {
                 "- [{when}] {who}: {body}  [reactions: {reacts}]\n"
             ));
         }
-    }
-}
-
-/// Compact age relative to the newest message in the window (not wall clock).
-fn relative_age_label(sent_ms: i64, newest_ms: i64) -> String {
-    if newest_ms <= 0 || sent_ms <= 0 {
-        return "?".into();
-    }
-    let delta = (newest_ms - sent_ms).max(0) / 1000;
-    match delta {
-        0..=59 => "now".into(),
-        60..=3599 => format!("{}m earlier", delta / 60),
-        3600..=86_399 => format!("{}h earlier", delta / 3600),
-        _ => format!("{}d earlier", delta / 86_400),
     }
 }
 
@@ -247,6 +243,8 @@ mod tests {
         assert!(p.contains("Alex:"));
         assert!(p.contains("Me:"));
         assert!(p.contains("Thread pacing"));
+        assert!(p.contains("As of (local):"));
+        assert!(p.contains("ago") || p.contains("just now"));
     }
 
     #[test]

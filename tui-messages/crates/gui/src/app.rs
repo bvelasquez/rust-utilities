@@ -28,6 +28,12 @@ enum Inbox {
     Image(ImageResultMsg),
     Search(SearchResultMsg),
     Toast(String),
+    /// Contact mark finished; hide the open thread when spam/blocked.
+    MarkDone {
+        handle: String,
+        status: tm_proto::MarkStatus,
+        result: Result<(), String>,
+    },
     AgentPending(Result<Vec<tm_proto::OutboxItem>, String>),
 }
 
@@ -54,6 +60,11 @@ enum AiKind {
     DraftCritique {
         generation: u64,
         result: Result<tm_client::DraftCritique, String>,
+    },
+    Coach {
+        generation: u64,
+        chat_guid: String,
+        result: Result<Vec<tm_shell::ai::CoachTurn>, String>,
     },
 }
 
@@ -287,6 +298,35 @@ impl GuiApp {
                     }
                 }
                 Inbox::Toast(msg) => self.toast(msg),
+                Inbox::MarkDone {
+                    handle,
+                    status,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        self.toast(tm_shell::state::marks::mark_toast(status));
+                        if matches!(
+                            status,
+                            tm_proto::MarkStatus::Spam | tm_proto::MarkStatus::Blocked
+                        ) {
+                            // Leave the thread so the inbox hide is obvious.
+                            if let Some(guid) = self.state.open_chat_guid.clone() {
+                                let chats = self.build_snapshot().chats;
+                                if tm_shell::state::marks::open_chat_handle(
+                                    &chats,
+                                    Some(guid.as_str()),
+                                )
+                                .as_deref()
+                                    == Some(handle.as_str())
+                                {
+                                    self.state.open_chat_guid = None;
+                                    self.state.focus = Focus::ChatList;
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => self.toast(format!("Mark failed: {err}")),
+                },
             }
         }
     }
@@ -333,6 +373,11 @@ impl GuiApp {
     }
 
     fn tick_ai(&mut self) {
+        // Belt-and-suspenders: clear spinner if the AI task never reports back.
+        let _ = self
+            .state
+            .ai
+            .watchdog_loading(tm_shell::ai::AI_LOADING_WATCHDOG);
         if self.state.ai_request_pending {
             self.state.ai_request_pending = false;
             if let Some(guid) = self.state.open_chat_guid.clone() {
@@ -350,9 +395,10 @@ impl GuiApp {
             .map(|ai| Duration::from_millis(ai.auto_refresh_min_interval_ms))
             .unwrap_or(tm_shell::ai::DEFAULT_AUTO_MIN_INTERVAL);
         if let Some(ready) = self.ai_refresh.poll(Instant::now(), min_interval) {
+            let force = ready.kind == tm_shell::ai::AiRefreshKind::Manual;
             match self.state.ai.strip_mode {
-                tm_shell::ai::AiStripMode::Brief => self.spawn_analysis(&ready.guid),
-                tm_shell::ai::AiStripMode::Feel => self.spawn_feel(&ready.guid),
+                tm_shell::ai::AiStripMode::Brief => self.spawn_analysis(&ready.guid, force),
+                tm_shell::ai::AiStripMode::Feel => self.spawn_feel(&ready.guid, force),
             }
         }
     }
@@ -593,6 +639,13 @@ impl GuiApp {
                     selected: 0,
                     show_ignored: false,
                 });
+                return;
+            }
+            if input.modifiers.shift
+                && input.modifiers.command
+                && input.key_pressed(egui::Key::A)
+            {
+                actions.push(Action::OpenAiCoach);
                 return;
             }
             if input.modifiers.shift && input.key_pressed(egui::Key::A) {
@@ -1250,6 +1303,10 @@ impl GuiApp {
                         self.state.ai.strip_visible = true;
                     }
                 }
+                Action::OpenAiCoach => self.open_ai_coach(),
+                Action::SendAiCoach => self.spawn_coach_turn(),
+                Action::ClearAiCoach => self.clear_ai_coach(),
+                Action::SaveCoachAsContext => self.save_coach_as_context(),
                 Action::RequestDraftCritique => self.spawn_critique(),
                 Action::ApplyDraftRewrite => {
                     if let Some(rewrite) = self.state.ai.draft_review.rewrite.clone() {
@@ -1412,8 +1469,10 @@ impl GuiApp {
                         .get(self.state.ready_reply_cursor)
                         .cloned()
                     {
-                        self.state.open_chat_guid = Some(rr.chat_guid.clone());
-                        self.state.selected_chat_guid = Some(rr.chat_guid);
+                        // Use open_chat so AI generation/loading reset on switch —
+                        // otherwise a Brief/Feel timeout for the old chat can't
+                        // clear the spinner (chat_guid mismatch).
+                        self.open_chat(rr.chat_guid);
                         self.state.composer_text = rr.draft;
                         self.state.composer_cursor = self.state.composer_text.chars().count();
                         self.state
@@ -2606,6 +2665,9 @@ impl GuiApp {
             && !self.state.ai.summary.is_empty()
             && self.state.ai.error.is_none()
         {
+            // In-memory hit must clear a stuck spinner from a prior in-flight call.
+            self.state.ai.loading = false;
+            self.state.ai.loading_started = None;
             return true;
         }
         if let Some(cached) = tm_shell::ai::load_if_fingerprint(chat_guid, &fp) {
@@ -2637,6 +2699,8 @@ impl GuiApp {
             && !self.state.ai.feel_summary.is_empty()
             && self.state.ai.error.is_none()
         {
+            self.state.ai.loading = false;
+            self.state.ai.loading_started = None;
             return true;
         }
         if let Some(cached) = tm_shell::ai::load_feel_if_fingerprint(chat_guid, &fp) {
@@ -2663,7 +2727,7 @@ impl GuiApp {
             .unwrap_or_else(|| chat_guid.to_string())
     }
 
-    fn spawn_analysis(&mut self, chat_guid: &str) {
+    fn spawn_analysis(&mut self, chat_guid: &str, force: bool) {
         if !self.state.ai.strip_visible {
             return;
         }
@@ -2675,10 +2739,11 @@ impl GuiApp {
         }
         if !ai_cfg.has_credentials() {
             self.state.ai.loading = false;
+            self.state.ai.loading_started = None;
             self.state.ai.error = None;
             return;
         }
-        if self.restore_ai_from_cache(chat_guid) {
+        if !force && self.restore_ai_from_cache(chat_guid) {
             return;
         }
         let messages = {
@@ -2690,14 +2755,17 @@ impl GuiApp {
                 .unwrap_or_default()
         };
         let fp = tm_shell::ai::message_fingerprint_for(chat_guid, &messages);
-        if self.state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && self.state.ai.loading {
+        // Auto: skip duplicate in-flight. Manual (a/e): always re-request.
+        if !force
+            && self.state.ai.last_fingerprint.as_deref() == Some(fp.as_str())
+            && self.state.ai.loading
+        {
             return;
         }
         // Invalidate in-flight results so overlapping auto refreshes don't race.
         self.state.ai.generation = self.state.ai.generation.saturating_add(1);
         self.state.ai.last_fingerprint = Some(fp);
-        self.state.ai.loading = true;
-        self.state.ai.error = None;
+        self.state.ai.begin_loading();
         self.state.ai.chat_guid = Some(chat_guid.to_string());
         let title = self.chat_title(chat_guid);
         let generation = self.state.ai.generation;
@@ -2715,7 +2783,7 @@ impl GuiApp {
         });
     }
 
-    fn spawn_feel(&mut self, chat_guid: &str) {
+    fn spawn_feel(&mut self, chat_guid: &str, force: bool) {
         if !self.state.ai.strip_visible {
             return;
         }
@@ -2727,10 +2795,11 @@ impl GuiApp {
         }
         if !ai_cfg.has_credentials() {
             self.state.ai.loading = false;
+            self.state.ai.loading_started = None;
             self.state.ai.error = None;
             return;
         }
-        if self.restore_feel_from_cache(chat_guid) {
+        if !force && self.restore_feel_from_cache(chat_guid) {
             return;
         }
         let messages = {
@@ -2742,13 +2811,15 @@ impl GuiApp {
                 .unwrap_or_default()
         };
         let fp = tm_shell::ai::message_fingerprint_for(chat_guid, &messages);
-        if self.state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && self.state.ai.loading {
+        if !force
+            && self.state.ai.feel_fingerprint.as_deref() == Some(fp.as_str())
+            && self.state.ai.loading
+        {
             return;
         }
         self.state.ai.generation = self.state.ai.generation.saturating_add(1);
         self.state.ai.feel_fingerprint = Some(fp);
-        self.state.ai.loading = true;
-        self.state.ai.error = None;
+        self.state.ai.begin_loading();
         self.state.ai.chat_guid = Some(chat_guid.to_string());
         let title = self.chat_title(chat_guid);
         let generation = self.state.ai.generation;
@@ -2847,6 +2918,150 @@ impl GuiApp {
         }
     }
 
+    fn open_ai_coach(&mut self) {
+        let Some(guid) = self.state.open_chat_guid.clone() else {
+            self.toast("Open a chat to ask the coach");
+            return;
+        };
+        let Some(ai_cfg) = self.config.ai.clone() else {
+            self.toast("Enable [ai] in ~/.config/tm/config.toml");
+            return;
+        };
+        if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+            self.toast("AI credentials missing ([ai] api_key / api_key_cmd)");
+            return;
+        }
+        let mode = self.state.ai.strip_mode;
+        let reading = self.state.ai.display_summary().to_string();
+        let messages = {
+            let Ok(guard) = self.bridge.cache.lock() else {
+                self.toast("Cache lock failed");
+                return;
+            };
+            guard
+                .messages(&guid, ai_cfg.message_window as usize, None)
+                .unwrap_or_default()
+        };
+        let title = self
+            .bridge
+            .cache
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.chats().ok().and_then(|chats| {
+                    chats
+                        .into_iter()
+                        .find(|chat| chat.guid == guid)
+                        .map(|chat| chat.name)
+                })
+            })
+            .unwrap_or_else(|| guid.clone());
+        tm_shell::ai::open_or_reseed(
+            &mut self.state.ai.coach,
+            &guid,
+            &title,
+            mode,
+            &reading,
+            &messages,
+            ai_cfg.message_window,
+        );
+        self.state.overlay = Some(OverlayState::AiCoach);
+    }
+
+    fn spawn_coach_turn(&mut self) {
+        let draft = self.state.ai.coach.draft.trim().to_string();
+        if draft.is_empty() {
+            self.toast("Type a coach question first");
+            return;
+        }
+        let Some(ai_cfg) = self.config.ai.clone() else {
+            self.state.ai.coach.error = Some("Enable [ai] in ~/.config/tm/config.toml".into());
+            return;
+        };
+        if !ai_cfg.enabled || !ai_cfg.has_credentials() {
+            self.state.ai.coach.error =
+                Some("AI credentials missing ([ai] api_key / api_key_cmd)".into());
+            return;
+        }
+        let Some(guid) = self.state.ai.coach.chat_guid.clone() else {
+            self.state.ai.coach.error = Some("No coach chat open".into());
+            return;
+        };
+        self.state.ai.coach.generation = self.state.ai.coach.generation.saturating_add(1);
+        let generation = self.state.ai.coach.generation;
+        self.state.ai.coach.loading = true;
+        self.state.ai.coach.error = None;
+        // Optimistic user turn for the UI while the request runs.
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        self.state.ai.coach.turns.push(tm_shell::ai::CoachTurn {
+            role: "user".into(),
+            content: draft.clone(),
+            at_ms: ts,
+        });
+        self.state.ai.coach.draft.clear();
+        if !matches!(self.state.overlay, Some(OverlayState::AiCoach)) {
+            self.state.overlay = Some(OverlayState::AiCoach);
+        }
+        let mut session = self.state.ai.coach.clone();
+        // send_coach_turn will push the user turn again — remove optimistic before call.
+        if session.turns.last().is_some_and(|t| t.role == "user") {
+            session.turns.pop();
+        }
+        let tx = self.inbox_tx.clone();
+        self.rt.spawn(async move {
+            let result = match tm_shell::ai::send_coach_turn(&ai_cfg, &mut session, &draft).await {
+                Ok(()) => Ok(session.turns),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Inbox::Ai(AiResultMsg {
+                kind: AiKind::Coach {
+                    generation,
+                    chat_guid: guid,
+                    result,
+                },
+            }));
+        });
+    }
+
+    fn clear_ai_coach(&mut self) {
+        let Some(guid) = self.state.open_chat_guid.clone().or(self.state.ai.coach.chat_guid.clone())
+        else {
+            self.toast("Open a chat first");
+            return;
+        };
+        let _ = tm_shell::ai::clear_coach(&guid);
+        self.state.ai.coach.clear();
+        self.state.ai.coach.chat_guid = Some(guid);
+        self.state.ai.coach.mode = self.state.ai.strip_mode;
+        // Reseed so the next send has system + seed context.
+        self.open_ai_coach();
+        self.toast("Coach cleared");
+    }
+
+    fn save_coach_as_context(&mut self) {
+        let Some(guid) = self.state.ai.coach.chat_guid.clone().or(self.state.open_chat_guid.clone())
+        else {
+            self.toast("Open a chat first");
+            return;
+        };
+        let Some(text) = self.state.ai.coach.last_assistant_text().map(str::to_string) else {
+            self.toast("No coach reply to save yet");
+            return;
+        };
+        let when = Some(format!("coach · {}", self.state.ai.coach.mode.label()));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        match tm_shell::ai::add_context_note(&guid, &text, when, now) {
+            Ok(_) => self.toast("Saved as context note"),
+            Err(e) => self.toast(format!("Could not save note: {e}")),
+        }
+    }
+
     fn spawn_critique(&mut self) {
         self.state.overlay = Some(OverlayState::DraftReview);
         let draft = self.state.composer_text.trim().to_string();
@@ -2931,22 +3146,31 @@ impl GuiApp {
         });
     }
 
-    fn spawn_put_mark(&self, handle: String, status: tm_proto::MarkStatus) {
+    fn spawn_put_mark(&mut self, handle: String, status: tm_proto::MarkStatus) {
         let client = self.bridge.client.clone();
         let cache = std::sync::Arc::clone(&self.bridge.cache);
         let tx = self.inbox_tx.clone();
-        let toast = tm_shell::state::marks::mark_toast(status);
+        // Immediate feedback — put_mark can sit on a slow Tailscale hop.
+        self.toast(match status {
+            tm_proto::MarkStatus::Spam => "Marking as spam…",
+            tm_proto::MarkStatus::Blocked => "Marking as blocked…",
+            tm_proto::MarkStatus::Clear => "Clearing mark…",
+        });
         self.rt.spawn(async move {
-            let msg = match client.put_mark(&handle, status).await {
+            let result = match client.put_mark(&handle, status).await {
                 Ok(mark) => {
                     if let Ok(mut cache) = cache.lock() {
                         let _ = cache.apply_mark(&mark);
                     }
-                    toast.to_string()
+                    Ok(())
                 }
-                Err(err) => format!("Mark failed: {err}"),
+                Err(err) => Err(err.to_string()),
             };
-            let _ = tx.send(Inbox::Toast(msg));
+            let _ = tx.send(Inbox::MarkDone {
+                handle,
+                status,
+                result,
+            });
         });
     }
 }
@@ -2962,10 +3186,13 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
             if generation != state.ai.generation {
                 return false;
             }
+            // Clear spinner even if the user switched chats — otherwise a
+            // timed-out/stale request leaves "Analyzing…" forever.
+            state.ai.loading = false;
+            state.ai.loading_started = None;
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
                 return false;
             }
-            state.ai.loading = false;
             match result {
                 Ok(analysis) => {
                     let analysis = tm_shell::ai::normalize_analysis(analysis);
@@ -3012,10 +3239,11 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
             if generation != state.ai.generation {
                 return false;
             }
+            state.ai.loading = false;
+            state.ai.loading_started = None;
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
                 return false;
             }
-            state.ai.loading = false;
             match result {
                 Ok(feel) => {
                     let feel = tm_shell::ai::normalize_feel(feel);
@@ -3063,6 +3291,43 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
             }
             if !matches!(state.overlay, Some(OverlayState::DraftReview)) {
                 state.overlay = Some(OverlayState::DraftReview);
+            }
+            false
+        }
+        AiKind::Coach {
+            generation,
+            chat_guid,
+            result,
+        } => {
+            if generation != state.ai.coach.generation {
+                return false;
+            }
+            if state.ai.coach.chat_guid.as_deref() != Some(chat_guid.as_str()) {
+                return false;
+            }
+            state.ai.coach.loading = false;
+            match result {
+                Ok(turns) => {
+                    state.ai.coach.error = None;
+                    state.ai.coach.turns = turns;
+                    state.ai.coach.draft.clear();
+                    if !matches!(state.overlay, Some(OverlayState::AiCoach)) {
+                        state.overlay = Some(OverlayState::AiCoach);
+                    }
+                }
+                Err(err) => {
+                    // Drop the optimistic user turn on failure so Send can retry.
+                    if state
+                        .ai
+                        .coach
+                        .turns
+                        .last()
+                        .is_some_and(|t| t.role == "user")
+                    {
+                        state.ai.coach.turns.pop();
+                    }
+                    state.ai.coach.error = Some(err);
+                }
             }
             false
         }

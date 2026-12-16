@@ -2,6 +2,8 @@
 
 mod audit;
 mod cache;
+mod clock;
+mod coach;
 mod context_notes;
 mod dedupe;
 mod dossier;
@@ -19,6 +21,10 @@ pub use cache::{
     load_feel_if_fingerprint, load_if_fingerprint, save_analysis, save_feel, CachedAnalysis,
     CachedFeel,
 };
+pub use coach::{
+    build_coach_seed, clear_coach, load_coach, open_or_reseed, save_coach, send_coach_turn,
+    AiCoachSession, CoachTranscript, CoachTurn, COACH_SYSTEM_PROMPT,
+};
 pub use context_notes::{
     add_context_note, context_notes_prompt_block, delete_context_note_at, load_context_notes,
     save_context_notes, ContextNote,
@@ -35,8 +41,8 @@ pub use prompt::{
     FEEL_SYSTEM_PROMPT, SYSTEM_PROMPT,
 };
 pub use refresh::{
-    AiRefreshKind, AiRefreshReady, AiRefreshScheduler, DEFAULT_AUTO_MIN_INTERVAL,
-    DEFAULT_AUTO_SETTLE, MANUAL_DEBOUNCE,
+    AiRefreshKind, AiRefreshReady, AiRefreshScheduler, AI_LOADING_WATCHDOG,
+    DEFAULT_AUTO_MIN_INTERVAL, DEFAULT_AUTO_SETTLE, MANUAL_DEBOUNCE,
 };
 pub use tone::{
     backfill_from_outgoing, clear_overrides, delete_samples, dimension_str, effective_dimensions,
@@ -102,6 +108,8 @@ pub struct AiSession {
     /// In-flight / last result for the open chat.
     pub chat_guid: Option<String>,
     pub loading: bool,
+    /// When `loading` flipped true — UI watchdog clears a stuck spinner.
+    pub loading_started: Option<std::time::Instant>,
     pub error: Option<String>,
     pub summary: String,
     pub suggested_replies: Vec<String>,
@@ -117,6 +125,8 @@ pub struct AiSession {
     pub generation: u64,
     /// On-demand composer draft critique (Ctrl-G).
     pub draft_review: DraftReviewState,
+    /// Multi-turn coach overlay (Ask about Brief / Feel).
+    pub coach: AiCoachSession,
 }
 
 impl AiSession {
@@ -134,9 +144,35 @@ impl AiSession {
         self.feel_replies.clear();
         self.error = None;
         self.loading = false;
+        self.loading_started = None;
         self.summary_scroll = 0;
         self.last_fingerprint = None;
         self.feel_fingerprint = None;
+    }
+
+    /// Mark Brief/Feel as in-flight (spinner + watchdog clock).
+    pub fn begin_loading(&mut self) {
+        self.loading = true;
+        self.loading_started = Some(std::time::Instant::now());
+        self.error = None;
+    }
+
+    /// Drop a stuck spinner if the HTTP layer never delivered a result.
+    pub fn watchdog_loading(&mut self, limit: std::time::Duration) -> bool {
+        let Some(started) = self.loading_started else {
+            return false;
+        };
+        if !self.loading || started.elapsed() < limit {
+            return false;
+        }
+        self.loading = false;
+        self.loading_started = None;
+        self.generation = self.generation.saturating_add(1);
+        self.error = Some(format!(
+            "AI timed out after {}s. Try again.",
+            limit.as_secs()
+        ));
+        true
     }
 
     pub fn display_summary(&self) -> &str {
@@ -164,6 +200,7 @@ impl AiSession {
         self.last_fingerprint = Some(cached.fingerprint.clone());
         self.error = None;
         self.loading = false;
+        self.loading_started = None;
         // Latest beats are at the bottom (chronological); follow them on restore.
         self.pin_summary_to_end();
     }
@@ -178,6 +215,7 @@ impl AiSession {
         self.feel_fingerprint = Some(cached.fingerprint.clone());
         self.error = None;
         self.loading = false;
+        self.loading_started = None;
         self.pin_summary_to_end();
     }
 

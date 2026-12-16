@@ -274,6 +274,12 @@ fn header(
         {
             actions.extend(toggle_ai_strip(state));
         }
+        if tool_button(ui, "Ask", theme)
+            .on_hover_text("AI Coach — follow up on Brief / Feel (Ctrl+Shift+A)")
+            .clicked()
+        {
+            actions.push(Action::OpenAiCoach);
+        }
         let guid = state.open_chat_guid.clone();
         let starred = guid.as_deref().is_some_and(|g| state.is_favorite(g));
         let star = if starred { "★" } else { "☆" };
@@ -291,7 +297,8 @@ fn header(
             }
         }
 
-        // Spill-over: dossier / tone / moderation / help.
+        // Spill-over: dossier / moderation up top (Spam/Block must stay reachable),
+        // then message tools / help.
         let noise_on = guid.as_deref().is_some_and(|g| state.is_noise_marked(g));
         more_menu(ui, "thread-more-menu", theme, noise_on, |ui| {
             if more_menu_item(ui, "Them")
@@ -325,45 +332,17 @@ fn header(
                     filter: String::new(),
                 });
             }
+            if more_menu_item(ui, "Ask coach")
+                .on_hover_text("Multi-turn follow-up on Brief / Feel (Ctrl+Shift+A)")
+                .clicked()
+            {
+                actions.push(Action::OpenAiCoach);
+            }
             if more_menu_item(ui, "Tone")
                 .on_hover_text("Your writing voice — mined from typed sends (Shift+T)")
                 .clicked()
             {
                 state.overlay = Some(tm_shell::OverlayState::Tone);
-            }
-            if more_menu_item(ui, "Save message")
-                .on_hover_text("Toggle save on selected message (s)")
-                .clicked()
-            {
-                actions.push(Action::ToggleSaveSelectedMessage);
-            }
-            if more_menu_item(ui, "Pin message")
-                .on_hover_text("Toggle pin on saved message (P)")
-                .clicked()
-            {
-                actions.push(Action::TogglePinSelectedMessage);
-            }
-            if more_menu_item(ui, "Todo from message")
-                .on_hover_text("Add todo from selection (L)")
-                .clicked()
-            {
-                actions.push(Action::AddTodoFromSelected);
-            }
-            if more_menu_item(ui, "Remind 1h")
-                .on_hover_text("Reminder in one hour (H)")
-                .clicked()
-            {
-                actions.push(Action::SetReminderOnSelected {
-                    preset: tm_shell::state::ReminderPreset::OneHour,
-                });
-            }
-            if more_menu_item(ui, "Remind tomorrow")
-                .on_hover_text("Tomorrow ~9am local (M)")
-                .clicked()
-            {
-                actions.push(Action::SetReminderOnSelected {
-                    preset: tm_shell::state::ReminderPreset::TomorrowMorning,
-                });
             }
             ui.separator();
             let noise_label = if noise_on {
@@ -405,6 +384,41 @@ fn header(
                 {
                     actions.push(Action::SetOpenChatMark(tm_proto::MarkStatus::Blocked));
                 }
+            }
+            ui.separator();
+            if more_menu_item(ui, "Save message")
+                .on_hover_text("Toggle save on selected message (s)")
+                .clicked()
+            {
+                actions.push(Action::ToggleSaveSelectedMessage);
+            }
+            if more_menu_item(ui, "Pin message")
+                .on_hover_text("Toggle pin on saved message (P)")
+                .clicked()
+            {
+                actions.push(Action::TogglePinSelectedMessage);
+            }
+            if more_menu_item(ui, "Todo from message")
+                .on_hover_text("Add todo from selection (L)")
+                .clicked()
+            {
+                actions.push(Action::AddTodoFromSelected);
+            }
+            if more_menu_item(ui, "Remind 1h")
+                .on_hover_text("Reminder in one hour (H)")
+                .clicked()
+            {
+                actions.push(Action::SetReminderOnSelected {
+                    preset: tm_shell::state::ReminderPreset::OneHour,
+                });
+            }
+            if more_menu_item(ui, "Remind tomorrow")
+                .on_hover_text("Tomorrow ~9am local (M)")
+                .clicked()
+            {
+                actions.push(Action::SetReminderOnSelected {
+                    preset: tm_shell::state::ReminderPreset::TomorrowMorning,
+                });
             }
             ui.separator();
             if more_menu_item(ui, "Help")
@@ -1030,7 +1044,7 @@ fn show_composer(
                         ui,
                         popup_id,
                         &response,
-                        egui::popup::PopupCloseBehavior::CloseOnClick,
+                        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
                         |ui| {
                             ui.set_min_width(168.0);
                             ui.spacing_mut().item_spacing.y = 2.0;

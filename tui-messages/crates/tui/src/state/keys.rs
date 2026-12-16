@@ -1037,6 +1037,7 @@ fn overlay_confirm(state: &mut AppState, ctx: &KeyContext) -> Vec<Action> {
         | OverlayState::Dossier { .. }
         | OverlayState::ContextNotes { .. }
         | OverlayState::DraftReview
+        | OverlayState::AiCoach
         | OverlayState::MessageSearch
         | OverlayState::Album
         | OverlayState::Tone => {
@@ -1140,6 +1141,7 @@ fn bump_overlay_selection(state: &mut AppState, delta: i32) {
         }
         OverlayState::Help
         | OverlayState::DraftReview
+        | OverlayState::AiCoach
         | OverlayState::MessageSearch
         | OverlayState::Album
         | OverlayState::Tone => {}

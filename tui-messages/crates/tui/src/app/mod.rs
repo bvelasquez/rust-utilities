@@ -189,6 +189,9 @@ async fn run_loop(
             }
         }
 
+        if state.ai.watchdog_loading(ai::AI_LOADING_WATCHDOG) {
+            dirty = true;
+        }
         if state.ai_request_pending {
             state.ai_request_pending = false;
             if let Some(guid) = state.open_chat_guid.clone() {
@@ -201,12 +204,20 @@ async fn run_loop(
             .map(|a| Duration::from_millis(a.auto_refresh_min_interval_ms))
             .unwrap_or(ai::DEFAULT_AUTO_MIN_INTERVAL);
         if let Some(ready) = ai_refresh.poll(Instant::now(), min_interval) {
+            let force = ready.kind == ai::AiRefreshKind::Manual;
             match state.ai.strip_mode {
                 ai::AiStripMode::Brief => {
-                    maybe_spawn_ai_analysis(&mut state, &bridge, &config, &ai_tx, &ready.guid);
+                    maybe_spawn_ai_analysis(
+                        &mut state,
+                        &bridge,
+                        &config,
+                        &ai_tx,
+                        &ready.guid,
+                        force,
+                    );
                 }
                 ai::AiStripMode::Feel => {
-                    maybe_spawn_ai_feel(&mut state, &bridge, &config, &ai_tx, &ready.guid);
+                    maybe_spawn_ai_feel(&mut state, &bridge, &config, &ai_tx, &ready.guid, force);
                 }
             }
         }
@@ -751,8 +762,20 @@ async fn execute_actions(
             }
             Action::SendReadyReply => {
                 if let Some(rr) = state.ready_replies.get(state.ready_reply_cursor).cloned() {
+                    // Mirror OpenChat so AI generation/loading reset on switch.
+                    let switched = state.open_chat_guid.as_deref() != Some(rr.chat_guid.as_str());
                     state.open_chat_guid = Some(rr.chat_guid.clone());
-                    state.selected_chat_guid = Some(rr.chat_guid);
+                    state.selected_chat_guid = Some(rr.chat_guid.clone());
+                    if switched {
+                        state.ai.generation = state.ai.generation.saturating_add(1);
+                        state.ai.chat_guid = Some(rr.chat_guid.clone());
+                        state.ai.clear_display();
+                        if state.ai.strip_visible
+                            && !restore_ai_from_cache(state, bridge, config, &rr.chat_guid)
+                        {
+                            state.ai_request_pending = true;
+                        }
+                    }
                     state.composer_text = rr.draft;
                     state.composer_cursor = state.composer_text.chars().count();
                     state.tag_composer(ai::ToneSampleSource::Ready);
@@ -877,6 +900,15 @@ async fn execute_actions(
             Action::RequestAiFeel => {
                 state.ai.strip_mode = ai::AiStripMode::Feel;
                 state.ai_request_pending = true;
+            }
+            Action::OpenAiCoach
+            | Action::SendAiCoach
+            | Action::ClearAiCoach
+            | Action::SaveCoachAsContext => {
+                state.toast = Some((
+                    "AI Coach is in tm-gui (Ask / Ctrl+Shift+A)".into(),
+                    now_ms() + TOAST_MS,
+                ));
             }
             Action::RequestDraftCritique => {
                 spawn_draft_critique(state, bridge, config, ai_tx);
@@ -1370,10 +1402,12 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
             if *generation != state.ai.generation {
                 return false;
             }
+            // Clear spinner even if the user switched chats mid-request.
+            state.ai.loading = false;
+            state.ai.loading_started = None;
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
                 return false;
             }
-            state.ai.loading = false;
             match result {
                 Ok(analysis) => {
                     let analysis = ai::normalize_analysis(analysis.clone());
@@ -1420,10 +1454,11 @@ fn apply_ai_result(state: &mut AppState, msg: &AiResultMsg, chats: &[tm_proto::C
             if *generation != state.ai.generation {
                 return false;
             }
+            state.ai.loading = false;
+            state.ai.loading_started = None;
             if state.open_chat_guid.as_deref() != Some(chat_guid.as_str()) {
                 return false;
             }
-            state.ai.loading = false;
             match result {
                 Ok(feel) => {
                     let feel = ai::normalize_feel(feel.clone());
@@ -1510,6 +1545,8 @@ fn restore_ai_from_cache(
         && !state.ai.summary.is_empty()
         && state.ai.error.is_none()
     {
+        state.ai.loading = false;
+        state.ai.loading_started = None;
         return true;
     }
     if let Some(cached) = ai::load_if_fingerprint(chat_guid, &fp) {
@@ -1526,6 +1563,7 @@ fn maybe_spawn_ai_analysis(
     config: &tm_client::Config,
     ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
     chat_guid: &str,
+    force: bool,
 ) {
     if !state.ai.strip_visible {
         return;
@@ -1538,11 +1576,12 @@ fn maybe_spawn_ai_analysis(
     }
     if !ai_cfg.has_credentials() {
         state.ai.loading = false;
+        state.ai.loading_started = None;
         state.ai.error = None;
         return;
     }
 
-    if restore_ai_from_cache(state, bridge, config, chat_guid) {
+    if !force && restore_ai_from_cache(state, bridge, config, chat_guid) {
         return;
     }
 
@@ -1555,15 +1594,14 @@ fn maybe_spawn_ai_analysis(
             .unwrap_or_default()
     };
     let fp = ai::message_fingerprint_for(chat_guid, &messages);
-    // Another in-flight request already claimed this fingerprint.
-    if state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
+    // Auto: skip duplicate in-flight. Manual (a/e): always re-request.
+    if !force && state.ai.last_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
         return;
     }
     // Invalidate in-flight results so overlapping auto refreshes don't race.
     state.ai.generation = state.ai.generation.saturating_add(1);
     state.ai.last_fingerprint = Some(fp.clone());
-    state.ai.loading = true;
-    state.ai.error = None;
+    state.ai.begin_loading();
     state.ai.chat_guid = Some(chat_guid.to_string());
 
     let title = bridge
@@ -1617,6 +1655,8 @@ fn restore_feel_from_cache(
         && !state.ai.feel_summary.is_empty()
         && state.ai.error.is_none()
     {
+        state.ai.loading = false;
+        state.ai.loading_started = None;
         return true;
     }
     if let Some(cached) = ai::load_feel_if_fingerprint(chat_guid, &fp) {
@@ -1633,6 +1673,7 @@ fn maybe_spawn_ai_feel(
     config: &tm_client::Config,
     ai_tx: &tokio::sync::mpsc::UnboundedSender<AiResultMsg>,
     chat_guid: &str,
+    force: bool,
 ) {
     if !state.ai.strip_visible {
         return;
@@ -1645,11 +1686,12 @@ fn maybe_spawn_ai_feel(
     }
     if !ai_cfg.has_credentials() {
         state.ai.loading = false;
+        state.ai.loading_started = None;
         state.ai.error = None;
         return;
     }
 
-    if restore_feel_from_cache(state, bridge, config, chat_guid) {
+    if !force && restore_feel_from_cache(state, bridge, config, chat_guid) {
         return;
     }
 
@@ -1662,13 +1704,12 @@ fn maybe_spawn_ai_feel(
             .unwrap_or_default()
     };
     let fp = ai::message_fingerprint_for(chat_guid, &messages);
-    if state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
+    if !force && state.ai.feel_fingerprint.as_deref() == Some(fp.as_str()) && state.ai.loading {
         return;
     }
     state.ai.generation = state.ai.generation.saturating_add(1);
     state.ai.feel_fingerprint = Some(fp);
-    state.ai.loading = true;
-    state.ai.error = None;
+    state.ai.begin_loading();
     state.ai.chat_guid = Some(chat_guid.to_string());
 
     let title = bridge

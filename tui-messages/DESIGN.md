@@ -46,6 +46,7 @@ Telegram-inspired messaging UI. Dark default (`telegram-dark`), optional `telegr
 - **Noise** — All / Hide / Only cycle; manual marks use the same list language as favorites (badge, not a new badge system)
 - **Overlays** — filterable list, ↑↓, Enter confirm, Esc close (quick switcher, facts, Needs You)
 - **AI strip** — sticky bottom-of-thread summary + reply chips `1`/`2`/`3`
+- **AI Coach** — overlay follow-up chat on Brief/Feel (GUI Ask / Ctrl+Shift+A); outgoing/incoming bubble colors; primary Send, secondary Clear / Save as note; Esc closes. Advisory only — durable bits → context notes, then re-run Brief/Feel
 - **Approve banner** — primary Approve, secondary Edit/Reject; same accent/ok hierarchy
 - **Composer** — focus cycle list → thread → composer; Send on Enter
 

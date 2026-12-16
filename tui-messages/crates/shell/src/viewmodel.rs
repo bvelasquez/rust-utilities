@@ -178,6 +178,25 @@ pub struct DraftReviewView {
     pub model: String,
 }
 
+/// Multi-turn coach about Brief / Feel (GUI primary).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AiCoachView {
+    pub mode_label: String,
+    pub chat_title: String,
+    pub turns: Vec<AiCoachTurnView>,
+    pub draft: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// True when the seed fingerprint may be stale vs the live thread.
+    pub stale_hint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiCoachTurnView {
+    pub is_user: bool,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadView {
     pub chat_guid: String,
@@ -323,6 +342,7 @@ pub enum Overlay {
     Dossier(DossierView),
     ContextNotes(ContextNotesView),
     DraftReview(DraftReviewView),
+    AiCoach(AiCoachView),
     NeedsYou(NeedsYouView),
     AgentPending(AgentPendingView),
     Tone(ToneView),

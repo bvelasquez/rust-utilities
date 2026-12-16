@@ -312,7 +312,7 @@ Toolbar buttons — not just keys. Priority actions stay on the bar; secondary o
 | Button | Opens |
 |---|---|
 | **Needs You** | Waiting / promised / cold / noise-parked |
-| **Photos** / **Feel** / **AI** / ★ | Thread actions (always on the bar) |
+| **Photos** / **Feel** / **AI** / **Ask** / ★ | Thread actions (always on the bar) |
 | **Pending N** | Agent sends waiting for Approve |
 | **More ▾** → Tone / Me / Them / Context / Noise / Spam / Block / Help | Spill-over (keyboard shortcuts still work) |
 
@@ -340,6 +340,7 @@ strip_visible = true
 |---|---|
 | Brief strip | `a` |
 | Feel / direction | `e` |
+| AI Coach (follow-up chat) | **Ask** · Ctrl+Shift+A (GUI) — multi-turn on current Brief/Feel; Save as note → context |
 | Chat context notes | Shift+C · **Context** (private per-chat notes for Brief/Feel) |
 | Draft critique | Ctrl-G |
 | Reply chips | `1` / `2` / `3` |
@@ -410,7 +411,7 @@ Focus: list → thread → composer (`Tab`). Quit: `q` / `Ctrl-D`. Full map: pre
 | Saved / Todos / Reminders | `V` · `L` · `@` |
 | Save / pin / todo / remind / reply | `s` · `p` · `d` · `H`/`M` · `T` |
 | Needs You / Tone / pending | Shift+U · Shift+T · Shift+A |
-| AI / Feel / Context / critique | `a` · `e` · Shift+C · Ctrl-G |
+| AI / Feel / Ask coach / Context / critique | `a` · `e` · Ctrl+Shift+A · Shift+C · Ctrl-G |
 | Photos (GUI) | Shift+P · in lightbox: Open file / Show in folder / Save as… (`o` `f` `s`) |
 | Open / save attachment | `o` open · `O` save to Downloads (TUI) · right-click on image (GUI) |
 | Copy / paste | `y` · Ctrl-V |

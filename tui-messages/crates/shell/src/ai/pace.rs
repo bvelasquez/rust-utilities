@@ -196,7 +196,7 @@ pub fn compute_thread_pace(messages: &[Message], now_ms: i64) -> ThreadPace {
     );
 
     let prompt_block = format!(
-        "\nThread pacing & cadence (local clock — weight this heavily for timing):\n\
+        "\nThread pacing & cadence (ages vs the As of local clock — weight this heavily for timing):\n\
          - Ball: {}\n\
          - Suggested pace: {}\n\
          - Cadence read: {}{}\n\
@@ -205,6 +205,7 @@ pub fn compute_thread_pace(messages: &[Message], now_ms: i64) -> ThreadPace {
          - Since they last texted: {since_them}\n\
          - Since you last texted: {since_me}\n\
          - Use cadence to distinguish: normal pause (OK) vs dropped thread vs growing distance.\n\
+         - Also weigh time of day / day of week from As of (late night, work hours, weekend plans).\n\
          - Reactions are soft signals (ack / warmth / pushback); a tapback without text often means settle is OK.\n\
          - If needs_reply and cadence is active/normal, prefer continue; if distance/dropped and no open ask, prefer let settle.\n",
         match ball {

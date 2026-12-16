@@ -7,8 +7,8 @@ use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
     AgentPendingBannerView, AgentPendingRowView, AgentPendingView, AiStripView, Bubble,
-    BubbleStatus, ChatRow, ComposerView, ConnectionStatus, ContextNotesView, DossierView,
-    DraftReviewView, FactRow,
+    AiCoachTurnView, AiCoachView, BubbleStatus, ChatRow, ComposerView, ConnectionStatus,
+    ContextNotesView, DossierView, DraftReviewView, FactRow,
     FactsView, NeedsYouChip, NeedsYouListStatus, NeedsYouRow, NeedsYouView, NewMessageView,
     OperateBannerView, Overlay, ReactionChip, ReminderRow, RemindersView, ReplyPreview,
     SavedMessageRow, SavedMessagesView, SpamRow, SpamView, ThreadItem, ThreadView, TodoRow,
@@ -875,6 +875,34 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                 rewrite: d.rewrite.clone(),
                 error: d.error.clone(),
                 model: d.model.clone(),
+            }))
+        }
+        Some(OverlayState::AiCoach) => {
+            let coach = &state.ai.coach;
+            let chat_title = state
+                .open_chat_guid
+                .as_ref()
+                .and_then(|g| data.chats.iter().find(|c| &c.guid == g))
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "Chat".into());
+            let turns: Vec<AiCoachTurnView> = coach
+                .turns
+                .iter()
+                .skip(2)
+                .filter(|t| t.role == "user" || t.role == "assistant")
+                .map(|t| AiCoachTurnView {
+                    is_user: t.role == "user",
+                    text: t.content.clone(),
+                })
+                .collect();
+            Some(Overlay::AiCoach(AiCoachView {
+                mode_label: coach.mode.label().to_string(),
+                chat_title,
+                turns,
+                draft: coach.draft.clone(),
+                loading: coach.loading,
+                error: coach.error.clone(),
+                stale_hint: false,
             }))
         }
         Some(OverlayState::NeedsYou {

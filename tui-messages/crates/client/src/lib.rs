@@ -7,7 +7,9 @@ pub mod http;
 pub mod outbox;
 pub mod sync;
 
-pub use ai::{scrub_json_leak, AiClient, AiFact, DraftCritique, ThreadAnalysis, ThreadFeel};
+pub use ai::{
+    scrub_json_leak, AiClient, AiFact, ChatMessage, DraftCritique, ThreadAnalysis, ThreadFeel,
+};
 pub use cache::{Cache, ImageAttachmentHit};
 pub use config::{
     clamp_ui_scale, config_dir, data_dir, default_ui_scale, zoom_in_scale, zoom_out_scale,
