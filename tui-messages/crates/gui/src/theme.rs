@@ -99,6 +99,7 @@ pub fn install(ctx: &egui::Context) {
     visuals.widgets.inactive.fg_stroke.color = t.text;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.hairline);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.expansion = 0.0;
     visuals.widgets.hovered.bg_fill = t.hover;
     visuals.widgets.hovered.weak_bg_fill = t.hover;
     visuals.widgets.hovered.fg_stroke.color = t.text;
@@ -129,15 +130,25 @@ pub fn install(ctx: &egui::Context) {
         spread: 0,
         color: Color32::from_black_alpha(100),
     };
-    ctx.set_visuals(visuals);
-    ctx.style_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.window_margin = egui::Margin::same(16);
-        style.spacing.interact_size.y = 28.0;
-        style.interaction.tooltip_delay = 0.35;
-        style.visuals.widgets.inactive.expansion = 0.0;
-    });
+    // macOS reports the window appearance as a *system* theme (`egui-winit` feeds it
+    // into `RawInput::system_theme`), and egui's default `ThemePreference::System`
+    // picks its own default style from it — the light one under Light Appearance.
+    // That style is dark text on light fills, so it lands as dark-on-dark here:
+    // `TextEdit` colors its text from `visuals.override_text_color`, else from
+    // `widgets.inactive.text_color()`, so an unset light style makes the composer
+    // unreadable. This palette has no light variant, so pin the preference and write
+    // it into *both* theme entries; a system appearance change then cannot deselect it.
+    ctx.set_theme(egui::ThemePreference::Dark);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.set_visuals_of(theme, visuals.clone());
+        ctx.style_mut_of(theme, |style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+            style.spacing.window_margin = egui::Margin::same(16);
+            style.spacing.interact_size.y = 28.0;
+            style.interaction.tooltip_delay = 0.35;
+        });
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +163,76 @@ mod tests {
         assert_eq!(theme.favorite, theme.warn);
         assert_ne!(theme.outgoing, theme.bg);
         assert_ne!(theme.avatar_fill("Alex"), theme.avatar_fill("Sam"));
+    }
+
+    /// macOS Light Appearance: cover the composer's real paint path — egui resolves
+    /// `ThemePreference::System` against the OS-reported theme on each pass, so the
+    /// resolved style must stay the dark palette and the composer's own text color
+    /// must stay legible on the composer fill.
+    #[test]
+    fn light_system_appearance_keeps_composer_text_readable() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+
+        let mut composer_text = String::from("hello");
+        let mut observed = None;
+        ctx.run(
+            egui::RawInput {
+                system_theme: Some(egui::Theme::Light),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let output = egui::TextEdit::multiline(&mut composer_text)
+                        .frame(false)
+                        .desired_rows(2)
+                        .show(ui);
+                    observed = Some((
+                        ctx.theme(),
+                        ui.visuals().override_text_color,
+                        output.galley.job.sections[0].format.color,
+                    ));
+                });
+            },
+        );
+
+        let theme = Theme::dark();
+        let (resolved, override_color, text_color) = observed.expect("one pass");
+        assert_eq!(
+            resolved,
+            egui::Theme::Dark,
+            "system Light must not deselect the dark palette"
+        );
+        assert_eq!(override_color, Some(theme.text));
+        assert_eq!(text_color, theme.text);
+        assert!(
+            contrast_ratio(text_color, theme.composer_bg) > 4.5,
+            "composer text {text_color:?} on composer fill {:?} is unreadable",
+            theme.composer_bg
+        );
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let (hi, lo) = {
+            let (a, b) = (relative_luminance(a), relative_luminance(b));
+            if a > b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn relative_luminance(c: Color32) -> f32 {
+        fn channel(v: u8) -> f32 {
+            let v = v as f32 / 255.0;
+            if v <= 0.039_28 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
     }
 }
