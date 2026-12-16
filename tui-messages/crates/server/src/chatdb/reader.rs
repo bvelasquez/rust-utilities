@@ -6,6 +6,7 @@ use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 
 use super::decode::decode_attributed_body;
+use super::schema::{ChatSchema, SchemaProfile};
 
 pub const APPLE_EPOCH_UNIX_MS: i64 = 978_307_200_000;
 
@@ -130,10 +131,14 @@ pub struct MessageRef {
 
 pub struct ChatDb {
     conn: Connection,
+    schema: ChatSchema,
 }
 
 impl ChatDb {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            anyhow::bail!("chat.db missing at {}", path.display());
+        }
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -141,7 +146,15 @@ impl ChatDb {
         .with_context(|| format!("open chat.db at {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
         conn.execute_batch("PRAGMA query_only=1;")?;
-        Ok(Self { conn })
+        let schema = ChatSchema::probe(&conn).context("probe chat.db schema")?;
+        if schema.profile == SchemaProfile::Unsupported {
+            return Err(schema.unsupported_error());
+        }
+        Ok(Self { conn, schema })
+    }
+
+    pub fn schema_profile(&self) -> SchemaProfile {
+        self.schema.profile
     }
 
     pub fn max_rowid(&self) -> anyhow::Result<i64> {
@@ -153,20 +166,11 @@ impl ChatDb {
     }
 
     pub fn new_messages(&self, after_rowid: i64, limit: i64) -> anyhow::Result<Vec<RawMessageRow>> {
-        let sql = "\
-SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
-       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
-       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
-       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-JOIN chat c ON c.ROWID = cmj.chat_id
-LEFT JOIN handle h ON h.ROWID = m.handle_id
-WHERE m.ROWID > ?1
-ORDER BY m.ROWID
-LIMIT ?2";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!(
+            "{}\nWHERE m.ROWID > ?1\nORDER BY m.ROWID\nLIMIT ?2",
+            self.schema.message_select()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([after_rowid, limit], map_raw_message)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -174,18 +178,8 @@ LIMIT ?2";
     }
 
     pub fn all_messages(&self) -> anyhow::Result<Vec<RawMessageRow>> {
-        let sql = "\
-SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
-       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
-       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
-       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-JOIN chat c ON c.ROWID = cmj.chat_id
-LEFT JOIN handle h ON h.ROWID = m.handle_id
-ORDER BY m.ROWID";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!("{}\nORDER BY m.ROWID", self.schema.message_select());
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], map_raw_message)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -218,18 +212,8 @@ ORDER BY m.ROWID";
         }
         let placeholders = rowids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "\
-SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
-       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
-       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
-       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-JOIN chat c ON c.ROWID = cmj.chat_id
-LEFT JOIN handle h ON h.ROWID = m.handle_id
-WHERE m.ROWID IN ({placeholders})
-ORDER BY m.ROWID"
+            "{}\nWHERE m.ROWID IN ({placeholders})\nORDER BY m.ROWID",
+            self.schema.message_select()
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -242,11 +226,11 @@ ORDER BY m.ROWID"
         &self,
         min_rowid: i64,
     ) -> anyhow::Result<Vec<(i64, String, MessageFingerprint)>> {
-        let sql = "\
-SELECT m.ROWID, m.guid, m.date_read, m.date_delivered, m.date_edited, m.date_retracted,
-       m.is_read, m.is_delivered, m.is_sent, m.error
-FROM message m WHERE m.ROWID > ?1 ORDER BY m.ROWID";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!(
+            "{} WHERE m.ROWID > ?1 ORDER BY m.ROWID",
+            self.schema.fingerprint_select()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([min_rowid], |r| {
                 Ok((
@@ -269,11 +253,8 @@ FROM message m WHERE m.ROWID > ?1 ORDER BY m.ROWID";
     }
 
     pub fn fingerprint_all(&self) -> anyhow::Result<Vec<(i64, String, MessageFingerprint)>> {
-        let sql = "\
-SELECT m.ROWID, m.guid, m.date_read, m.date_delivered, m.date_edited, m.date_retracted,
-       m.is_read, m.is_delivered, m.is_sent, m.error
-FROM message m ORDER BY m.ROWID";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!("{} ORDER BY m.ROWID", self.schema.fingerprint_select());
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -296,12 +277,9 @@ FROM message m ORDER BY m.ROWID";
     }
 
     pub fn fingerprint_global(&self) -> anyhow::Result<GlobalFingerprint> {
-        let sql = "\
-SELECT COUNT(*), COALESCE(MAX(date_edited),0), COALESCE(MAX(date_retracted),0),
-       COALESCE(MAX(date_read),0), COALESCE(MAX(date_delivered),0), COALESCE(SUM(is_read),0)
-FROM message";
+        let sql = self.schema.fingerprint_global_sql();
         self.conn
-            .query_row(sql, [], |r| {
+            .query_row(&sql, [], |r| {
                 Ok(GlobalFingerprint {
                     count: r.get(0)?,
                     max_edited: r.get(1)?,
@@ -315,16 +293,8 @@ FROM message";
     }
 
     pub fn chats_with_participants(&self) -> anyhow::Result<Vec<RawChatParticipantRow>> {
-        let sql = "\
-SELECT c.ROWID, c.guid, c.chat_identifier, c.display_name, c.service_name, c.style,
-       c.is_archived, h.id AS participant, h.service AS participant_service,
-       COALESCE((SELECT MAX(message_date) FROM chat_message_join WHERE chat_id = c.ROWID), 0),
-       c.account_login, c.last_addressed_handle
-FROM chat c
-LEFT JOIN chat_handle_join chj ON chj.chat_id = c.ROWID
-LEFT JOIN handle h ON h.ROWID = chj.handle_id
-ORDER BY c.ROWID";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = self.schema.chats_sql();
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(RawChatParticipantRow {
@@ -348,34 +318,20 @@ ORDER BY c.ROWID";
 
     /// Unread counts and newest displayable message rowid per chat.
     pub fn chat_summaries(&self) -> anyhow::Result<Vec<ChatSummaryRow>> {
-        let unread_sql = "\
-SELECT cmj.chat_id, COUNT(*) AS unread
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-WHERE m.is_from_me = 0 AND m.is_read = 0 AND m.item_type = 0
-  AND m.associated_message_type = 0
-  AND m.associated_message_type NOT BETWEEN 2000 AND 3007
-GROUP BY cmj.chat_id";
+        let unread_sql = self.schema.unread_sql();
         let mut unread: std::collections::HashMap<i64, u32> = std::collections::HashMap::new();
         {
-            let mut stmt = self.conn.prepare(unread_sql)?;
+            let mut stmt = self.conn.prepare(&unread_sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
             for row in rows.flatten() {
                 unread.insert(row.0, row.1 as u32);
             }
         }
 
-        let newest_sql = "\
-SELECT cmj.chat_id, MAX(m.ROWID)
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-WHERE m.item_type = 0
-  AND NOT (m.associated_message_type BETWEEN 2000 AND 3007)
-  AND m.associated_message_type != 1000
-GROUP BY cmj.chat_id";
+        let newest_sql = self.schema.newest_sql();
         let mut newest: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
         {
-            let mut stmt = self.conn.prepare(newest_sql)?;
+            let mut stmt = self.conn.prepare(&newest_sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
             for row in rows.flatten() {
                 newest.insert(row.0, row.1);
@@ -436,20 +392,12 @@ GROUP BY cmj.chat_id";
 
     /// All tapback add/remove rows, oldest first (for one-shot reaction backfill).
     pub fn tapback_rows(&self) -> anyhow::Result<Vec<RawMessageRow>> {
-        let sql = "\
-SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
-       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
-       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
-       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-JOIN chat c ON c.ROWID = cmj.chat_id
-LEFT JOIN handle h ON h.ROWID = m.handle_id
-WHERE (m.associated_message_type BETWEEN 2000 AND 2007
-    OR m.associated_message_type BETWEEN 3000 AND 3007)
-ORDER BY m.ROWID";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!(
+            "{}\n{}\nORDER BY m.ROWID",
+            self.schema.message_select(),
+            self.schema.tapback_where()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], map_raw_message)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -458,19 +406,11 @@ ORDER BY m.ROWID";
 
     /// Look up a single message by GUID (for folding tapbacks onto parents).
     pub fn message_by_guid(&self, guid: &str) -> anyhow::Result<Option<RawMessageRow>> {
-        let sql = "\
-SELECT m.ROWID, m.guid, m.text, m.attributedBody, m.date, m.date_read, m.date_delivered,
-       m.date_edited, m.date_retracted, m.is_from_me, m.service, m.associated_message_guid,
-       m.associated_message_type, m.associated_message_emoji, m.item_type, m.group_action_type,
-       m.cache_has_attachments, m.thread_originator_guid, m.reply_to_guid, m.balloon_bundle_id,
-       m.is_read, m.is_sent, m.is_delivered, m.error, h.id AS handle_id, c.guid AS chat_guid
-FROM message m
-JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
-JOIN chat c ON c.ROWID = cmj.chat_id
-LEFT JOIN handle h ON h.ROWID = m.handle_id
-WHERE m.guid = ?1
-LIMIT 1";
-        let mut stmt = self.conn.prepare(sql)?;
+        let sql = format!(
+            "{}\nWHERE m.guid = ?1\nLIMIT 1",
+            self.schema.message_select()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query_map([guid], map_raw_message)?;
         Ok(rows.next().transpose()?)
     }
@@ -479,11 +419,10 @@ LIMIT 1";
         &self,
         message_rowid: i64,
     ) -> anyhow::Result<Vec<RawAttachmentRow>> {
-        let sql = "\
-SELECT a.guid, a.filename, a.mime_type, a.transfer_name, a.total_bytes
-FROM message_attachment_join maj JOIN attachment a ON a.ROWID = maj.attachment_id
-WHERE maj.message_id = ?1 ORDER BY a.ROWID";
-        let mut stmt = self.conn.prepare(sql)?;
+        let Some(sql) = self.schema.attachments_for_message_sql() else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map([message_rowid], |r| {
                 Ok(RawAttachmentRow {
@@ -500,10 +439,10 @@ WHERE maj.message_id = ?1 ORDER BY a.ROWID";
 
     /// Resolve an attachment by Apple `attachment.guid`.
     pub fn attachment_by_guid(&self, guid: &str) -> anyhow::Result<Option<RawAttachmentRow>> {
-        let sql = "\
-SELECT a.guid, a.filename, a.mime_type, a.transfer_name, a.total_bytes
-FROM attachment a WHERE a.guid = ?1 LIMIT 1";
-        let mut stmt = self.conn.prepare(sql)?;
+        let Some(sql) = self.schema.attachment_by_guid_sql() else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query_map([guid], |r| {
             Ok(RawAttachmentRow {
                 guid: r.get(0)?,
@@ -529,32 +468,36 @@ FROM attachment a WHERE a.guid = ?1 LIMIT 1";
     }
 }
 
+fn i64_or_zero(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<i64> {
+    Ok(r.get::<_, Option<i64>>(idx)?.unwrap_or(0))
+}
+
 fn map_raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessageRow> {
     Ok(RawMessageRow {
         rowid: r.get(0)?,
         guid: r.get(1)?,
         text: r.get(2)?,
         attributed_body: r.get(3)?,
-        date: r.get(4)?,
-        date_read: r.get(5)?,
-        date_delivered: r.get(6)?,
-        date_edited: r.get(7)?,
-        date_retracted: r.get(8)?,
-        is_from_me: r.get::<_, i64>(9)? != 0,
-        service: r.get(10)?,
+        date: i64_or_zero(r, 4)?,
+        date_read: i64_or_zero(r, 5)?,
+        date_delivered: i64_or_zero(r, 6)?,
+        date_edited: i64_or_zero(r, 7)?,
+        date_retracted: i64_or_zero(r, 8)?,
+        is_from_me: i64_or_zero(r, 9)? != 0,
+        service: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
         associated_message_guid: r.get(11)?,
-        associated_message_type: r.get(12)?,
+        associated_message_type: i64_or_zero(r, 12)?,
         associated_message_emoji: r.get(13)?,
-        item_type: r.get(14)?,
-        group_action_type: r.get(15)?,
-        cache_has_attachments: r.get::<_, i64>(16)? != 0,
+        item_type: i64_or_zero(r, 14)?,
+        group_action_type: i64_or_zero(r, 15)?,
+        cache_has_attachments: i64_or_zero(r, 16)? != 0,
         thread_originator_guid: r.get(17)?,
         reply_to_guid: r.get(18)?,
         balloon_bundle_id: r.get(19)?,
-        is_read: r.get::<_, i64>(20)? != 0,
-        is_sent: r.get::<_, i64>(21)? != 0,
-        is_delivered: r.get::<_, i64>(22)? != 0,
-        error: r.get(23)?,
+        is_read: i64_or_zero(r, 20)? != 0,
+        is_sent: i64_or_zero(r, 21)? != 0,
+        is_delivered: i64_or_zero(r, 22)? != 0,
+        error: i64_or_zero(r, 23)?,
         handle_id: r.get(24)?,
         chat_guid: r.get(25)?,
     })

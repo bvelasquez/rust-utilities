@@ -93,6 +93,7 @@ fn connection_label(
             (text, theme.warn)
         }
         ConnectionStatus::Offline { error } => (format!("Offline — {error}"), theme.err),
+        ConnectionStatus::Degraded { error } => (format!("Cache stale — {error}"), theme.warn),
     }
 }
 

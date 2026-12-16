@@ -138,6 +138,16 @@ tmd setup            # refresh /Applications/tmd.app, restart agent, re-check pe
 
 If the signing identity changed (especially ad-hoc → new ad-hoc), macOS may drop FDA — re-enable **`/Applications/tmd.app`** in Full Disk Access, then `tmd doctor`.
 
+### After a macOS update or reboot
+
+1. Log in. Confirm the LaunchAgent, Tailscale, and Messages are signed in.
+2. Run `tmd doctor`.
+3. If Full Disk Access or Automation failed, re-grant **`/Applications/tmd.app`** and **Automation → Messages**.
+4. If doctor reports an unsupported `chat.db` schema, upgrade `tmd` (`make install-mac` / soki-ci `install-mac`), then run doctor again.
+5. Re-pair clients only if `auth.db` was purged. An OS update keeps device tokens.
+
+Linux `tm doctor` warns when the Mac is reachable and `ready`, but authenticated `ingest.ok` is false.
+
 **Linux client (beast-pc-linux, from this Mac):**
 
 ```bash
@@ -169,7 +179,7 @@ TMD_ASSUME_YES=1 tmd uninstall --purge --json   # non-interactive purge
 
 Overrides: `TM_SERVER`, `TM_TOKEN`, `TM_CONFIG_DIR`, `TM_DATA_DIR`.
 
-`tm doctor` checks reachability, token, and protocol version.
+`tm doctor` checks reachability, token, and protocol version. When the server is `ready` and authenticated ingest is down, it warns that the Mac cache is stale.
 
 ## 9. Operational commands
 

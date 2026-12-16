@@ -318,11 +318,15 @@ async fn run_loop(
 
                 attempt = 0;
                 let now = now_ms();
-                let _ = send_status(
-                    &updates_tx,
-                    &status,
-                    SyncStatus::Online { last_sync_ms: now },
-                );
+                let next = match client.info().await {
+                    Ok(info) if info.ingest.as_ref().is_some_and(|ingest| !ingest.ok) => {
+                        SyncStatus::Degraded {
+                            error: "Mac cache is stale; check tmd doctor on the Mac".into(),
+                        }
+                    }
+                    _ => SyncStatus::Online { last_sync_ms: now },
+                };
+                let _ = send_status(&updates_tx, &status, next);
 
                 if resp.has_more {
                     force_immediate = true;
@@ -552,7 +556,15 @@ async fn wait_for_backoff(shutdown_rx: &mut watch::Receiver<bool>, sleep_ms: u64
 }
 
 fn is_startup(err: &ClientError) -> bool {
-    matches!(err, ClientError::Api(api) if api.code() == tm_proto::ErrorCode::Unavailable)
+    match err {
+        ClientError::Api(api) if api.code() == tm_proto::ErrorCode::Unavailable => {
+            let msg = api.error.message.to_ascii_lowercase();
+            msg.contains("initial sync")
+                || msg.contains("starting up")
+                || msg.contains("initial scan")
+        }
+        _ => false,
+    }
 }
 
 fn startup_error(retry_after_ms: Option<u64>) -> ClientError {

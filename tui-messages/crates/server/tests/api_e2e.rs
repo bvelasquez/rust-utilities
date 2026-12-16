@@ -26,6 +26,7 @@ async fn tcp_pair_sync_send() {
         auth: auth.clone(),
         send,
         health: None,
+        automation: None,
         version: "0.1.0-test",
         chat_db_path: tm_server::config::default_chat_db_path(),
         attachments_root: tm_server::config::default_attachments_root(),

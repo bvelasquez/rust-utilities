@@ -182,6 +182,19 @@ pub async fn diagnose(config: Option<&Config>) -> Vec<CheckResult> {
     match authed.info().await {
         Ok(info) if info.epoch.is_some() => {
             checks.push(pass("Authentication", "Token accepted by server"));
+            if info.ready {
+                if let Some(ingest) = info.ingest.as_ref() {
+                    if !ingest.ok {
+                        checks.push(warn(
+                            "Ingest",
+                            "Mac cache is stale; new Messages rows are not arriving",
+                            Some("On the Mac run `tmd doctor` and restore Full Disk Access or upgrade tmd"),
+                        ));
+                    } else {
+                        checks.push(pass("Ingest", "live"));
+                    }
+                }
+            }
         }
         Ok(_) => {
             checks.push(warn(

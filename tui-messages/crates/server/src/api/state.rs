@@ -15,6 +15,8 @@ pub struct ApiState {
     pub auth: AuthStore,
     pub send: SendHandle,
     pub health: Option<SharedHealth>,
+    /// Latest Messages automation probe. Absent in tests that skip the writer.
+    pub automation: Option<crate::checks::SharedAutomation>,
     pub version: &'static str,
     /// Messages `chat.db` (for attachment GUID → path lookups).
     pub chat_db_path: PathBuf,

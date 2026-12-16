@@ -5,7 +5,10 @@ pub(crate) mod http;
 pub(crate) mod list;
 pub(crate) mod output;
 
-pub use health::{is_fresh, read as read_health, spawn_writer, HealthFile, ProbeResult};
+pub use health::{
+    ingest_is_live, is_fresh, read as read_health, spawn_writer, HealthFile, HealthWriter,
+    ProbeResult, SharedAutomation,
+};
 pub(crate) use http::http_get;
 pub(crate) use list::{run_checks, CheckContext, CheckStatus};
 use output::print_check;

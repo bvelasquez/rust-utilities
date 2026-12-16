@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::time::{sleep, Instant};
 
 use crate::agent_install::CommandRunner;
@@ -15,8 +14,10 @@ use crate::events::now_ms;
 use crate::ingest::{IngestHealth, SharedHealth};
 
 pub const HEALTH_FILE: &str = "health.json";
-const HEALTH_VERSION: &str = "1";
+const HEALTH_VERSION: &str = "2";
 pub const FRESH_MS: i64 = 30_000;
+/// Ingest is live when the last successful tick is newer than this.
+pub const INGEST_LIVE_MS: i64 = 30_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestHealthDto {
@@ -27,6 +28,10 @@ pub struct IngestHealthDto {
     pub watermark: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sync_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +58,17 @@ pub struct HealthFile {
     pub ingest: IngestHealthDto,
     pub automation: ProbeResult,
     pub contacts: ProbeResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmd_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_db_schema_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codesign_id: Option<String>,
+    /// Previous healthy boot's macOS version, when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_macos_version: Option<String>,
 }
 
 impl Default for HealthFile {
@@ -68,6 +84,11 @@ impl Default for HealthFile {
             ingest: IngestHealthDto::default(),
             automation: ProbeResult::default(),
             contacts: ProbeResult::default(),
+            macos_version: None,
+            tmd_version: None,
+            chat_db_schema_profile: None,
+            codesign_id: None,
+            previous_macos_version: None,
         }
     }
 }
@@ -231,6 +252,99 @@ fn ingest_to_dto(h: &IngestHealth) -> IngestHealthDto {
         messages_ingested: h.messages_ingested,
         watermark: h.watermark,
         last_sync_ms: h.last_sync_ms,
+        schema_profile: h.schema_profile.clone(),
+        fail_kind: h.fail_kind.clone(),
+    }
+}
+
+pub fn ingest_is_live(h: &IngestHealth, now: i64) -> bool {
+    h.ok && h
+        .last_sync_ms
+        .is_some_and(|ms| now.saturating_sub(ms) <= INGEST_LIVE_MS)
+}
+
+fn detect_macos_version() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn detect_codesign_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = crate::agent_install::stable_app_path();
+        let path = if app.exists() {
+            app
+        } else {
+            return None;
+        };
+        let out = std::process::Command::new("codesign")
+            .args(["-dv", "--verbose=2"])
+            .arg(&path)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stderr);
+        for line in text.lines() {
+            if let Some(id) = line.strip_prefix("Authority=") {
+                return Some(id.trim().to_string());
+            }
+        }
+        for line in text.lines() {
+            if let Some(id) = line.strip_prefix("Identifier=") {
+                return Some(id.trim().to_string());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+const LAST_MACOS_FILE: &str = "last_macos_version";
+
+fn load_previous_macos(data_dir: &Path, current: Option<&str>) -> Option<String> {
+    let path = data_dir.join(LAST_MACOS_FILE);
+    let prev = std::fs::read_to_string(&path).ok()?;
+    let prev = prev.trim().to_string();
+    if prev.is_empty() {
+        return None;
+    }
+    match current {
+        Some(cur) if cur != prev => Some(prev),
+        _ => None,
+    }
+}
+
+fn store_macos_if_healthy(data_dir: &Path, current: Option<&str>, ingest_ok: bool) {
+    let Some(cur) = current else { return };
+    if !ingest_ok {
+        return;
+    }
+    let path = data_dir.join(LAST_MACOS_FILE);
+    let _ = std::fs::write(&path, cur);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
 }
 
@@ -243,20 +357,46 @@ fn snapshot_ingest(shared: &SharedHealth) -> IngestHealthDto {
     ingest_to_dto(&h)
 }
 
+/// Shared automation probe result for authenticated `/v1/info`.
+pub type SharedAutomation = std::sync::Arc<std::sync::Mutex<ProbeResult>>;
+
+/// Handle that can flush a final health snapshot on shutdown.
+pub struct HealthWriter {
+    stop: tokio::sync::watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl HealthWriter {
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        let _ = self.join.await;
+    }
+}
+
 /// Background writer: updates `health.json` every 5 s; runs probes on schedule.
 pub fn spawn_writer(
     health: SharedHealth,
-    listening: Vec<String>,
+    listening: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     data_dir: PathBuf,
-) -> tokio::task::JoinHandle<()> {
+    tmd_version: String,
+    automation_share: SharedAutomation,
+) -> HealthWriter {
     let started = now_ms();
     let pid = std::process::id();
-    let (tls, link_host) = detect_pair_hint(&listening);
+    let initial_listen = listening.lock().map(|g| g.clone()).unwrap_or_default();
+    let (tls, link_host) = detect_pair_hint(&initial_listen);
     let auto_fail_interval = Duration::from_secs(10);
     let auto_ok_interval = Duration::from_secs(300);
+    let macos_version = detect_macos_version();
+    let codesign_id = detect_codesign_id();
+    let previous_macos_version = load_previous_macos(&data_dir, macos_version.as_deref());
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
 
-    tokio::spawn(async move {
+    let join = tokio::spawn(async move {
         let mut automation = run_automation_probe().await;
+        if let Ok(mut g) = automation_share.lock() {
+            *g = automation.clone();
+        }
         let mut contacts = run_contacts_probe();
         let mut next_auto = Instant::now()
             + if automation.ok {
@@ -268,6 +408,9 @@ pub fn spawn_writer(
         loop {
             if Instant::now() >= next_auto {
                 automation = run_automation_probe().await;
+                if let Ok(mut g) = automation_share.lock() {
+                    *g = automation.clone();
+                }
                 contacts = run_contacts_probe();
                 next_auto = Instant::now()
                     + if automation.ok {
@@ -277,32 +420,77 @@ pub fn spawn_writer(
                     };
             }
 
+            let listen_now = listening
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|p| p.into_inner().clone());
+            let ingest = snapshot_ingest(&health);
+            store_macos_if_healthy(&data_dir, macos_version.as_deref(), ingest.ok);
             let file = HealthFile {
                 version: HEALTH_VERSION.to_string(),
                 pid,
                 started_ms: started,
                 updated_ms: now_ms(),
-                listening: listening.clone(),
+                listening: listen_now,
                 tls,
                 link_host: link_host.clone(),
-                ingest: snapshot_ingest(&health),
+                chat_db_schema_profile: ingest.schema_profile.clone(),
+                ingest,
                 automation: automation.clone(),
                 contacts: contacts.clone(),
+                macos_version: macos_version.clone(),
+                tmd_version: Some(tmd_version.clone()),
+                codesign_id: codesign_id.clone(),
+                previous_macos_version: previous_macos_version.clone(),
             };
             let _ = write_atomic(&data_dir, &file);
-            sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = sleep(Duration::from_secs(5)) => {}
+                changed = stop_rx.changed() => {
+                    if changed.is_ok() && *stop_rx.borrow() {
+                        let ingest = snapshot_ingest(&health);
+                        let listen_now = listening
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|p| p.into_inner().clone());
+                        let file = HealthFile {
+                            version: HEALTH_VERSION.to_string(),
+                            pid,
+                            started_ms: started,
+                            updated_ms: now_ms(),
+                            listening: listen_now,
+                            tls,
+                            link_host: link_host.clone(),
+                            chat_db_schema_profile: ingest.schema_profile.clone(),
+                            ingest,
+                            automation: automation.clone(),
+                            contacts: contacts.clone(),
+                            macos_version: macos_version.clone(),
+                            tmd_version: Some(tmd_version.clone()),
+                            codesign_id: codesign_id.clone(),
+                            previous_macos_version: previous_macos_version.clone(),
+                        };
+                        let _ = write_atomic(&data_dir, &file);
+                        break;
+                    }
+                }
+            }
         }
-    })
+    });
+    HealthWriter {
+        stop: stop_tx,
+        join,
+    }
 }
 
 pub async fn run_automation_probe() -> ProbeResult {
     #[cfg(not(target_os = "macos"))]
     {
-        return ProbeResult {
+        ProbeResult {
             ok: false,
             error: Some("macOS only".to_string()),
             checked_ms: now_ms(),
-        };
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -315,7 +503,7 @@ pub async fn run_automation_probe() -> ProbeResult {
             };
         }
         let script = r#"tell application "Messages" to count of services"#;
-        let mut child = match Command::new("osascript")
+        let mut child = match tokio::process::Command::new("osascript")
             .args(["-e", script])
             .kill_on_drop(true)
             .spawn()
@@ -398,12 +586,7 @@ fn contacts_db_readable() -> bool {
     let base = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library/Application Support/AddressBook");
-    let mut paths = vec![base.join("AddressBook-v22.abcddb")];
-    if let Ok(rd) = std::fs::read_dir(base.join("Sources")) {
-        for e in rd.flatten() {
-            paths.push(e.path().join("AddressBook-v22.abcddb"));
-        }
-    }
+    let paths = crate::contacts::addressbook_probe_paths(&base);
     for p in paths {
         if !p.exists() {
             continue;

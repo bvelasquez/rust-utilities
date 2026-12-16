@@ -118,9 +118,13 @@ is set. If a `sent` item is never matched it stays `sent`; the normal
 ### `GET /v1/info` (no auth, minimal)
 Returns `name`, `server_id`, `version`, `protocol`, `pairing_open`, and
 `ready`. With a valid token it additionally returns `capabilities` (e.g.
-`send.text`, `sync.longpoll`, `pairing`), `epoch` and `head`. Clients use the
-minimal form to verify a server before pairing. `ready` is false while the
-initial chat.db scan is still filling the cache. `GET /v1/info` stays
+`send.text`, `sync.longpoll`, `pairing`), `epoch` and `head`, plus optional
+`ingest` (`ok`, `live`, `last_sync_ms`, `schema_profile`) and `send`
+(`automation_ok`). Those health objects never include filesystem paths.
+Clients use the minimal form to verify a server before pairing. `ready` is
+false while the initial chat.db scan is still filling the cache. After the
+cache is usable, `ready` stays true even if ingest later fails; authenticated
+clients read `ingest.ok` to detect a stale cache. `GET /v1/info` stays
 available either way. Feature flags, token scopes, and limits are
 `GET /v1/capabilities`. A public agent cookbook is `GET /v1/help`.
 

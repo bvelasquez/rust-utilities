@@ -453,6 +453,7 @@ Set `theme = "…"` in config, or `TM_THEME=…`. Full override: `~/.config/tm/t
 | Sends fail | Automation → Messages must pass; Messages.app running. |
 | Later sends immediately | Mac `tmd` too old — `make install-mac` / soki-ci `install-mac`, then FDA toggle if codesign changed. |
 | FDA prompts again | Re-run `tmd setup`; re-enable **`/Applications/tmd.app`** (OFF→ON after ad-hoc codesign). |
+| After macOS update | Log in, `tmd doctor`, re-grant FDA/Automation if needed. `tm doctor` warns if the cache is stale. Re-pair only if `auth.db` was purged. |
 | Photos empty | Sync chats that have images, then reopen **Photos**. |
 | Agent send stuck | Approve / Reject in GUI (Pending) or Shift+A. |
 

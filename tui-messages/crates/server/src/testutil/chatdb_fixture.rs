@@ -494,6 +494,31 @@ impl FixtureDb {
         })
     }
 
+    /// Same as [`Self::create`], then apply extra DDL (drop optional columns, etc.).
+    pub fn create_with_sql(path: &Path, extra_sql: &str) -> anyhow::Result<Self> {
+        let db = Self::create(path)?;
+        db.conn.execute_batch(extra_sql)?;
+        Ok(db)
+    }
+
+    /// Pre-emoji schema: drop `associated_message_emoji` after the macOS 26 create.
+    pub fn create_legacy(path: &Path) -> anyhow::Result<Self> {
+        Self::create_with_sql(
+            path,
+            "ALTER TABLE message DROP COLUMN associated_message_emoji;",
+        )
+    }
+
+    /// Core tables present, `reply_to_guid` absent (compatible profile).
+    pub fn create_compatible(path: &Path) -> anyhow::Result<Self> {
+        Self::create_with_sql(path, "ALTER TABLE message DROP COLUMN reply_to_guid;")
+    }
+
+    /// Missing a required table so probe classifies the file as unsupported.
+    pub fn create_unsupported(path: &Path) -> anyhow::Result<Self> {
+        Self::create_with_sql(path, "DROP TABLE handle;")
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path

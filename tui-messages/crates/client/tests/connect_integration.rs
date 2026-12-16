@@ -35,6 +35,8 @@ async fn info() -> Json<Info> {
         epoch: None,
         head: None,
         ready: true,
+        ingest: None,
+        send: None,
     })
 }
 
@@ -49,6 +51,8 @@ async fn info_auth() -> Json<Info> {
         epoch: Some("epoch-1".into()),
         head: Some(1),
         ready: true,
+        ingest: None,
+        send: None,
     })
 }
 
@@ -176,6 +180,8 @@ async fn protocol_mismatch() {
             epoch: None,
             head: None,
             ready: true,
+            ingest: None,
+            send: None,
         })
     }
     let router = Router::new().route("/v1/info", get(bad_proto));
@@ -202,6 +208,8 @@ async fn discovery_probe_two_servers() {
             epoch: None,
             head: None,
             ready: true,
+            ingest: None,
+            send: None,
         })
     }
 
@@ -253,4 +261,80 @@ async fn diagnose_ordering_with_config() {
             assert!(a.fix.as_ref().is_some_and(|f| f.contains("tm connect")));
         }
     }
+    assert!(
+        checks
+            .iter()
+            .all(|c| c.name != "Ingest" || c.status != CheckStatus::Fail),
+        "old servers without ingest must not fail doctor"
+    );
+}
+
+fn diagnose_cfg(base: String) -> Config {
+    Config {
+        server_url: base,
+        token: Some("tm_testtoken1234567890".into()),
+        token_cmd: None,
+        server_id: Some("srv-test".into()),
+        server_name: Some("Test Mac".into()),
+        device_name: Some("dev".into()),
+        theme: None,
+        ui_scale: 125,
+        font_size: None,
+        noise_filter: tm_client::NoiseFilterMode::default(),
+        favorite_guids: Vec::new(),
+        noise_guids: Vec::new(),
+        needs_you: tm_client::NeedsYouConfig::default(),
+        ai: None,
+    }
+}
+
+#[tokio::test]
+async fn diagnose_warns_when_ingest_is_stale() {
+    async fn stale() -> Json<Info> {
+        Json(Info {
+            name: "Test Mac".into(),
+            server_id: "srv-test".into(),
+            version: "0.1.0".into(),
+            protocol: PROTOCOL_VERSION,
+            pairing_open: false,
+            capabilities: vec!["sync".into()],
+            epoch: Some("epoch-1".into()),
+            head: Some(1),
+            ready: true,
+            ingest: Some(tm_proto::InfoIngest {
+                ok: false,
+                live: false,
+                last_sync_ms: Some(1),
+                schema_profile: Some("macos26".into()),
+            }),
+            send: Some(tm_proto::InfoSend {
+                automation_ok: true,
+            }),
+        })
+    }
+    let router = Router::new().route("/v1/info", get(stale));
+    let base = start_pair_server(router).await;
+    let checks = diagnose(Some(&diagnose_cfg(base))).await;
+    let ingest = checks
+        .iter()
+        .find(|c| c.name == "Ingest")
+        .expect("ingest check");
+    assert_eq!(ingest.status, CheckStatus::Warn);
+    assert!(ingest.detail.contains("stale"));
+    assert!(!checks
+        .iter()
+        .any(|c| c.status == CheckStatus::Fail && c.name == "Ingest"));
+}
+
+#[tokio::test]
+async fn diagnose_old_server_without_ingest_still_auths() {
+    let router = Router::new().route("/v1/info", get(info_auth));
+    let base = start_pair_server(router).await;
+    let checks = diagnose(Some(&diagnose_cfg(base))).await;
+    let auth = checks
+        .iter()
+        .find(|c| c.name == "Authentication")
+        .expect("auth check");
+    assert_eq!(auth.status, CheckStatus::Pass);
+    assert!(checks.iter().all(|c| c.name != "Ingest"));
 }

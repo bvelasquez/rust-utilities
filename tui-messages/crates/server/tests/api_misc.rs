@@ -120,6 +120,7 @@ async fn not_ready_is_503_until_watermark_and_info_stays_up() {
         auth: auth.clone(),
         send,
         health: Some(health),
+        automation: None,
         version: "0.1.0-test",
         chat_db_path: tm_server::config::default_chat_db_path(),
         attachments_root: tm_server::config::default_attachments_root(),
@@ -184,6 +185,91 @@ async fn not_ready_is_503_until_watermark_and_info_stays_up() {
         Request::builder()
             .uri("/v1/chats")
             .header(auth_h.0, auth_h.1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(chats.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn authed_info_reports_stale_ingest_public_info_omits_it() {
+    let store = Arc::new(MemStore::new());
+    let auth = AuthStore::open_in_memory().unwrap();
+    let mock = Arc::new(MockSender::new());
+    let send = spawn_worker(store.clone() as Arc<dyn Store>, mock as Arc<dyn Sender>);
+    store.meta_set(INGEST_WATERMARK_META, "9").unwrap();
+    let health = Arc::new(Mutex::new(IngestHealth {
+        ok: false,
+        last_error: Some("Cannot open /Users/secret/Library/Messages/chat.db".into()),
+        last_sync_ms: Some(1),
+        messages_ingested: 3,
+        watermark: 9,
+        schema_profile: Some("macos26".into()),
+        fail_kind: Some("fda".into()),
+    }));
+    let mut app = router(ApiState {
+        store: store.clone(),
+        auth: auth.clone(),
+        send,
+        health: Some(health),
+        automation: None,
+        version: "0.1.0-test",
+        chat_db_path: tm_server::config::default_chat_db_path(),
+        attachments_root: tm_server::config::default_attachments_root(),
+    });
+
+    let public = json_value(
+        api_common::call(
+            &mut app,
+            Request::builder()
+                .uri("/v1/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(public["ready"], true);
+    assert!(public.get("ingest").is_none());
+    assert!(public.get("send").is_none());
+
+    let code = auth.create_pairing_code().unwrap();
+    let pair = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"code": code.code, "device_name": "stale"}).to_string(),
+        ))
+        .unwrap();
+    let token = json_value(api_common::call(&mut app, pair).await).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let authed = json_value(
+        api_common::call(
+            &mut app,
+            Request::builder()
+                .uri("/v1/info")
+                .header(auth_header(&token).0, auth_header(&token).1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(authed["ready"], true);
+    assert_eq!(authed["ingest"]["ok"], false);
+    assert_eq!(authed["ingest"]["schema_profile"], "macos26");
+    let dumped = authed.to_string();
+    assert!(!dumped.contains("/Users/secret"), "{dumped}");
+
+    let chats = api_common::call(
+        &mut app,
+        Request::builder()
+            .uri("/v1/chats")
+            .header(auth_header(&token).0, auth_header(&token).1)
             .body(Body::empty())
             .unwrap(),
     )

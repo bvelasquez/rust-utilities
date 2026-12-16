@@ -17,20 +17,54 @@ pub fn normalize_handle(id: &str) -> Option<String> {
     tm_proto::normalize_handle(id)
 }
 
+/// Paths the health probe should try (highest AddressBook-vN in the root and Sources).
+pub fn addressbook_probe_paths(base: &std::path::Path) -> Vec<PathBuf> {
+    let mut v = addressbook_files(base);
+    if let Ok(rd) = std::fs::read_dir(base.join("Sources")) {
+        for e in rd.flatten() {
+            v.extend(addressbook_files(&e.path()));
+        }
+    }
+    v
+}
+
 fn addressbook_dbs() -> Vec<PathBuf> {
     let base = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Library/Application Support/AddressBook");
-    let mut v = vec![base.join("AddressBook-v22.abcddb")];
-    if let Ok(rd) = std::fs::read_dir(base.join("Sources")) {
+    addressbook_probe_paths(&base)
+}
+
+/// Prefer the highest `AddressBook-vN.abcddb` in `dir`. Falls back to v22.
+fn addressbook_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
-            let p = e.path().join("AddressBook-v22.abcddb");
-            if p.exists() {
-                v.push(p);
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if let Some(n) = name
+                .strip_prefix("AddressBook-v")
+                .and_then(|s| s.strip_suffix(".abcddb"))
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                found.push((n, e.path()));
             }
         }
     }
-    v.into_iter().filter(|p| p.exists()).collect()
+    if found.is_empty() {
+        let fallback = dir.join("AddressBook-v22.abcddb");
+        if fallback.exists() {
+            return vec![fallback];
+        }
+        return Vec::new();
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let top = found[0].0;
+    found
+        .into_iter()
+        .filter(|(n, p)| *n == top && p.exists())
+        .map(|(_, p)| p)
+        .collect()
 }
 
 fn nonempty(s: &Option<String>) -> bool {

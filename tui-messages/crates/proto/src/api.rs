@@ -50,6 +50,30 @@ pub struct Info {
     /// Highest event `seq` right now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<i64>,
+    /// Live ingest snapshot. Present only when authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<InfoIngest>,
+    /// Send-path probe. Present only when authenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<InfoSend>,
+}
+
+/// Authenticated ingest health on `GET /v1/info`. No filesystem paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoIngest {
+    pub ok: bool,
+    /// True when ingest succeeded recently.
+    pub live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_profile: Option<String>,
+}
+
+/// Authenticated send health on `GET /v1/info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoSend {
+    pub automation_ok: bool,
 }
 
 /// Feature flags on `GET /v1/capabilities`.
@@ -451,9 +475,12 @@ mod tests {
             capabilities: vec![],
             epoch: None,
             head: None,
+            ingest: None,
+            send: None,
         };
         let v = serde_json::to_value(&i).unwrap();
         assert!(v.get("epoch").is_none() && v.get("capabilities").is_none());
+        assert!(v.get("ingest").is_none() && v.get("send").is_none());
         assert_eq!(v["ready"], false);
         let parsed: Info = serde_json::from_str(
             r#"{"name":"mac","server_id":"s","version":"0.1.0","protocol":1,"pairing_open":true}"#,

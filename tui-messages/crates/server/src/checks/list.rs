@@ -111,6 +111,7 @@ pub async fn run_checks<R: CommandRunner>(ctx: &CheckContext<'_, R>) -> Vec<Chec
         }
         ingest_checks(&mut out, h);
         probe_checks(&mut out, h);
+        stamp_checks(&mut out, h);
         if !h.listening.is_empty() {
             out.push(pass("Listening", &h.listening.join(", ")));
             if h.listening.iter().any(|l| l.contains("0.0.0.0")) {
@@ -140,6 +141,23 @@ pub async fn run_checks<R: CommandRunner>(ctx: &CheckContext<'_, R>) -> Vec<Chec
         } else {
             warn("Tailscale", detail, Some("Open Tailscale app"))
         });
+        if ts.online {
+            if let Some(ip) = ts.ip4 {
+                let needle = format!("{ip}:");
+                let bound = health
+                    .as_ref()
+                    .is_some_and(|h| h.listening.iter().any(|l| l.starts_with(&needle)));
+                if bound {
+                    out.push(pass("Tailscale bind", &format!("listening on {ip}")));
+                } else {
+                    out.push(fail(
+                        "Tailscale bind",
+                        &format!("Tailscale is up at {ip} but tmd is not bound there"),
+                        Some("Wait a few seconds for rebind, or launchctl kickstart -k the tmd agent"),
+                    ));
+                }
+            }
+        }
     } else {
         out.push(warn(
             "Tailscale",
@@ -180,6 +198,33 @@ pub async fn run_checks<R: CommandRunner>(ctx: &CheckContext<'_, R>) -> Vec<Chec
         ));
     }
 
+    match crate::cache::migrate::peek_schema_version(&data_dir.join("tmd.db")) {
+        Ok(Some(v)) if v > crate::STORE_SCHEMA_VERSION => out.push(fail(
+            "tmd.db schema",
+            &format!("on disk {v}, binary {}", crate::STORE_SCHEMA_VERSION),
+            Some("Upgrade tmd"),
+        )),
+        Ok(Some(v)) => out.push(pass(
+            "tmd.db schema",
+            &format!("{v} (binary {})", crate::STORE_SCHEMA_VERSION),
+        )),
+        Ok(None) => out.push(warn("tmd.db schema", "missing or unstamped", None)),
+        Err(e) => out.push(fail("tmd.db schema", &e.to_string(), Some("Upgrade tmd"))),
+    }
+    match crate::cache::migrate::peek_schema_version(&data_dir.join("auth.db")) {
+        Ok(Some(v)) if v > crate::AUTH_SCHEMA_VERSION => out.push(fail(
+            "auth.db schema",
+            &format!("on disk {v}, binary {}", crate::AUTH_SCHEMA_VERSION),
+            Some("Upgrade tmd"),
+        )),
+        Ok(Some(v)) => out.push(pass(
+            "auth.db schema",
+            &format!("{v} (binary {})", crate::AUTH_SCHEMA_VERSION),
+        )),
+        Ok(None) => out.push(warn("auth.db schema", "missing or unstamped", None)),
+        Err(e) => out.push(fail("auth.db schema", &e.to_string(), Some("Upgrade tmd"))),
+    }
+
     if let Ok(store) = AuthStore::open(data_dir) {
         let devices = store.list_devices(None).unwrap_or_default();
         let detail = format!("{} paired device(s)", devices.len());
@@ -192,27 +237,76 @@ pub async fn run_checks<R: CommandRunner>(ctx: &CheckContext<'_, R>) -> Vec<Chec
 
 fn ingest_checks(out: &mut Vec<CheckItem>, h: &HealthFile) {
     if h.ingest.ok {
+        let profile = h
+            .ingest
+            .schema_profile
+            .as_deref()
+            .or(h.chat_db_schema_profile.as_deref())
+            .unwrap_or("unknown");
         out.push(pass(
-            "Full Disk Access (ingest)",
+            "Ingest",
             &format!(
-                "{} messages, watermark {}",
+                "{} messages, watermark {}, profile {profile}",
                 h.ingest.messages_ingested, h.ingest.watermark
             ),
         ));
-    } else {
-        let err = h
-            .ingest
-            .last_error
-            .clone()
-            .unwrap_or_else(|| "cannot read chat.db".into());
-        out.push(fail(
+        return;
+    }
+    let err = h
+        .ingest
+        .last_error
+        .clone()
+        .unwrap_or_else(|| "cannot read chat.db".into());
+    match h.ingest.fail_kind.as_deref() {
+        Some("schema") => out.push(fail(
+            "chat.db schema",
+            &err,
+            Some("Upgrade tmd (`make install-mac` / soki-ci install-mac), then `tmd doctor`"),
+        )),
+        Some("missing") => out.push(fail(
+            "chat.db",
+            &err,
+            Some("Sign in to Messages.app and wait for ~/Library/Messages/chat.db"),
+        )),
+        Some("fda") | None => out.push(fail(
             "Full Disk Access (ingest)",
             &err,
             Some(
                 "System Settings → Privacy → Full Disk Access → enable /Applications/tmd.app \
                  (the .app wrapper — bare ~/.local/bin/tmd often will not appear in the list)",
             ),
+        )),
+        Some(_) => out.push(fail(
+            "Ingest",
+            &err,
+            Some("Check `tmd logs` and `tmd doctor`"),
+        )),
+    }
+}
+
+fn stamp_checks(out: &mut Vec<CheckItem>, h: &HealthFile) {
+    if let Some(profile) = h
+        .chat_db_schema_profile
+        .as_deref()
+        .or(h.ingest.schema_profile.as_deref())
+    {
+        out.push(pass("Schema profile", profile));
+    }
+    if let (Some(prev), Some(cur)) = (
+        h.previous_macos_version.as_deref(),
+        h.macos_version.as_deref(),
+    ) {
+        out.push(warn(
+            "macOS version",
+            &format!("changed from {prev} to {cur}"),
+            Some(
+                "After a macOS update: confirm LaunchAgent, Tailscale, and Messages; \
+                 re-grant Full Disk Access for /Applications/tmd.app and Automation → Messages; \
+                 then `launchctl kickstart -k gui/$(id -u)/com.tui-messages.tmd` and `tmd doctor`",
+            ),
         ));
+    } else if let Some(v) = h.macos_version.as_deref() {
+        out.push(pass("macOS version", v));
     }
 }
 

@@ -76,6 +76,8 @@ pub enum ConnectionStatus {
     },
     /// Cannot reach / not authorized; user action needed (run `tm doctor`).
     Offline { error: String },
+    /// Cache is usable, but live ingest on the Mac is down.
+    Degraded { error: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

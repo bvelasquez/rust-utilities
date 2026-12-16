@@ -13,8 +13,6 @@ use tokio::sync::watch;
 use crate::events::{event_to_json, now_ms, wire_event};
 use crate::store::{OutboxCreate, Store, StoreResult};
 
-const SCHEMA_VERSION: &str = "1";
-const META_SCHEMA: &str = "schema_version";
 const META_EPOCH: &str = "epoch";
 
 pub struct SqliteStore {
@@ -33,7 +31,7 @@ impl SqliteStore {
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_millis(2_000))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
-        Self::init_schema(&conn)?;
+        Self::init_schema(&conn, Some(data_dir))?;
         set_owner_file_mode(&path)?;
         set_owner_file_mode(&data_dir.join("tmd.db-wal"))?;
         set_owner_file_mode(&data_dir.join("tmd.db-shm"))?;
@@ -50,7 +48,7 @@ impl SqliteStore {
     pub fn open_in_memory() -> StoreResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
-        Self::init_schema(&conn)?;
+        Self::init_schema(&conn, None)?;
         let epoch = Self::load_or_create_epoch(&conn)?;
         let (watch_tx, watch_rx) = watch::channel(0);
         drop(watch_rx);
@@ -61,64 +59,8 @@ impl SqliteStore {
         })
     }
 
-    fn init_schema(conn: &Connection) -> StoreResult<()> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (
-                k TEXT PRIMARY KEY,
-                v TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS chats (
-                guid TEXT PRIMARY KEY,
-                json TEXT NOT NULL,
-                last_activity_ms INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                direct_handle TEXT
-            );
-            CREATE TABLE IF NOT EXISTS messages (
-                guid TEXT PRIMARY KEY,
-                chat_guid TEXT NOT NULL,
-                sent_ms INTEGER NOT NULL,
-                json TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_guid, sent_ms, guid);
-            CREATE TABLE IF NOT EXISTS events (
-                seq INTEGER PRIMARY KEY,
-                ts_ms INTEGER NOT NULL,
-                json TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS outbox (
-                client_id TEXT PRIMARY KEY,
-                json TEXT NOT NULL,
-                state TEXT NOT NULL,
-                created_ms INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS contact_marks (
-                handle TEXT PRIMARY KEY,
-                status TEXT NOT NULL,
-                updated_ms INTEGER NOT NULL
-            );
-            ;",
-        )?;
-        if let Some(v) = conn
-            .query_row(
-                "SELECT v FROM meta WHERE k = ?1",
-                params![META_SCHEMA],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .context("read schema_version")?
-        {
-            if v != SCHEMA_VERSION {
-                return Err(anyhow!(
-                    "tmd.db schema version {v} is newer than this binary ({SCHEMA_VERSION}); upgrade tmd"
-                ));
-            }
-        } else {
-            conn.execute(
-                "INSERT INTO meta (k, v) VALUES (?1, ?2)",
-                params![META_SCHEMA, SCHEMA_VERSION],
-            )?;
-        }
+    fn init_schema(conn: &Connection, data_dir: Option<&Path>) -> StoreResult<()> {
+        crate::cache::migrate::migrate_store(conn, data_dir)?;
         if conn
             .query_row(
                 "SELECT v FROM meta WHERE k = ?1",
@@ -1112,6 +1054,41 @@ mod tests {
         let bounds = store.sync_bounds().unwrap();
         assert_eq!(bounds.epoch, store.epoch());
         assert_eq!(bounds.head, store.head_seq().unwrap());
+    }
+
+    #[test]
+    fn open_legacy_v1_file_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tmd.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 CREATE TABLE chats (
+                    guid TEXT PRIMARY KEY, json TEXT NOT NULL,
+                    last_activity_ms INTEGER NOT NULL, kind TEXT NOT NULL, direct_handle TEXT
+                 );
+                 CREATE TABLE messages (
+                    guid TEXT PRIMARY KEY, chat_guid TEXT NOT NULL, sent_ms INTEGER NOT NULL, json TEXT NOT NULL
+                 );
+                 CREATE TABLE events (seq INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, json TEXT NOT NULL);
+                 CREATE TABLE outbox (
+                    client_id TEXT PRIMARY KEY, json TEXT NOT NULL, state TEXT NOT NULL, created_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE contact_marks (
+                    handle TEXT PRIMARY KEY, status TEXT NOT NULL, updated_ms INTEGER NOT NULL
+                 );
+                 INSERT INTO meta (k, v) VALUES ('schema_version', '1');
+                 INSERT INTO meta (k, v) VALUES ('epoch', 'legacy-epoch');",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(dir.path()).unwrap();
+        assert_eq!(store.epoch(), "legacy-epoch");
+        assert_eq!(
+            store.meta_get("schema_version").unwrap().as_deref(),
+            Some("2")
+        );
     }
 
     #[cfg(unix)]

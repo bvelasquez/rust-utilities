@@ -61,7 +61,7 @@ impl AuthStore {
         let path = data_dir.join("auth.db");
         let conn = Connection::open(&path)?;
         configure_connection(&conn)?;
-        init_schema(&conn)?;
+        init_schema(&conn, Some(data_dir))?;
         set_db_file_mode(&path)?;
         let server_id = load_or_create_server_id(&conn)?;
         tracing::info!(
@@ -82,7 +82,7 @@ impl AuthStore {
     pub fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
-        init_schema(&conn)?;
+        init_schema(&conn, None)?;
         let server_id = load_or_create_server_id(&conn)?;
         Ok(Self {
             inner: Arc::new(AuthInner {
@@ -239,7 +239,8 @@ impl AuthStore {
         }
         let computed_hash = sha256_hex(token.as_bytes());
         let conn = lock_conn(&self.inner.conn);
-        let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = conn
+        type DeviceRow = (String, String, String, i64, Option<i64>, Option<String>);
+        let row: Option<DeviceRow> = conn
             .query_row(
                 "SELECT id, token_hash, name, created_ms, last_seen_ms, scopes FROM devices WHERE token_hash = ?1",
                 params![&computed_hash],
@@ -449,37 +450,8 @@ fn configure_connection(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn init_schema(conn: &Connection) -> anyhow::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS meta (
-            k TEXT PRIMARY KEY,
-            v TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS devices (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            token_hash TEXT NOT NULL UNIQUE,
-            created_ms INTEGER NOT NULL,
-            last_seen_ms INTEGER,
-            scopes TEXT
-        );
-        CREATE TABLE IF NOT EXISTS pairing_codes (
-            code_hash TEXT PRIMARY KEY,
-            created_ms INTEGER NOT NULL,
-            expires_ms INTEGER NOT NULL,
-            used INTEGER NOT NULL DEFAULT 0
-        );",
-    )?;
-    migrate_devices_scopes(conn)?;
-    Ok(())
-}
-
-fn migrate_devices_scopes(conn: &Connection) -> anyhow::Result<()> {
-    let has_col: bool = conn.prepare("SELECT scopes FROM devices LIMIT 1").is_ok();
-    if !has_col {
-        conn.execute("ALTER TABLE devices ADD COLUMN scopes TEXT", [])?;
-    }
-    Ok(())
+fn init_schema(conn: &Connection, data_dir: Option<&Path>) -> anyhow::Result<()> {
+    crate::cache::migrate::migrate_auth(conn, data_dir)
 }
 
 fn scopes_json_for_new_device(full_trust: bool) -> String {

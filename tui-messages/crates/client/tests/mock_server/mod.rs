@@ -213,6 +213,8 @@ async fn info(State(st): State<MockState>) -> Json<serde_json::Value> {
         epoch: Some(g.epoch.clone()),
         head: Some(g.cursor),
         ready: true,
+        ingest: None,
+        send: None,
     })
     .unwrap_or_else(|_| serde_json::json!({}));
     if let Some(map) = value.as_object_mut() {

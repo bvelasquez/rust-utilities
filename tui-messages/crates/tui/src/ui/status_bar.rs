@@ -127,6 +127,9 @@ fn connection_short(status: &ConnectionStatus, glyphs: &Glyphs, now_ms: i64) -> 
         ConnectionStatus::Offline { error } => {
             format!("{} Offline — {error}", glyphs.offline())
         }
+        ConnectionStatus::Degraded { error } => {
+            format!("{} Cache stale — {error}", glyphs.reconnecting())
+        }
     }
 }
 
@@ -136,6 +139,7 @@ fn connection_style(status: &ConnectionStatus, theme: &Theme) -> ratatui::style:
         ConnectionStatus::Connecting => theme.style_warn(),
         ConnectionStatus::Reconnecting { .. } => theme.style_warn(),
         ConnectionStatus::Offline { .. } => theme.style_err(),
+        ConnectionStatus::Degraded { .. } => theme.style_warn(),
     }
 }
 

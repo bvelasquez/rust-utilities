@@ -62,7 +62,7 @@
         ],
         "operationId": "getInfo",
         "summary": "Server identity and protocol version",
-        "description": "No authentication required. Without a token the server returns the minimal form (`name`, `server_id`, `version`, `protocol`, `pairing_open`, `ready`) so a client can verify the server before pairing. A valid bearer token additionally fills `capabilities`, `epoch`, and `head`. Both forms are the same `Info` schema; the authenticated fields are optional and omitted when unauthenticated. `ready` is false while the initial chat.db scan is filling the cache; `GET /v1/chats`, `GET /v1/chats/{guid}/messages`, and `GET /v1/sync` then return `503 unavailable` with `Retry-After` (2 seconds). This endpoint stays available. Clients MUST refuse a `protocol` major other than 1. The feature map, token scopes, and limits are `GET /v1/capabilities`.",
+        "description": "No authentication required. Without a token the server returns the minimal form (`name`, `server_id`, `version`, `protocol`, `pairing_open`, `ready`) so a client can verify the server before pairing. A valid bearer token additionally fills `capabilities`, `epoch`, `head`, `ingest`, and `send`. Both forms are the same `Info` schema; the authenticated fields are optional and omitted when unauthenticated. `ready` is false while the initial chat.db scan is filling the cache; `GET /v1/chats`, `GET /v1/chats/{guid}/messages`, and `GET /v1/sync` then return `503 unavailable` with `Retry-After` (2 seconds). This endpoint stays available. Clients MUST refuse a `protocol` major other than 1. The feature map, token scopes, and limits are `GET /v1/capabilities`.",
         "security": [],
         "responses": {
           "200": {
@@ -1223,7 +1223,7 @@
     "schemas": {
       "Info": {
         "type": "object",
-        "description": "One schema for both forms of `GET /v1/info`. Unauthenticated responses omit `capabilities`, `epoch`, and `head`. `ready` is always present.",
+        "description": "One schema for both forms of `GET /v1/info`. Unauthenticated responses omit `capabilities`, `epoch`, `head`, `ingest`, and `send`. `ready` is always present.",
         "required": [
           "name",
           "server_id",
@@ -1274,6 +1274,23 @@
             "type": "integer",
             "format": "int64",
             "description": "Highest event `seq` right now. Present only when authenticated."
+          },
+          "ingest": {
+            "type": "object",
+            "description": "Present only when authenticated. `ok` false means the cache is stale. No filesystem paths.",
+            "properties": {
+              "ok": { "type": "boolean" },
+              "live": { "type": "boolean" },
+              "last_sync_ms": { "type": "integer", "format": "int64" },
+              "schema_profile": { "type": "string" }
+            }
+          },
+          "send": {
+            "type": "object",
+            "description": "Present only when authenticated.",
+            "properties": {
+              "automation_ok": { "type": "boolean" }
+            }
           }
         }
       },

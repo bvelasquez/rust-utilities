@@ -6,13 +6,12 @@ use super::app_state::{AppState, OverlayState};
 use super::overlay::{new_message_suggestions, quick_switcher_results};
 use super::snapshot::DataSnapshot;
 use crate::viewmodel::{
-    AgentPendingBannerView, AgentPendingRowView, AgentPendingView, AiStripView, Bubble,
-    AiCoachTurnView, AiCoachView, BubbleStatus, ChatRow, ComposerView, ConnectionStatus,
-    ContextNotesView, DossierView, DraftReviewView, FactRow,
-    FactsView, NeedsYouChip, NeedsYouListStatus, NeedsYouRow, NeedsYouView, NewMessageView,
-    OperateBannerView, Overlay, ReactionChip, ReminderRow, RemindersView, ReplyPreview,
-    SavedMessageRow, SavedMessagesView, SpamRow, SpamView, ThreadItem, ThreadView, TodoRow,
-    TodosView, ToneView, ViewModel,
+    AgentPendingBannerView, AgentPendingRowView, AgentPendingView, AiCoachTurnView, AiCoachView,
+    AiStripView, Bubble, BubbleStatus, ChatRow, ComposerView, ConnectionStatus, ContextNotesView,
+    DossierView, DraftReviewView, FactRow, FactsView, NeedsYouChip, NeedsYouListStatus,
+    NeedsYouRow, NeedsYouView, NewMessageView, OperateBannerView, Overlay, ReactionChip,
+    ReminderRow, RemindersView, ReplyPreview, SavedMessageRow, SavedMessagesView, SpamRow,
+    SpamView, ThreadItem, ThreadView, TodoRow, TodosView, ToneView, ViewModel,
 };
 
 /// Bubble `key` for the currently selected thread message, if any.
@@ -286,12 +285,8 @@ fn map_connection(st: &SyncStatus) -> ConnectionStatus {
         SyncStatus::Offline { error } => ConnectionStatus::Offline {
             error: error.clone(),
         },
-        // Local apply failed; the engine retries after backoff, so show it as a
-        // reconnect with the (body-free) error text.
-        SyncStatus::Degraded { error } => ConnectionStatus::Reconnecting {
-            attempt: 1,
-            retry_in_secs: 0,
-            error: Some(error.clone()),
+        SyncStatus::Degraded { error } => ConnectionStatus::Degraded {
+            error: error.clone(),
         },
     }
 }
@@ -363,10 +358,8 @@ fn build_thread(
         .filter_map(|m| m.client_id.as_ref())
         .collect();
 
-    let by_guid: std::collections::HashMap<&str, &Message> = messages
-        .iter()
-        .map(|m| (m.guid.as_str(), m))
-        .collect();
+    let by_guid: std::collections::HashMap<&str, &Message> =
+        messages.iter().map(|m| (m.guid.as_str(), m)).collect();
 
     let mut items = Vec::new();
     let mut last_day: Option<i64> = None;
@@ -526,8 +519,7 @@ fn bubble_from_message(
     saves: &[super::message_saves::SaveRecord],
 ) -> Bubble {
     let saved = super::message_saves::is_message_saved(saves, &msg.guid);
-    let pinned_in_chat =
-        saved && super::message_saves::pin_status(saves, &msg.guid);
+    let pinned_in_chat = saved && super::message_saves::pin_status(saves, &msg.guid);
     let attachment_label = attachment_display_label(msg);
     let attachment_mime = msg.attachments.first().and_then(|a| a.mime.clone());
     let attachment_name = msg.attachments.first().and_then(|a| a.name.clone());
@@ -1103,9 +1095,7 @@ fn build_overlay(state: &AppState, data: &DataSnapshot, now_ms: i64) -> Option<O
                     chat_title: chat_title(data, &r.chat_guid),
                     text: r.text.clone(),
                     when_label: format_remind_at(r.remind_at_ms, now_ms),
-                    status: if r.fired {
-                        "due".into()
-                    } else if r.remind_at_ms <= now_ms {
+                    status: if r.fired || r.remind_at_ms <= now_ms {
                         "due".into()
                     } else {
                         "scheduled".into()

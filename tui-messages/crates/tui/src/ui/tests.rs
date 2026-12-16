@@ -168,6 +168,12 @@ fn connection_status_variants() {
             },
             ..ViewModel::default()
         },
+        ViewModel {
+            connection: ConnectionStatus::Degraded {
+                error: "Mac cache is stale; check tmd doctor on the Mac".into(),
+            },
+            ..ViewModel::default()
+        },
     ];
     for vm in variants {
         let text = buffer_text(&render_vm(&vm, 120, 20));
@@ -175,6 +181,7 @@ fn connection_status_variants() {
             text.contains("Connecting")
                 || text.contains("Reconnecting")
                 || text.contains("Offline")
+                || text.contains("Cache stale")
                 || text.contains("doctor")
                 || text.contains("quit"),
             "status bar missing for {:?}",

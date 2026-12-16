@@ -107,6 +107,8 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
         capabilities: vec![],
         epoch: None,
         head: None,
+        ingest: None,
+        send: None,
     };
     if authed {
         let store = Arc::clone(&state.store);
@@ -121,6 +123,22 @@ async fn build_info(state: &ApiState, authed: bool) -> Result<Info, ApiErrorResp
         ];
         info.epoch = Some(epoch);
         info.head = Some(head);
+        if let Some(health) = state.health.clone() {
+            let snap = health.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let now = crate::events::now_ms();
+            info.ingest = Some(tm_proto::InfoIngest {
+                ok: snap.ok,
+                live: crate::checks::ingest_is_live(&snap, now),
+                last_sync_ms: snap.last_sync_ms,
+                schema_profile: snap.schema_profile.clone(),
+            });
+        }
+        if let Some(auto) = state.automation.clone() {
+            let snap = auto.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            info.send = Some(tm_proto::InfoSend {
+                automation_ok: snap.ok,
+            });
+        }
     }
     Ok(info)
 }
@@ -172,11 +190,9 @@ async fn presented_device_from_headers(
         return Ok(None);
     };
     let auth = state.auth.clone();
-    Ok(
-        tokio::task::spawn_blocking(move || auth.authenticate(&token))
-            .await
-            .map_err(ApiErrorResponse::spawn_join)?,
-    )
+    tokio::task::spawn_blocking(move || auth.authenticate(&token))
+        .await
+        .map_err(ApiErrorResponse::spawn_join)
 }
 
 pub async fn post_pair(
@@ -685,10 +701,6 @@ pub async fn get_outbox(
     }
 }
 
-pub async fn reserved_not_implemented() -> ApiErrorResponse {
-    not_implemented()
-}
-
 pub async fn mark_read_not_implemented() -> ApiErrorResponse {
     not_implemented()
 }
@@ -1010,6 +1022,21 @@ fn path_is_under_jail(path: &FsPath, jail: &FsPath) -> bool {
     canon.starts_with(&root)
 }
 
+pub async fn get_openapi() -> impl IntoResponse {
+    static SPEC: &str = include_str!("../../../../docs/openapi.json");
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/json; charset=utf-8",
+        )],
+        SPEC,
+    )
+}
+
+pub async fn fallback() -> ApiErrorResponse {
+    not_found("not found")
+}
+
 #[cfg(test)]
 mod attachment_path_tests {
     use super::*;
@@ -1035,19 +1062,4 @@ mod attachment_path_tests {
         assert!(path.starts_with(&jail));
         assert!(!PathBuf::from("~/Library/Messages/Attachments/x").starts_with(&jail));
     }
-}
-
-pub async fn get_openapi() -> impl IntoResponse {
-    static SPEC: &str = include_str!("../../../../docs/openapi.json");
-    (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "application/json; charset=utf-8",
-        )],
-        SPEC,
-    )
-}
-
-pub async fn fallback() -> ApiErrorResponse {
-    not_found("not found")
 }

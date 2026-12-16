@@ -176,7 +176,7 @@ fn endpoints() -> Vec<HelpEndpoint> {
         HelpEndpoint {
             method: "GET".into(),
             path: "/v1/info".into(),
-            summary: "Server name, protocol, and pairing_open. A valid token also returns epoch and head.".into(),
+            summary: "Server name, protocol, and pairing_open. A valid token also returns epoch, head, and ingest/send health.".into(),
             example: "curl -sS \"$TM_SERVER/v1/info\"".into(),
         },
         HelpEndpoint {

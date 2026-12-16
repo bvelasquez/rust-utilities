@@ -21,10 +21,10 @@ pub mod model;
 pub mod pair;
 
 pub use api::{
-    Capabilities, CapabilityLimits, ChatsPage, CliHint, FeatureFlags, Info, MarksPage,
-    MessagesPage, PutMarkRequest, SearchHit, SearchPage, SendRequest, SyncQuery, SyncResponse,
-    DEFAULT_SYNC_LIMIT, MAX_ATTACHMENT_BYTES, MAX_SEARCH_LIMIT, MAX_SYNC_LIMIT, MAX_TEXT_BYTES,
-    MAX_WAIT_SECS,
+    Capabilities, CapabilityLimits, ChatsPage, CliHint, FeatureFlags, Info, InfoIngest, InfoSend,
+    MarksPage, MessagesPage, PutMarkRequest, SearchHit, SearchPage, SendRequest, SyncQuery,
+    SyncResponse, DEFAULT_SYNC_LIMIT, MAX_ATTACHMENT_BYTES, MAX_SEARCH_LIMIT, MAX_SYNC_LIMIT,
+    MAX_TEXT_BYTES, MAX_WAIT_SECS,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use events::{ContactMark, Event, EventData, MarkStatus, OutboxItem, OutboxState};

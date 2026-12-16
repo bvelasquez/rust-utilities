@@ -2,6 +2,7 @@ pub mod agent_install;
 pub mod api;
 pub mod auth;
 pub mod cache;
+pub use cache::migrate::{peek_schema_version, AUTH_SCHEMA_VERSION, STORE_SCHEMA_VERSION};
 pub mod chatdb;
 pub mod checks;
 pub mod cli;

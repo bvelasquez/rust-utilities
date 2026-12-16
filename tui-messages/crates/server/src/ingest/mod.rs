@@ -24,6 +24,7 @@ use crate::reconcile::{claim, confirm, expire_unconfirmed_sent};
 use crate::store::Store;
 
 const WATERMARK_KEY: &str = "ingest.watermark";
+const SCHEMA_PROFILE_KEY: &str = "ingest.chat_schema_profile";
 /// One-shot: fold historical tapbacks onto parents already in the store.
 const REACTIONS_BACKFILL_KEY: &str = "ingest.reactions_backfill_v1";
 const BATCH: usize = 2000;
@@ -60,6 +61,10 @@ pub struct IngestHealth {
     pub last_sync_ms: Option<i64>,
     pub messages_ingested: u64,
     pub watermark: i64,
+    /// Live `chat.db` profile (`macos26`, `legacy`, `compatible`, `unsupported`).
+    pub schema_profile: Option<String>,
+    /// Coarse failure class for doctor: `missing`, `schema`, `fda`, `io`.
+    pub fail_kind: Option<String>,
 }
 
 pub type SharedHealth = Arc<Mutex<IngestHealth>>;
@@ -162,6 +167,12 @@ impl Ingestor {
     }
 
     fn open_db(&self) -> anyhow::Result<ChatDb> {
+        if !self.opts.chat_db_path.exists() {
+            anyhow::bail!(
+                "chat.db missing at {} (waiting for Messages login)",
+                self.opts.chat_db_path.display()
+            );
+        }
         ChatDb::open(&self.opts.chat_db_path).with_context(|| {
             format!(
                 "Cannot open {} (grant Full Disk Access to read Messages)",
@@ -190,6 +201,19 @@ impl Ingestor {
         }
 
         let db = self.open_db()?;
+        let profile = db.schema_profile().as_str().to_string();
+        if let Some(prev) = self.store.meta_get(SCHEMA_PROFILE_KEY)? {
+            if prev != profile {
+                info!(from = %prev, to = %profile, "chat.db schema profile changed; rebuilding cache");
+                self.store.rebuild()?;
+                self.watermark = 0;
+                self.fp_by_guid.clear();
+                self.last_global = None;
+                self.chat_fp.clear();
+                self.chat_builders.clear();
+            }
+        }
+        self.store.meta_set(SCHEMA_PROFILE_KEY, &profile)?;
 
         if self.opts.load_contacts && self.contacts.reload_if_stale(CONTACTS_TTL) {
             self.contacts_names_pushed = false;
@@ -1030,7 +1054,7 @@ pub fn spawn(store: Arc<dyn Store>, opts: IngestOptions) -> IngestHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
     let health_th = Arc::clone(&health);
     let shutdown_th = Arc::clone(&shutdown);
-    let join = thread::spawn(move || ingest_thread(store, opts, health_th, shutdown_th));
+    let join = thread::spawn(move || ingest_supervisor(store, opts, health_th, shutdown_th));
     IngestHandle {
         health,
         shutdown,
@@ -1038,17 +1062,73 @@ pub fn spawn(store: Arc<dyn Store>, opts: IngestOptions) -> IngestHandle {
     }
 }
 
-fn ingest_thread(
+fn ingest_supervisor(
     store: Arc<dyn Store>,
     opts: IngestOptions,
     health: SharedHealth,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut backoff = Duration::from_secs(1);
+    while !shutdown.load(Ordering::SeqCst) {
+        match ingest_session(
+            Arc::clone(&store),
+            opts.clone(),
+            Arc::clone(&health),
+            Arc::clone(&shutdown),
+        ) {
+            Ok(()) => break,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                warn!(error = %msg, "ingest session ended; restarting");
+                set_health(
+                    &health,
+                    false,
+                    Some(msg.clone()),
+                    classify_fail(&msg),
+                    None,
+                    0,
+                    0,
+                );
+                let deadline = Instant::now() + backoff;
+                while Instant::now() < deadline && !shutdown.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+fn ingest_session(
+    store: Arc<dyn Store>,
+    opts: IngestOptions,
+    health: SharedHealth,
+    shutdown: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     let parent = opts
         .chat_db_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+
+    while !parent.exists() && !shutdown.load(Ordering::SeqCst) {
+        set_health(
+            &health,
+            false,
+            Some(format!(
+                "Messages directory missing at {} (waiting for login)",
+                parent.display()
+            )),
+            Some("missing".into()),
+            None,
+            0,
+            0,
+        );
+        thread::sleep(OPEN_RETRY);
+    }
+    if shutdown.load(Ordering::SeqCst) {
+        return Ok(());
+    }
 
     let wake = Arc::new(AtomicBool::new(true));
     let wake_poll = Arc::clone(&wake);
@@ -1056,26 +1136,22 @@ fn ingest_thread(
     let mut debouncer = match new_debouncer(Duration::from_millis(300), move |_| {
         wake_poll.store(true, Ordering::SeqCst);
     }) {
-        Ok(d) => d,
+        Ok(d) => Some(d),
         Err(e) => {
-            warn!(error = %e, "debouncer init failed");
-            return;
+            warn!(error = %e, "debouncer init failed; poll backstop only");
+            None
         }
     };
-    if let Err(e) = debouncer
-        .watcher()
-        .watch(&parent, notify::RecursiveMode::NonRecursive)
-    {
-        warn!(error = %e, "file watch setup failed; poll backstop only");
+    if let Some(d) = debouncer.as_mut() {
+        if let Err(e) = d
+            .watcher()
+            .watch(&parent, notify::RecursiveMode::NonRecursive)
+        {
+            warn!(error = %e, "file watch setup failed; poll backstop only");
+        }
     }
 
-    let mut ingestor = match Ingestor::new(Arc::clone(&store), opts.clone()) {
-        Ok(i) => i,
-        Err(e) => {
-            set_health(&health, false, Some(e.to_string()), 0, 0);
-            return;
-        }
-    };
+    let mut ingestor = Ingestor::new(Arc::clone(&store), opts.clone())?;
 
     let mut next_poll = Instant::now();
     while !shutdown.load(Ordering::SeqCst) {
@@ -1089,22 +1165,27 @@ fn ingest_thread(
 
         match ingestor.sync_once() {
             Ok(stats) => {
+                let profile = ingestor.store.meta_get(SCHEMA_PROFILE_KEY).ok().flatten();
                 set_health(
                     &health,
                     true,
                     None,
+                    None,
+                    profile,
                     ingestor.watermark,
                     ingestor.messages_ingested,
                 );
                 debug!(?stats, "ingest tick");
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = format!("{e:#}");
                 warn!(error = %msg, "ingest tick failed");
                 set_health(
                     &health,
                     false,
-                    Some(msg),
+                    Some(msg.clone()),
+                    classify_fail(&msg),
+                    None,
                     ingestor.watermark,
                     ingestor.messages_ingested,
                 );
@@ -1112,15 +1193,45 @@ fn ingest_thread(
             }
         }
     }
+    Ok(())
 }
 
-fn set_health(h: &SharedHealth, ok: bool, err: Option<String>, watermark: i64, n: u64) {
+fn classify_fail(msg: &str) -> Option<String> {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unsupported chat.db schema") {
+        Some("schema".into())
+    } else if lower.contains("missing") || lower.contains("waiting for") {
+        Some("missing".into())
+    } else if lower.contains("full disk")
+        || lower.contains("permission")
+        || lower.contains("unable to open")
+        || lower.contains("authorization")
+    {
+        Some("fda".into())
+    } else {
+        Some("io".into())
+    }
+}
+
+fn set_health(
+    h: &SharedHealth,
+    ok: bool,
+    err: Option<String>,
+    fail_kind: Option<String>,
+    schema_profile: Option<String>,
+    watermark: i64,
+    n: u64,
+) {
     if let Ok(mut g) = h.lock() {
         g.ok = ok;
         g.last_error = err;
         g.last_sync_ms = Some(crate::events::now_ms());
         g.watermark = watermark;
         g.messages_ingested = n;
+        g.fail_kind = fail_kind;
+        if schema_profile.is_some() {
+            g.schema_profile = schema_profile;
+        }
     }
 }
 
@@ -1347,6 +1458,183 @@ mod tests {
         let h = handle.health.lock().unwrap();
         assert!(!h.ok);
         assert!(h.last_error.is_some());
+        handle.shutdown();
+    }
+
+    #[test]
+    fn classify_fail_splits_schema_missing_and_fda() {
+        assert_eq!(
+            classify_fail("unsupported chat.db schema (missing table handle)").as_deref(),
+            Some("schema")
+        );
+        assert_eq!(
+            classify_fail("chat.db missing at /tmp/chat.db (waiting for Messages login)")
+                .as_deref(),
+            Some("missing")
+        );
+        assert_eq!(
+            classify_fail("Cannot open chat.db (grant Full Disk Access to read Messages)")
+                .as_deref(),
+            Some("fda")
+        );
+    }
+
+    #[test]
+    fn legacy_ingest_maps_text_without_emoji_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create_legacy(&chat_path).unwrap();
+        seed_basic(&fixture);
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let mut ing = Ingestor::new(store.clone(), opts(&chat_path)).unwrap();
+        ing.sync_once().unwrap();
+        let chats = store.list_chats(None, 20).unwrap().0;
+        assert!(!chats.is_empty());
+        let (msgs, _) = store.list_messages(&chats[0].guid, None, 20).unwrap();
+        assert!(msgs.iter().any(|m| !m.text.is_empty()));
+    }
+
+    #[test]
+    fn unsupported_schema_sets_ingest_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let _fx = FixtureDb::create_unsupported(&chat_path).unwrap();
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let handle = spawn(store, opts(&chat_path));
+        thread::sleep(Duration::from_millis(250));
+        let h = handle.health.lock().unwrap();
+        assert!(!h.ok);
+        assert_eq!(h.fail_kind.as_deref(), Some("schema"));
+        handle.shutdown();
+    }
+
+    struct FailFirstMeta {
+        inner: SqliteStore,
+        fails_left: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Store for FailFirstMeta {
+        fn epoch(&self) -> String {
+            self.inner.epoch()
+        }
+        fn head_seq(&self) -> crate::store::StoreResult<i64> {
+            self.inner.head_seq()
+        }
+        fn oldest_seq(&self) -> crate::store::StoreResult<i64> {
+            self.inner.oldest_seq()
+        }
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<i64> {
+            self.inner.subscribe()
+        }
+        fn events_after(
+            &self,
+            cursor: i64,
+            limit: usize,
+        ) -> crate::store::StoreResult<Vec<tm_proto::Event>> {
+            self.inner.events_after(cursor, limit)
+        }
+        fn list_chats(
+            &self,
+            before: Option<(i64, String)>,
+            limit: usize,
+        ) -> crate::store::StoreResult<(Vec<tm_proto::Chat>, Option<(i64, String)>)> {
+            self.inner.list_chats(before, limit)
+        }
+        fn get_chat(&self, guid: &str) -> crate::store::StoreResult<Option<tm_proto::Chat>> {
+            self.inner.get_chat(guid)
+        }
+        fn get_message(&self, guid: &str) -> crate::store::StoreResult<Option<tm_proto::Message>> {
+            self.inner.get_message(guid)
+        }
+        fn list_messages(
+            &self,
+            chat_guid: &str,
+            before: Option<&str>,
+            limit: usize,
+        ) -> crate::store::StoreResult<(Vec<tm_proto::Message>, Option<String>)> {
+            self.inner.list_messages(chat_guid, before, limit)
+        }
+        fn find_direct_chat(&self, handle: &str) -> crate::store::StoreResult<Option<String>> {
+            self.inner.find_direct_chat(handle)
+        }
+        fn list_marks(&self) -> crate::store::StoreResult<Vec<tm_proto::ContactMark>> {
+            self.inner.list_marks()
+        }
+        fn append(&self, changes: Vec<tm_proto::EventData>) -> crate::store::StoreResult<i64> {
+            self.inner.append(changes)
+        }
+        fn rebuild(&self) -> crate::store::StoreResult<()> {
+            self.inner.rebuild()
+        }
+        fn bump_epoch(&self) -> crate::store::StoreResult<()> {
+            self.inner.bump_epoch()
+        }
+        fn outbox_get(
+            &self,
+            client_id: &str,
+        ) -> crate::store::StoreResult<Option<tm_proto::OutboxItem>> {
+            self.inner.outbox_get(client_id)
+        }
+        fn outbox_create(
+            &self,
+            item: tm_proto::OutboxItem,
+        ) -> crate::store::StoreResult<crate::store::OutboxCreate> {
+            self.inner.outbox_create(item)
+        }
+        fn outbox_set_state(
+            &self,
+            client_id: &str,
+            state: tm_proto::OutboxState,
+            message_guid: Option<&str>,
+            error: Option<&str>,
+        ) -> crate::store::StoreResult<Option<tm_proto::OutboxItem>> {
+            self.inner
+                .outbox_set_state(client_id, state, message_guid, error)
+        }
+        fn outbox_pending(&self) -> crate::store::StoreResult<Vec<tm_proto::OutboxItem>> {
+            self.inner.outbox_pending()
+        }
+        fn outbox_agent_pending(&self) -> crate::store::StoreResult<Vec<tm_proto::OutboxItem>> {
+            self.inner.outbox_agent_pending()
+        }
+        fn meta_get(&self, key: &str) -> crate::store::StoreResult<Option<String>> {
+            if self
+                .fails_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                anyhow::bail!("injected meta_get failure");
+            }
+            self.inner.meta_get(key)
+        }
+        fn meta_set(&self, key: &str, value: &str) -> crate::store::StoreResult<()> {
+            self.inner.meta_set(key, value)
+        }
+    }
+
+    #[test]
+    fn supervisor_restarts_after_session_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat_path = dir.path().join("chat.db");
+        let fixture = FixtureDb::create(&chat_path).unwrap();
+        seed_basic(&fixture);
+        let store = Arc::new(FailFirstMeta {
+            inner: SqliteStore::open_in_memory().unwrap(),
+            fails_left: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let handle = spawn(store.clone(), opts(&chat_path));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let h = handle.health.lock().unwrap().clone();
+            if h.ok {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("supervisor did not recover: {:?}", h.last_error);
+            }
+            drop(h);
+            thread::sleep(Duration::from_millis(50));
+        }
         handle.shutdown();
     }
 
