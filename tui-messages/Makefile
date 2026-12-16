@@ -4,7 +4,7 @@ TMD_BIN := target/release/tmd
 TM_BIN := target/release/tm
 TM_GUI_BIN := target/release/tm-gui
 
-.PHONY: build release test check fmt install install-mac install-client install-desktop-icon uninstall clean dist update-beast update-mac e2e
+.PHONY: build release test check fmt install install-mac install-client install-desktop-icon uninstall clean dist update-beast update-mac launch e2e
 LAUNCH_AGENT_LABEL := com.tui-messages.tmd
 
 build:
@@ -45,7 +45,7 @@ install-mac: install
 	fi
 	@echo "install-mac from git $$(git rev-parse --short HEAD) — pull first if this looks stale"
 	$(PREFIX)/tmd setup --yes
-	launchctl kickstart -k "gui/$$(id -u)/$(LAUNCH_AGENT_LABEL)"
+	@$(MAKE) launch
 	@echo ""
 	@echo "Mac tmd updated and LaunchAgent restarted ($(LAUNCH_AGENT_LABEL))"
 	@echo "  Expect /v1/info version like 0.1.0+$$(git rev-parse --short=12 HEAD)"
@@ -53,8 +53,17 @@ install-mac: install
 	@echo "IMPORTANT: ad-hoc codesign clears Full Disk Access on every real binary change."
 	@echo "  System Settings → Privacy & Security → Full Disk Access"
 	@echo "  → /Applications/tmd.app  (toggle OFF, then ON — not ~/.local/bin/tmd)"
-	@echo "  → launchctl kickstart -k gui/\$$(id -u)/$(LAUNCH_AGENT_LABEL)"
+	@echo "  → make launch"
 	@echo "  Check: tmd doctor   (ingest + contacts should be ok)"
+
+# Restart the Mac LaunchAgent (`make launch`).
+launch:
+	@if [ "$$(uname -s)" != "Darwin" ]; then \
+		echo "launch is for macOS only (uname=$$(uname -s))"; \
+		exit 1; \
+	fi
+	launchctl kickstart -k "gui/$$(id -u)/$(LAUNCH_AGENT_LABEL)"
+	@echo "restarted $(LAUNCH_AGENT_LABEL)"
 
 # Client-only install (Linux / remote boxes that only need `tm` / `tm-gui`).
 # Wayland/GNOME docks ignore window bitmaps — they match app_id → .desktop → Icon=.

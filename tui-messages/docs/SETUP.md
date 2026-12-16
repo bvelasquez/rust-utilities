@@ -188,6 +188,7 @@ tmd status          # agent, HTTP, health snapshot, device count
 tmd logs            # last 100 lines
 tmd logs -f         # follow
 tmd doctor          # full checklist; exit 1 on failure
+make launch         # kickstart the tmd LaunchAgent after a permission change
 ```
 
 ## 10. Release tarball
