@@ -9,9 +9,11 @@ use crate::config::AiConfig;
 use crate::error::{ClientError, Result};
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Brief / Feel hard deadline. Keep in sync with shell `AI_LOADING_WATCHDOG`
-/// (watchdog is slightly longer so the HTTP error usually wins).
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Brief / Feel hard deadline. Captioning a few photos happens first, so the
+/// shell `AI_LOADING_WATCHDOG` is longer than this single-request timeout.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+/// One vision caption call. Failures fall back to attachment metadata.
+const CAPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiFact {
@@ -121,6 +123,56 @@ impl ChatMessage {
     }
 }
 
+/// OpenAI content part. Text-only calls keep a plain string; vision uses parts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageUrl {
+    pub url: String,
+}
+
+/// User content is either a string or multimodal parts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ChatContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+/// Build the chat/completions body for one image caption request.
+pub fn vision_caption_request(model: &str, data_url: &str) -> serde_json::Value {
+    json!({
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 220,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Describe this image for a text-message assistant. In 1–3 short sentences, say what is visible: people, objects, setting, and any readable text. Do not invent details that are not in the image."
+            },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Caption this photo from a conversation." },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ]
+            }
+        ]
+    })
+}
+
+/// `data:image/jpeg;base64,...` for a vision request.
+pub fn jpeg_data_url(jpeg: &[u8]) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    format!("data:image/jpeg;base64,{b64}")
+}
+
 #[derive(Debug, Deserialize)]
 struct CompletionsResponse {
     choices: Vec<Choice>,
@@ -227,6 +279,49 @@ impl AiClient {
             )
             .await?;
         parse_draft_critique_json(&content)
+    }
+
+    /// Caption one JPEG via a vision chat completion. Returns plain prose.
+    pub async fn caption_image(&self, jpeg: &[u8]) -> Result<String> {
+        if jpeg.is_empty() {
+            return Err(ClientError::Decode("caption image empty".into()));
+        }
+        let data_url = jpeg_data_url(jpeg);
+        let body = vision_caption_request(&self.model, &data_url);
+        let url = format!("{}/chat/completions", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(CAPTION_TIMEOUT)
+            .header(CONTENT_TYPE, "application/json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
+            .json(&body)
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(map_reqwest)?;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes);
+            let short = preview.chars().take(160).collect::<String>();
+            return Err(ClientError::Network(format!(
+                "AI HTTP {}: {short}",
+                status.as_u16()
+            )));
+        }
+        let parsed: CompletionsResponse =
+            serde_json::from_slice(&bytes).map_err(|e| ClientError::Decode(e.to_string()))?;
+        let content = parsed
+            .choices
+            .first()
+            .and_then(|c| c.message.content.clone())
+            .ok_or_else(|| ClientError::Decode("AI caption missing content".into()))?;
+        let caption = content.trim().to_string();
+        if caption.is_empty() {
+            return Err(ClientError::Decode("AI caption empty".into()));
+        }
+        Ok(caption)
     }
 
     /// Multi-turn prose completion (no JSON schema). Used by AI Coach follow-ups.
@@ -784,6 +879,31 @@ mod tests {
         assert_eq!(ChatMessage::system("s").role, "system");
         assert_eq!(ChatMessage::user("u").role, "user");
         assert_eq!(ChatMessage::assistant("a").role, "assistant");
+    }
+
+    #[test]
+    fn vision_caption_request_uses_image_parts() {
+        let body = vision_caption_request("vision-model", "data:image/jpeg;base64,abc");
+        assert_eq!(body["model"], "vision-model");
+        let content = &body["messages"][1]["content"];
+        assert!(content.is_array());
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/jpeg;base64,abc");
+        let parts: ChatContent = serde_json::from_value(content.clone()).unwrap();
+        match parts {
+            ChatContent::Parts(parts) => {
+                assert!(matches!(parts[1], ContentPart::ImageUrl { .. }));
+            }
+            ChatContent::Text(_) => panic!("expected content parts"),
+        }
+    }
+
+    #[test]
+    fn jpeg_data_url_prefixes_base64() {
+        let url = jpeg_data_url(b"hi");
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        assert!(url.ends_with("aGk="));
     }
 
     #[test]

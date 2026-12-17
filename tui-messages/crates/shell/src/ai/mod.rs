@@ -9,6 +9,7 @@ mod dedupe;
 mod dossier;
 mod facts;
 mod filter;
+mod images;
 mod pace;
 mod prompt;
 mod refresh;
@@ -35,6 +36,7 @@ pub use dossier::{
 };
 pub use facts::{compact_all_chat_facts, load_facts, merge_and_save_facts, FactRecord};
 pub use filter::{fact_matches_query, filter_fact_indices};
+pub use images::{ensure_image_captions, save_caption};
 pub use pace::{compute_thread_pace, BallIn, CadenceRead, PaceHint, ThreadPace};
 pub use prompt::{
     build_draft_user_prompt, build_feel_user_prompt, build_user_prompt, DRAFT_SYSTEM_PROMPT,
@@ -495,7 +497,12 @@ pub fn message_fingerprint_for(chat_guid: &str, messages: &[Message]) -> String 
             })
             .fold(0u64, |a, b| a.wrapping_add(b).wrapping_mul(31))
     };
-    format!("{}:{}:r{react_sig}:c{notes_sig}", messages.len(), newest)
+    let image_sig = images::caption_fingerprint_token(messages);
+    format!(
+        "{}:{}:r{react_sig}:c{notes_sig}:i{image_sig}",
+        messages.len(),
+        newest
+    )
 }
 
 fn now_ms() -> i64 {
@@ -522,9 +529,13 @@ pub async fn analyze(
     messages: &[Message],
     chat_guid: &str,
     chat_title: &str,
+    media: Option<&tm_client::Client>,
 ) -> Result<ThreadAnalysis, String> {
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     let window = take_window(messages, ai.message_window);
+    if let Some(media) = media {
+        let _ = images::ensure_image_captions(ai, media, &window).await;
+    }
     let mut user = build_user_prompt(chat_title, &window, now_ms());
     user.push_str(&context_notes_prompt_block(chat_guid));
     user.push_str(&dossier_prompt_block());
@@ -540,9 +551,13 @@ pub async fn analyze_feel(
     messages: &[Message],
     chat_guid: &str,
     chat_title: &str,
+    media: Option<&tm_client::Client>,
 ) -> Result<ThreadFeel, String> {
     let client = AiClient::from_config(ai).map_err(|e| e.to_string())?;
     let window = take_window(messages, ai.message_window);
+    if let Some(media) = media {
+        let _ = images::ensure_image_captions(ai, media, &window).await;
+    }
     let mut user = build_feel_user_prompt(chat_title, &window, now_ms());
     user.push_str(&context_notes_prompt_block(chat_guid));
     user.push_str(&dossier_prompt_block());
@@ -655,6 +670,27 @@ mod tests {
             attachments: vec![],
             reactions: vec![],
         }
+    }
+
+    #[test]
+    fn fingerprint_changes_when_an_image_attachment_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = test_env::TmDataDirGuard::set(dir.path());
+        let plain = msg("a", 100);
+        let before = message_fingerprint_for("c", &[plain.clone()]);
+        let mut photo = plain;
+        photo.kind = MessageKind::Attachment;
+        photo.attachments.push(tm_proto::AttachmentMeta {
+            id: "att-1".into(),
+            name: Some("photo.jpg".into()),
+            mime: Some("image/jpeg".into()),
+            size: Some(8),
+        });
+        let after = message_fingerprint_for("c", &[photo.clone()]);
+        assert_ne!(before, after);
+        images::save_caption("att-1", "a dog on a porch", 2).unwrap();
+        let captioned = message_fingerprint_for("c", &[photo]);
+        assert_ne!(after, captioned);
     }
 
     #[test]

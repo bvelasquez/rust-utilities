@@ -3,6 +3,7 @@
 use tm_proto::Message;
 
 use super::clock::{analysis_clock_block, message_time_label};
+use super::images::{attachment_prompt_bit, load_caption};
 use super::pace::{compute_thread_pace, format_reactions};
 
 pub const SYSTEM_PROMPT: &str = r#"You are a helpful assistant embedded in a terminal iMessage/SMS client.
@@ -41,7 +42,8 @@ Other rules:
 - facts: durable details about *Them only* (the other person): names, dates, prefs, numbers. Never put Me/user details here. Skip small talk. Shared plans may go here only if framed about them or the relationship from their side.
 - user_facts: durable details about *Me only* (local user / "Me:" lines): prefs, constraints, standing plans, identity. Never put their details here. Empty array if none.
 - Keep the two lists strictly separate — no mixing, no duplicates across lists.
-- Do not invent facts that are not in the messages, private chat context notes, or the provided Me dossier.
+- Do not invent facts that are not in the messages, private chat context notes, image captions, or the provided Me dossier.
+- Lines may include [image: name] and a caption of what the photo shows. Treat captions as observations of the image, not as the other person's words. If a photo has no caption, note that an image was sent and do not invent its contents.
 - When Private chat context notes are present, treat them as reliable background for THIS thread (situation, stakes, what a moment meant). Do not quote them as if the other person said them.
 - If the thread is empty or useless, return empty summary/replies/facts/user_facts."#;
 
@@ -91,6 +93,7 @@ Other rules:
 - undercurrents: 0–4 items; only subtle patterns worth noticing.
 - user_facts: only about Me (never about Them); empty if none.
 - When Private chat context notes are present, treat them as reliable background for THIS thread. Hedge less on those points; still hedge on inferred feelings. Do not quote the notes as their words.
+- Lines may include [image: name] and a caption of what the photo shows. Treat captions as observations of the image, not as the other person's words. If a photo has no caption, do not invent its contents.
 - If the thread is empty or pure logistics with no interpersonal signal, say so briefly and keep fields short."#;
 
 pub const DRAFT_SYSTEM_PROMPT: &str = r#"You review a user's unsent reply in a terminal iMessage/SMS client.
@@ -182,15 +185,28 @@ fn append_ordered_messages(out: &mut String, messages: &[Message], now_ms: i64) 
         };
         let text = m.display_text().replace('\n', " ");
         let trimmed = text.trim();
-        if trimmed.is_empty() && m.reactions.is_empty() {
+        if trimmed.is_empty() && m.reactions.is_empty() && m.attachments.is_empty() {
             continue;
         }
         let when = message_time_label(m.sent_ms, now_ms);
-        let body = if trimmed.is_empty() {
-            "(attachment/no text)".to_string()
+        let mut body = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed == "[Attachment]" && !m.attachments.is_empty() {
+            // Prefer the attachment line over the generic placeholder.
+            String::new()
         } else {
             trimmed.to_string()
         };
+        for att in &m.attachments {
+            if !body.is_empty() {
+                body.push(' ');
+            }
+            let caption = load_caption(&att.id);
+            body.push_str(&attachment_prompt_bit(att, caption.as_deref()));
+        }
+        if body.is_empty() {
+            body = "(attachment/no text)".to_string();
+        }
         let reacts = format_reactions(m);
         if reacts.is_empty() {
             out.push_str(&format!("- [{when}] {who}: {body}\n"));
@@ -254,6 +270,25 @@ mod tests {
         let i_first = p.find("first").unwrap();
         let i_second = p.find("second").unwrap();
         assert!(i_first < i_second);
+    }
+
+    #[test]
+    fn prompt_includes_image_caption_and_keeps_photo_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::ai::test_env::TmDataDirGuard::set(dir.path());
+        crate::ai::save_caption("att-photo", "a handwritten note that says call mom", 1).unwrap();
+        let mut photo = msg("p", false, 100, "");
+        photo.kind = MessageKind::Attachment;
+        photo.attachments.push(tm_proto::AttachmentMeta {
+            id: "att-photo".into(),
+            name: Some("note.jpg".into()),
+            mime: Some("image/jpeg".into()),
+            size: Some(20),
+        });
+        let p = build_user_prompt("Alex", &[photo], 200);
+        assert!(p.contains("[image: note.jpg]"), "{p}");
+        assert!(p.contains("call mom"), "{p}");
+        assert!(!p.contains("[Attachment]"), "{p}");
     }
 
     #[test]

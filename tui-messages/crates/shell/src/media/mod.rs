@@ -208,6 +208,33 @@ fn exif_orientation(bytes: &[u8]) -> Option<u32> {
     field.value.get_uint(0)
 }
 
+/// Longest edge sent to a vision model. Keeps caption requests small.
+pub const VISION_MAX_EDGE: u32 = 1280;
+
+/// Resize (if needed) and encode a JPEG suitable for a vision caption request.
+pub fn jpeg_for_vision(img: &DynamicImage, max_edge: u32) -> Result<Vec<u8>, String> {
+    let max_edge = max_edge.max(1);
+    let resized = if img.width() > max_edge || img.height() > max_edge {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let rgb = resized.to_rgb8();
+    let mut buf = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut buf);
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 72);
+    use image::ImageEncoder;
+    encoder
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("jpeg encode: {e}"))?;
+    Ok(buf)
+}
+
 /// Decode a downloaded local file.
 pub fn decode_image_path(path: &Path, mime: Option<&str>) -> Result<DynamicImage, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read: {e}"))?;

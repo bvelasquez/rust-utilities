@@ -8,7 +8,8 @@ pub mod outbox;
 pub mod sync;
 
 pub use ai::{
-    scrub_json_leak, AiClient, AiFact, ChatMessage, DraftCritique, ThreadAnalysis, ThreadFeel,
+    jpeg_data_url, scrub_json_leak, vision_caption_request, AiClient, AiFact, ChatContent,
+    ChatMessage, ContentPart, DraftCritique, ImageUrl, ThreadAnalysis, ThreadFeel,
 };
 pub use cache::{Cache, ImageAttachmentHit};
 pub use config::{

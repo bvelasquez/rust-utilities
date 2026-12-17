@@ -50,11 +50,13 @@ enum AiKind {
     Analysis {
         generation: u64,
         chat_guid: String,
+        fingerprint: String,
         result: Result<tm_client::ThreadAnalysis, String>,
     },
     Feel {
         generation: u64,
         chat_guid: String,
+        fingerprint: String,
         result: Result<tm_client::ThreadFeel, String>,
     },
     DraftCritique {
@@ -2762,12 +2764,16 @@ impl GuiApp {
         let generation = self.state.ai.generation;
         let guid = chat_guid.to_string();
         let tx = self.inbox_tx.clone();
+        let media = self.bridge.client.clone();
         self.rt.spawn(async move {
-            let result = tm_shell::ai::analyze(&ai_cfg, &messages, &guid, &title).await;
+            let result =
+                tm_shell::ai::analyze(&ai_cfg, &messages, &guid, &title, Some(&media)).await;
+            let fingerprint = tm_shell::ai::message_fingerprint_for(&guid, &messages);
             let _ = tx.send(Inbox::Ai(AiResultMsg {
                 kind: AiKind::Analysis {
                     generation,
                     chat_guid: guid,
+                    fingerprint,
                     result,
                 },
             }));
@@ -2816,12 +2822,16 @@ impl GuiApp {
         let generation = self.state.ai.generation;
         let guid = chat_guid.to_string();
         let tx = self.inbox_tx.clone();
+        let media = self.bridge.client.clone();
         self.rt.spawn(async move {
-            let result = tm_shell::ai::analyze_feel(&ai_cfg, &messages, &guid, &title).await;
+            let result =
+                tm_shell::ai::analyze_feel(&ai_cfg, &messages, &guid, &title, Some(&media)).await;
+            let fingerprint = tm_shell::ai::message_fingerprint_for(&guid, &messages);
             let _ = tx.send(Inbox::Ai(AiResultMsg {
                 kind: AiKind::Feel {
                     generation,
                     chat_guid: guid,
+                    fingerprint,
                     result,
                 },
             }));
@@ -3188,6 +3198,7 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
         AiKind::Analysis {
             generation,
             chat_guid,
+            fingerprint,
             result,
         } => {
             if generation != state.ai.generation {
@@ -3208,17 +3219,16 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
                     state.ai.summary = summary.clone();
                     state.ai.suggested_replies = analysis.suggested_replies.clone();
                     state.ai.pin_summary_to_end();
-                    if let Some(fp) = state.ai.last_fingerprint.clone() {
-                        let _ = tm_shell::ai::save_analysis(
-                            &chat_guid,
-                            &tm_shell::ai::CachedAnalysis {
-                                fingerprint: fp,
-                                summary,
-                                suggested_replies: analysis.suggested_replies.clone(),
-                                updated_ms: now_ms(),
-                            },
-                        );
-                    }
+                    state.ai.last_fingerprint = Some(fingerprint.clone());
+                    let _ = tm_shell::ai::save_analysis(
+                        &chat_guid,
+                        &tm_shell::ai::CachedAnalysis {
+                            fingerprint,
+                            summary,
+                            suggested_replies: analysis.suggested_replies.clone(),
+                            updated_ms: now_ms(),
+                        },
+                    );
                     let _ =
                         tm_shell::ai::merge_and_save_facts(&chat_guid, &analysis.facts, now_ms());
                     let _ = tm_shell::ai::merge_ai_user_facts(&analysis.user_facts, now_ms());
@@ -3241,6 +3251,7 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
         AiKind::Feel {
             generation,
             chat_guid,
+            fingerprint,
             result,
         } => {
             if generation != state.ai.generation {
@@ -3259,17 +3270,16 @@ fn apply_ai_result(state: &mut AppState, msg: AiResultMsg, chats: &[Chat]) -> bo
                     state.ai.feel_summary = formatted.clone();
                     state.ai.feel_replies = feel.suggested_replies.clone();
                     state.ai.pin_summary_to_end();
-                    if let Some(fp) = state.ai.feel_fingerprint.clone() {
-                        let _ = tm_shell::ai::save_feel(
-                            &chat_guid,
-                            &tm_shell::ai::CachedFeel {
-                                fingerprint: fp,
-                                summary: formatted,
-                                suggested_replies: feel.suggested_replies.clone(),
-                                updated_ms: now_ms(),
-                            },
-                        );
-                    }
+                    state.ai.feel_fingerprint = Some(fingerprint.clone());
+                    let _ = tm_shell::ai::save_feel(
+                        &chat_guid,
+                        &tm_shell::ai::CachedFeel {
+                            fingerprint,
+                            summary: formatted,
+                            suggested_replies: feel.suggested_replies.clone(),
+                            updated_ms: now_ms(),
+                        },
+                    );
                     let _ = tm_shell::ai::merge_ai_user_facts(&feel.user_facts, now_ms());
                     true
                 }

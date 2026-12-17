@@ -91,9 +91,9 @@ impl AiRefreshScheduler {
 pub const DEFAULT_AUTO_SETTLE: Duration = Duration::from_millis(4_000);
 pub const DEFAULT_AUTO_MIN_INTERVAL: Duration = Duration::from_millis(20_000);
 pub const MANUAL_DEBOUNCE: Duration = Duration::from_millis(300);
-/// UI watchdog: slightly above the HTTP Brief/Feel request timeout so a
-/// dropped/stale result cannot leave the strip spinner spinning forever.
-pub const AI_LOADING_WATCHDOG: Duration = Duration::from_secs(65);
+/// UI watchdog for Brief/Feel, including a few image caption calls first.
+/// Longer than one HTTP timeout so a dropped result cannot spin forever.
+pub const AI_LOADING_WATCHDOG: Duration = Duration::from_secs(240);
 
 #[cfg(test)]
 mod tests {

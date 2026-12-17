@@ -94,7 +94,9 @@ pub struct ThreadPace {
 pub fn compute_thread_pace(messages: &[Message], now_ms: i64) -> ThreadPace {
     let mut ordered: Vec<&Message> = messages
         .iter()
-        .filter(|m| !m.retracted && !m.display_text().trim().is_empty())
+        .filter(|m| {
+            !m.retracted && (!m.display_text().trim().is_empty() || !m.attachments.is_empty())
+        })
         .collect();
     ordered.sort_by(|a, b| a.sent_ms.cmp(&b.sent_ms).then_with(|| a.guid.cmp(&b.guid)));
 

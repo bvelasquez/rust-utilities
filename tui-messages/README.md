@@ -407,6 +407,7 @@ strip_visible = true
 |---|---|
 | Brief strip | `a` |
 | Feel / direction | `e` |
+| Photo context | Brief / Feel caption recent images in the analysis window (cached) when the model supports vision |
 | AI Coach (follow-up chat) | **Ask** · Ctrl+Shift+A (GUI) — multi-turn on current Brief/Feel; Save as note → context |
 | Chat context notes | Shift+C · **Context** (private per-chat notes for Brief/Feel) |
 | Draft critique | Ctrl-G |
